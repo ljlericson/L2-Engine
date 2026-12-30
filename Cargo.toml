@@ -10,12 +10,14 @@ publish = false
 
 [workspace.dependencies]
 l2_assets = { path = "crates/l2_assets" }
+l2_audio = { path = "crates/l2_audio" }
 l2_ecs = { path = "crates/l2_ecs" }
 l2_engine = { path = "crates/l2_engine" }
 l2_render = { path = "crates/l2_render" }
 l2_ui = { path = "crates/l2_ui" }
 
 bytemuck = { version = "1.25", features = ["derive"] }
+cpal = "0.18"
 egui = { version = "0.38", features = ["bytemuck", "default_fonts"] }
 egui-winit = { version = "0.38", default-features = false, features = [
     "clipboard",
@@ -39,6 +41,16 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 log = "0.4"
 pollster = "1.0"
 rapier3d = "0.36"
+symphonia = { version = "0.6", default-features = false, features = [
+    "all-meta",
+    "flac",
+    "mp3",
+    "ogg",
+    "opt-simd",
+    "pcm",
+    "vorbis",
+    "wav",
+] }
 taffy = { version = "0.17", default-features = false, features = [
     "flexbox",
     "std",
@@ -52,4 +64,9 @@ winit = "0.30"
 # they are only compiled once, so optimize them while keeping our own code fast
 # to rebuild and easy to debug.
 [profile.dev.package."*"]
+opt-level = 3
+
+# The mixer works for every single sample against a deadline of a few
+# milliseconds; unoptimized, many sounds at once would make it stutter.
+[profile.dev.package.l2_audio]
 opt-level = 3

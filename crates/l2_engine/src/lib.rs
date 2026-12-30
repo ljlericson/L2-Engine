@@ -7,6 +7,7 @@ mod gui;
 mod input;
 mod model;
 pub mod physics;
+mod sound;
 mod time;
 mod ui_input;
 
@@ -16,8 +17,10 @@ pub use egui;
 pub use glam as math;
 pub use input::{Input, KeyCode, MouseButton};
 pub use l2_assets as assets;
+pub use l2_audio as audio;
 pub use l2_ecs as ecs;
 pub use l2_render as render;
 pub use l2_ui as ui;
 pub use model::{Model, ModelPart};
+pub use sound::SoundSource;
 pub use time::Time;

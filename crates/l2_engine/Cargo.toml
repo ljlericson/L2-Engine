@@ -9,6 +9,7 @@ egui.workspace = true
 egui-winit.workspace = true
 glam.workspace = true
 l2_assets.workspace = true
+l2_audio.workspace = true
 l2_ecs.workspace = true
 l2_render.workspace = true
 l2_ui.workspace = true

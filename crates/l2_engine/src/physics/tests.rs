@@ -137,6 +137,7 @@ fn despawned_entities_leave_nothing_behind() {
         entities: [floor, cube],
         started: false,
         sensor: false,
+        impact: None,
     };
     let [collision] = sim.physics.collisions() else {
         panic!("{:?}", sim.physics.collisions());
@@ -480,4 +481,28 @@ fn resting_bodies_notice_a_change_of_gravity() {
     simulation.physics.gravity = Vec3::Y;
     simulation.run(1.0);
     assert_near(simulation.position(body).y, 1.0, 0.05);
+}
+
+#[test]
+fn impacts_report_where_and_how_fast_bodies_hit() {
+    let (mut simulation, floor) = Simulation::new();
+    let position = Vec3::new(3.0, 5.5, -2.0);
+    let ball = simulation.spawn(position, Collider::sphere(0.5), RigidBody::dynamic());
+    // Moving sideways makes no difference.
+    let sideways = Velocity {
+        linear: Vec3::X * 4.0,
+        ..Default::default()
+    };
+    *simulation.world.get_mut::<Velocity>(ball).unwrap() = sideways;
+    let collisions = simulation.run(1.2);
+    let [collision] = collisions[..] else {
+        panic!("{collisions:?}");
+    };
+    assert_eq!(collision.other(ball), Some(floor));
+    let impact = collision.impact.unwrap();
+    // It falls 5 m, which takes one second.
+    assert_near(impact.speed, 9.9, 0.3);
+    assert_near(impact.position.x, 7.0, 0.3);
+    assert_near(impact.position.y, 0.0, 0.1);
+    assert_near(impact.position.z, -2.0, 0.01);
 }

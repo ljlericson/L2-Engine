@@ -16,8 +16,9 @@ use debug_panel::{FrameTime, LampSettings, Settings};
 use fly_camera::FlyCamera;
 use l2_engine::{
     BoxError, Engine, Game, KeyCode, Light, MeshRenderer, Model, ModelRenderer, MouseButton,
-    Transform, WindowConfig,
-    assets::{ModelData, load_model},
+    SoundSource, Transform, WindowConfig,
+    assets::{LoadError, ModelData, load_model},
+    audio::{Group, Playback, Sound},
     ecs::With,
     egui,
     math::{Mat4, Quat, Vec2, Vec3, Vec4},
@@ -28,7 +29,7 @@ use l2_engine::{
     },
     ui::Ui,
 };
-use systems::{Lamp, Lifetime, Spin};
+use systems::{ImpactSound, Lamp, Lifetime, Spin};
 
 /// Meters per second.
 const THROW_SPEED: f32 = 14.0;
@@ -41,7 +42,38 @@ const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets");
 /// Hours per second while an arrow key is held.
 const TIME_SPEED: f32 = 2.0;
 
+struct Sounds {
+    hit_wood: Sound,
+    hit_ball: Sound,
+    throw: Sound,
+    click: Sound,
+    /// Of electricity.
+    hum: Sound,
+}
+
+impl Sounds {
+    fn load(engine: &Engine) -> Result<Self, LoadError> {
+        let load = |name| engine.load_sound(format!("{ASSETS}/sounds/{name}.wav"));
+        Ok(Self {
+            hit_wood: load("hit_wood")?,
+            hit_ball: load("hit_ball")?,
+            throw: load("throw")?,
+            click: load("click")?,
+            hum: load("hum")?,
+        })
+    }
+
+    fn crate_impact(&self) -> ImpactSound {
+        ImpactSound {
+            sound: self.hit_wood.clone(),
+            volume: 1.0,
+            speed: 1.0,
+        }
+    }
+}
+
 struct Sandbox {
+    sounds: Sounds,
     camera: FlyCamera,
     crate_model: Arc<Model>,
     /// Glowing balls in several colors, thrown in turn.
@@ -73,12 +105,17 @@ impl Game for Sandbox {
             ModelRenderer(shown),
         ));
 
+        let sounds = Sounds::load(engine)?;
+        let music = engine.load_music(format!("{ASSETS}/sounds/music.ogg"))?;
+        engine.audio.set_group_volume(Group::Music, 0.36);
+        engine.audio.play_music(&music, 3.0);
+
         spawn_ground(engine)?;
         spawn_blocks(engine);
-        spawn_material_samples(engine);
-        spawn_pyramid(engine, &crate_model);
+        spawn_material_samples(engine, &sounds);
+        spawn_pyramid(engine, &crate_model, &sounds);
         let settings = Settings::default();
-        let lamp_material = spawn_lamps(engine, &settings.lamps);
+        let lamp_material = spawn_lamps(engine, &settings.lamps, &sounds);
         let balls = [
             Vec3::new(25.0, 3.0, 2.0),
             Vec3::new(2.0, 20.0, 5.0),
@@ -90,6 +127,7 @@ impl Game for Sandbox {
             .to_vec();
 
         Ok(Self {
+            sounds,
             camera: FlyCamera::looking_at(Vec3::new(2.0, 2.2, 10.0), Vec3::new(1.0, 1.6, 0.0)),
             crate_model,
             balls,
@@ -105,6 +143,7 @@ impl Game for Sandbox {
         let dt = engine.time.fixed_delta();
         systems::spin(&engine.world, dt);
         systems::expire(&mut engine.world, dt);
+        systems::play_impacts(engine);
     }
 
     fn update(&mut self, engine: &mut Engine) {
@@ -238,7 +277,7 @@ fn spawn_blocks(engine: &mut Engine) {
 
 /// Two rows of spheres, plastic and gold, from polished to matte. They roll away
 /// when something hits them.
-fn spawn_material_samples(engine: &mut Engine) {
+fn spawn_material_samples(engine: &mut Engine, sounds: &Sounds) {
     let mesh = engine.renderer.add_mesh(&MeshData::sphere(0.35));
     let rows = [
         (0.0, Vec3::new(0.7, 0.06, 0.04)),
@@ -260,6 +299,11 @@ fn spawn_material_samples(engine: &mut Engine) {
                     ..RigidBody::dynamic()
                 },
                 MeshRenderer { mesh, material },
+                ImpactSound {
+                    sound: sounds.hit_ball.clone(),
+                    volume: 0.7,
+                    speed: 0.7,
+                },
             ));
         }
     }
@@ -286,10 +330,15 @@ fn glow(color: Vec3, radius: f32) -> Material {
 }
 
 /// Warm lamps above every other block. Returns the material they share.
-fn spawn_lamps(engine: &mut Engine, settings: &LampSettings) -> MaterialHandle {
+fn spawn_lamps(engine: &mut Engine, settings: &LampSettings, sounds: &Sounds) -> MaterialHandle {
     let mesh = engine.renderer.add_mesh(&MeshData::sphere(1.0));
     let material = engine.renderer.add_material(&Material::default());
     let renderer = MeshRenderer { mesh, material };
+    let hum = SoundSource {
+        radius: 0.4,
+        range: 12.0,
+        ..SoundSource::new(sounds.hum.clone())
+    };
     for i in (1..8).step_by(2) {
         let around = i as f32 / 8.0 * TAU;
         let height = 0.5 + 0.5 * i as f32;
@@ -297,7 +346,7 @@ fn spawn_lamps(engine: &mut Engine, settings: &LampSettings) -> MaterialHandle {
         let transform = Transform::from_translation(position);
         engine
             .world
-            .spawn((transform, Lamp, renderer, Light::default()));
+            .spawn((transform, Lamp, renderer, Light::default(), hum.clone()));
     }
     update_lamps(engine, material, settings);
     material
@@ -320,15 +369,16 @@ fn update_lamps(engine: &mut Engine, material: MaterialHandle, settings: &LampSe
         .update_material(material, &glow(light.color, light.radius));
     let mut lamps = engine
         .world
-        .query_filtered::<(&mut Light, &mut Transform), With<Lamp>>();
-    for (lamp, transform) in lamps.iter() {
+        .query_filtered::<(&mut Light, &mut Transform, &mut SoundSource), With<Lamp>>();
+    for (lamp, transform, hum) in lamps.iter() {
         lamp.0 = light;
         transform.scale = Vec3::splat(light.radius);
+        hum.volume = if settings.on { 0.5 } else { 0.0 };
     }
 }
 
 /// Crates to knock over.
-fn spawn_pyramid(engine: &mut Engine, model: &Arc<Model>) {
+fn spawn_pyramid(engine: &mut Engine, model: &Arc<Model>, sounds: &Sounds) {
     const SIZE: f32 = 0.5;
     const ROWS: usize = 6;
     for row in 0..ROWS {
@@ -345,6 +395,7 @@ fn spawn_pyramid(engine: &mut Engine, model: &Arc<Model>) {
                 Collider::cuboid(Vec3::ONE),
                 RigidBody::dynamic(),
                 ModelRenderer(model.clone()),
+                sounds.crate_impact(),
             ));
         }
     }
@@ -371,7 +422,12 @@ impl Sandbox {
             },
             Lifetime(30.0),
             ModelRenderer(self.crate_model.clone()),
+            ImpactSound {
+                speed: 1.2,
+                ..self.sounds.crate_impact()
+            },
         ));
+        self.play_throw(engine);
     }
 
     fn throw_ball(&mut self, engine: &mut Engine) {
@@ -393,9 +449,30 @@ impl Sandbox {
                 ..Default::default()
             },
             Lifetime(30.0),
-            mesh,
-            light,
+            (mesh, light),
+            ImpactSound {
+                sound: self.sounds.hit_ball.clone(),
+                volume: 0.8,
+                speed: 1.3,
+            },
+            // Quiet, but it can be followed with closed eyes.
+            SoundSource {
+                volume: 0.3,
+                speed: 2.0,
+                radius: 0.4,
+                range: 12.0,
+                ..SoundSource::new(self.sounds.hum.clone())
+            },
         ));
+        self.play_throw(engine);
+    }
+
+    fn play_throw(&self, engine: &mut Engine) {
+        let playback = Playback {
+            volume: 0.4,
+            ..Default::default()
+        };
+        engine.audio.play_with(&self.sounds.throw, playback);
     }
 
     /// Pushes whatever is in the center of the view.

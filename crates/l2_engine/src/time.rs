@@ -46,8 +46,8 @@ impl Time {
         steps
     }
 
-    /// Stops or continues fixed updates, physics and [`elapsed`](Self::elapsed), for
-    /// example while a menu is open. [`Game::update`](crate::Game::update) and the
+    /// Stops or continues fixed updates, physics, sound effects and
+    /// [`elapsed`](Self::elapsed), for example while a menu is open. [`Game::update`](crate::Game::update) and the
     /// user interface still run.
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;

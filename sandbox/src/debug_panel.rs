@@ -98,6 +98,7 @@ impl Sandbox {
         let lights = engine.world.query::<&Light>().iter().count();
         ui.label(self.frame_time.describe());
         ui.label(format!("{lights} point lights"));
+        ui.label(format!("{} sounds", engine.audio.playing()));
 
         let settings = &mut self.settings;
         section(ui, "Sky", |ui| {

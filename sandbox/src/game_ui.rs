@@ -2,6 +2,7 @@
 
 use l2_engine::{
     Engine,
+    audio::{Audio, Group, Playback},
     math::Vec4,
     ui::{Align, Anchor, Edges, Justify, Length, Style, TextStyle, Ui, srgb},
 };
@@ -111,45 +112,104 @@ impl Sandbox {
             ui.container(panel, |ui| {
                 ui.text("Paused", title);
                 let settings = &mut self.settings;
-                setting(ui, "Time of day", clock(settings.time_of_day.into()));
-                ui.slider("time", &mut settings.time_of_day, 5.5..=18.5);
-                let coverage = format!("{:.0} %", settings.clouds.coverage * 100.0);
-                setting(ui, "Clouds", coverage);
-                ui.slider("clouds", &mut settings.clouds.coverage, 0.0..=1.0);
-                setting(ui, "Interface size", format!("{:.1}", engine.ui_scale));
-                size_buttons(ui, &mut engine.ui_scale);
-                ui.checkbox("Debug window (F1)", &mut settings.panel_open);
-                if ui.button("Resume") {
-                    self.set_menu_open(engine, false);
-                }
-                if ui.button("Quit") {
-                    engine.exit();
+                let time = clock(settings.time_of_day.into());
+                setting(ui, "Time of day", time, |ui| {
+                    ui.slider("time", &mut settings.time_of_day, 5.5..=18.5);
+                });
+                setting(ui, "Clouds", percent(settings.clouds.coverage), |ui| {
+                    ui.slider("clouds", &mut settings.clouds.coverage, 0.0..=1.0);
+                });
+                volume_sliders(ui, &mut engine.audio);
+                let mut clicked = false;
+                let size = format!("{:.1}", engine.ui_scale);
+                setting(ui, "Interface size", size, |ui| {
+                    clicked = size_buttons(ui, &mut engine.ui_scale);
+                });
+                clicked |= ui.checkbox("Debug window (F1)", &mut settings.panel_open);
+                ui.container(Style::row(8.0), |ui| {
+                    if wide_button(ui, "Resume") {
+                        clicked = true;
+                        self.set_menu_open(engine, false);
+                    }
+                    if wide_button(ui, "Quit") {
+                        engine.exit();
+                    }
+                });
+                if clicked {
+                    let playback = Playback {
+                        group: Group::Interface,
+                        ..Default::default()
+                    };
+                    engine.audio.play_with(&self.sounds.click, playback);
                 }
             });
         });
     }
 }
 
-/// The name of a setting on the left and its value on the right.
-fn setting(ui: &mut Ui, name: &str, value: String) {
+/// The name of a setting on the left and its value on the right, above its control.
+fn setting(ui: &mut Ui, name: &str, value: String, control: impl FnOnce(&mut Ui)) {
+    let group = Style {
+        align: Align::Stretch,
+        ..Style::column(2.0)
+    };
     let row = Style {
         justify: Justify::SpaceBetween,
         ..Style::row(8.0)
     };
-    ui.container(row, |ui| {
-        ui.label(name);
-        ui.text(value, muted(ui));
+    ui.container(group, |ui| {
+        ui.container(row, |ui| {
+            ui.label(name);
+            ui.text(value, muted(ui));
+        });
+        control(ui);
     });
 }
 
-fn size_buttons(ui: &mut Ui, scale: &mut f32) {
+fn volume_sliders(ui: &mut Ui, audio: &mut Audio) {
+    // The square makes the steps sound even.
+    let mut all = audio.master_volume().sqrt();
+    setting(ui, "Volume", percent(all), |ui| {
+        if ui.slider("volume", &mut all, 0.0..=1.0) {
+            audio.set_master_volume(all * all);
+        }
+    });
+    let mut music = audio.group_volume(Group::Music).sqrt();
+    setting(ui, "Music", percent(music), |ui| {
+        if ui.slider("music", &mut music, 0.0..=1.0) {
+            audio.set_group_volume(Group::Music, music * music);
+        }
+    });
+}
+
+fn percent(value: f32) -> String {
+    format!("{:.0} %", value * 100.0)
+}
+
+/// A button that shares its row evenly with others. Returns whether it was clicked.
+fn wide_button(ui: &mut Ui, label: &str) -> bool {
+    let mut clicked = false;
+    let cell = Style {
+        width: Length::Fraction(0.5),
+        align: Align::Stretch,
+        ..Default::default()
+    };
+    ui.container(cell, |ui| clicked = ui.button(label));
+    clicked
+}
+
+/// Returns whether one was clicked.
+fn size_buttons(ui: &mut Ui, scale: &mut f32) -> bool {
+    let mut clicked = false;
     ui.container(Style::row(8.0), |ui| {
         for (label, size) in [("Small", 0.8), ("Normal", 1.0), ("Large", 1.4)] {
             if ui.button(label) {
                 *scale = size;
+                clicked = true;
             }
         }
     });
+    clicked
 }
 
 fn hint(ui: &mut Ui, key: impl FnOnce(&mut Ui), action: &str) {

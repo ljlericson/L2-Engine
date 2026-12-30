@@ -4,6 +4,9 @@ A 3D game engine written in Rust on top of [wgpu](https://wgpu.rs).
 
 ## Running
 
+On Linux, building needs the development files of ALSA: `alsa-lib-devel` on Fedora,
+or `libasound2-dev` on Debian and Ubuntu.
+
 ```sh
 cargo run                 # open the sandbox scene
 cargo run -- model.glb    # show your own glTF model in it
@@ -25,6 +28,7 @@ change log levels.
 | Path | Contents |
 |------|----------|
 | `crates/l2_assets` | Loads glTF models and PNG/JPEG textures. |
+| `crates/l2_audio` | Sound: a mixer with positional effects for headphones and stereo speakers, and streamed music. Uses [cpal](https://github.com/RustAudio/cpal) for the device and [symphonia](https://github.com/pdeljanov/Symphonia) to decode WAV, Ogg Vorbis, FLAC and MP3. |
 | `crates/l2_ecs` | Entity component system: worlds, components, queries and commands. |
 | `crates/l2_render` | Physically based renderer: materials, sun and point lights with soft shadows, sky, volumetric clouds, ambient occlusion, bloom, tone mapping and a 2D canvas on top. Independent of windowing. |
 | `crates/l2_ui` | User interface for games: layout (using [taffy](https://github.com/DioxusLabs/taffy)), text (using [cosmic-text](https://github.com/pop-os/cosmic-text)), buttons, sliders and menus. Includes the font Open Sans under the [Apache License](crates/l2_ui/fonts/LICENSE-OpenSans.txt). |

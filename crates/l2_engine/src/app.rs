@@ -8,6 +8,7 @@ use std::{
 
 use glam::Vec2;
 use l2_assets::{LoadError, LoadErrorKind, load_model, load_texture};
+use l2_audio::{Audio, Group, Music, Sound};
 use l2_ecs::World;
 use l2_render::{
     Acquired, ColorSpace, GpuContext, GpuError, Renderer, Sampling, Scene, TextureHandle,
@@ -22,7 +23,10 @@ use winit::{
     window::{CursorGrabMode, Window, WindowId},
 };
 
-use crate::{Input, KeyCode, Model, Time, components, gui::Gui, physics::Physics, ui_input};
+use crate::{
+    Input, KeyCode, Model, Time, components, gui::Gui, physics::Physics, sound::SoundSources,
+    ui_input,
+};
 
 /// Any error, for games to report why they could not start.
 pub type BoxError = Box<dyn Error + Send + Sync>;
@@ -90,6 +94,8 @@ pub trait Game: Sized {
     /// [`ModelRenderer`](crate::ModelRenderer) or [`Light`](crate::Light) are
     /// already in the scene; anything else can be added, such as flat shapes on
     /// the [`Canvas`](l2_render::Canvas).
+    ///
+    /// Sounds are heard from where the camera is.
     fn render(&self, engine: &Engine, scene: &mut Scene);
 }
 
@@ -100,6 +106,7 @@ pub struct Engine {
     pub input: Input,
     pub time: Time,
     pub renderer: Renderer,
+    pub audio: Audio,
     /// Makes the user interface larger, in addition to the
     /// [`scale_factor`](Self::scale_factor).
     pub ui_scale: f32,
@@ -141,14 +148,21 @@ impl Engine {
     /// Loads a TrueType or OpenType font for the user interface. Load each weight of
     /// a family from its own file; all of them give the same font.
     pub fn load_font(&mut self, path: impl AsRef<Path>) -> Result<Font, LoadError> {
-        let path = path.as_ref();
-        let error = |kind| LoadError {
-            path: path.to_owned(),
-            kind,
-        };
-        let data = std::fs::read(path).map_err(|e| error(e.into()))?;
-        let font = self.interface.add_font(data);
-        font.ok_or_else(|| error(LoadErrorKind::Invalid("this is not a font".into())))
+        load(path, |data| {
+            let font = self.interface.add_font(data);
+            font.ok_or("this is not a font")
+        })
+    }
+
+    /// Loads a sound effect from a WAV, Ogg Vorbis, FLAC or MP3 file. Load each file
+    /// once, and clone the result.
+    pub fn load_sound(&self, path: impl AsRef<Path>) -> Result<Sound, LoadError> {
+        load(path, Sound::decode)
+    }
+
+    /// Loads music from an Ogg Vorbis, FLAC, MP3 or WAV file.
+    pub fn load_music(&self, path: impl AsRef<Path>) -> Result<Music, LoadError> {
+        load(path, Music::decode)
     }
 
     /// Changes the look of the user interface's widgets.
@@ -189,6 +203,19 @@ impl Engine {
     }
 }
 
+fn load<T, E: ToString>(
+    path: impl AsRef<Path>,
+    decode: impl FnOnce(Vec<u8>) -> Result<T, E>,
+) -> Result<T, LoadError> {
+    let path = path.as_ref();
+    let error = |kind| LoadError {
+        path: path.to_owned(),
+        kind,
+    };
+    let data = std::fs::read(path).map_err(|e| error(e.into()))?;
+    decode(data).map_err(|e| error(LoadErrorKind::Invalid(e.to_string())))
+}
+
 /// Opens a window and runs the game until it exits.
 pub fn run<G: Game>(config: WindowConfig) -> Result<(), EngineError> {
     let event_loop = EventLoop::new()?;
@@ -213,6 +240,7 @@ struct Running<G> {
     game: G,
     engine: Engine,
     gui: Gui,
+    sound_sources: SoundSources,
     scene: Scene,
     /// `None` only while being recreated.
     surface: Option<WindowSurface>,
@@ -305,6 +333,7 @@ impl<G: Game> Running<G> {
             input: Input::default(),
             time: Time::new(),
             renderer: Renderer::new(&gpu, surface.format()),
+            audio: Audio::new(),
             ui_scale: 1.0,
             interface: Interface::new(),
             window,
@@ -319,6 +348,7 @@ impl<G: Game> Running<G> {
             game,
             engine,
             gui,
+            sound_sources: SoundSources::default(),
             scene: Scene::default(),
             surface: Some(surface),
             gpu,
@@ -345,8 +375,21 @@ impl<G: Game> Running<G> {
         self.engine.input.end_frame();
 
         self.draw()?;
+        self.update_audio();
         self.engine.window.request_redraw();
         Ok(())
+    }
+
+    fn update_audio(&mut self) {
+        let Engine {
+            audio, time, world, ..
+        } = &mut self.engine;
+        // Drawing has just placed the camera.
+        let camera = &self.scene.camera;
+        audio.set_listener(camera.position, camera.rotation);
+        audio.set_group_paused(Group::Effects, time.paused());
+        self.sound_sources.update(world, audio);
+        audio.update();
     }
 
     fn run_ui(&mut self) {

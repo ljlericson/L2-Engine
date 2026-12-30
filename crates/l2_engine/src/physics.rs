@@ -150,13 +150,23 @@ pub struct Velocity {
 impl Component for Velocity {}
 
 /// Two colliders began or stopped touching.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Collision {
     pub entities: [Entity; 2],
     /// Whether they began to touch, rather than stopped.
     pub started: bool,
     /// Whether at least one of them is a [sensor](Collider::sensor).
     pub sensor: bool,
+    /// How they hit each other, unless they stopped touching or one is a sensor.
+    pub impact: Option<Impact>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Impact {
+    pub position: Vec3,
+    /// How fast the surfaces approached each other, in m/s. Sliding along each other
+    /// does not count.
+    pub speed: f32,
 }
 
 impl Collision {
@@ -437,11 +447,14 @@ impl Physics {
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
         self.collisions.clear();
-        self.collisions.extend(events.iter().map(|event| Collision {
-            entities: [event.collider1(), event.collider2()].map(|handle| self.entities[&handle]),
-            started: event.started(),
-            sensor: event.sensor(),
-        }));
+        self.collisions
+            .extend(events.iter().map(|(event, impact)| Collision {
+                entities:
+                    [event.collider1(), event.collider2()].map(|handle| self.entities[&handle]),
+                started: event.started(),
+                sensor: event.sensor(),
+                impact: *impact,
+            }));
         // Only now, because events can mention colliders that were just removed.
         let colliders = &self.simulation.colliders;
         self.entities
@@ -526,18 +539,20 @@ fn configure(
 
 /// Collects what happens during a step.
 #[derive(Default)]
-struct Events(Mutex<Vec<rapier::CollisionEvent>>);
+struct Events(Mutex<Vec<(rapier::CollisionEvent, Option<Impact>)>>);
 
 impl rapier::EventHandler for Events {
     fn handle_collision_event(
         &self,
-        _: &rapier::RigidBodySet,
-        _: &rapier::ColliderSet,
+        bodies: &rapier::RigidBodySet,
+        colliders: &rapier::ColliderSet,
         event: rapier::CollisionEvent,
-        _: Option<&rapier::ContactPair>,
+        pair: Option<&rapier::ContactPair>,
     ) {
+        let pair = pair.filter(|_| event.started());
+        let impact = pair.and_then(|pair| impact(bodies, colliders, pair));
         let mut events = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        events.push(event);
+        events.push((event, impact));
     }
 
     fn handle_contact_force_event(
@@ -551,6 +566,29 @@ impl rapier::EventHandler for Events {
     }
 
     fn handle_soft_body_tear_event(&self, _: &rapier::SoftBodySet, _: &rapier::SoftBodyTearEvent) {}
+}
+
+/// This is called before the collision changes any velocities.
+fn impact(
+    bodies: &rapier::RigidBodySet,
+    colliders: &rapier::ColliderSet,
+    pair: &rapier::ContactPair,
+) -> Option<Impact> {
+    let (manifold, contact) = pair.find_deepest_contact()?;
+    let first = colliders.get(pair.collider1)?;
+    let part = manifold.subshape_pos1().copied().unwrap_or_default();
+    let position = first.position() * (part * contact.local_p1);
+    let velocity = |body: Option<rapier::RigidBodyHandle>| {
+        let body = body.and_then(|handle| bodies.get(handle));
+        body.map_or(Vec3::ZERO, |body| {
+            from_vector(body.velocity_at_point(position))
+        })
+    };
+    let approach = velocity(manifold.data.rigid_body1) - velocity(manifold.data.rigid_body2);
+    Some(Impact {
+        position: from_vector(position),
+        speed: approach.dot(from_vector(manifold.data.normal)).max(0.0),
+    })
 }
 
 // Rapier uses a different version of glam than we do.

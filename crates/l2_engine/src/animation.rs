@@ -239,7 +239,7 @@ fn to_transform(place: &Affine3A) -> Transform {
 }
 
 /// What an [`Animator`] has made of its model in the latest two fixed updates.
-struct CurrentPose {
+pub(crate) struct CurrentPose {
     rig: Arc<Rig>,
     previous: Pose,
     current: Pose,
@@ -248,6 +248,27 @@ struct CurrentPose {
 }
 
 impl Component for CurrentPose {}
+
+impl CurrentPose {
+    pub fn rig(&self) -> &Arc<Rig> {
+        &self.rig
+    }
+
+    pub fn current(&self) -> &Pose {
+        &self.current
+    }
+
+    pub fn bones(&self) -> &[Affine3A] {
+        &self.bones
+    }
+
+    /// Shows something else than the animation.
+    pub fn replace(&mut self, previous: Pose, current: Pose) {
+        self.bones = self.rig.place(&current);
+        self.previous = previous;
+        self.current = current;
+    }
+}
 
 /// Moves all characters.
 #[derive(Default)]

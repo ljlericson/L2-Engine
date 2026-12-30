@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use glam::{Affine3A, Mat4};
+use glam::{Affine3A, Mat4, Vec3};
 use l2_animation::Rig;
 use l2_assets::ModelData;
 use l2_render::{MaterialHandle, MeshHandle, Renderer, TextureHandle};
@@ -31,6 +31,8 @@ pub(crate) struct Uploaded {
     pub rig: Arc<Rig>,
     /// Where the bones are while nothing moves them.
     pub rest: Vec<Affine3A>,
+    /// Some points on the surface around each bone, while nothing moves.
+    pub surface: Vec<Vec<Vec3>>,
     // More than `parts` uses if the model was replaced by a smaller one.
     meshes: Vec<MeshHandle>,
     textures: Vec<TextureHandle>,
@@ -56,6 +58,15 @@ impl Model {
     #[cfg(test)]
     pub(crate) fn replace_for_test(&self, rig: Rig) {
         self.0.set(Self::for_test(rig).0.get());
+    }
+
+    /// A model from a file, without anything to see.
+    #[cfg(test)]
+    pub(crate) fn from_data_for_test(data: &ModelData) -> Self {
+        let bones = Self::for_test(data.rig.clone());
+        let mut contents = Uploaded::clone(&bones.contents());
+        contents.surface = surface(data);
+        Self(Shared::new(contents))
     }
 
     /// Only bones, without anything to see.
@@ -116,5 +127,41 @@ impl Uploaded {
         self.parts = parts.collect();
         self.rest = data.rig.place(&data.rig.skeleton.rest_pose());
         self.rig = Arc::new(data.rig.clone());
+        self.surface = surface(data);
     }
+}
+
+/// Assigns every vertex to the bone that moves it the most. Of many vertices, only some are
+/// used.
+pub(crate) fn surface(data: &ModelData) -> Vec<Vec<Vec3>> {
+    /// Per bone.
+    const ENOUGH: usize = 256;
+
+    let mut surface = vec![Vec::new(); data.rig.skeleton.bones().len()];
+    if data.rig.skins.is_empty() {
+        // Nobody asks for the bones of a crate.
+        return surface;
+    }
+    for part in &data.parts {
+        let positions = data.positions(part);
+        let mesh = &data.meshes[part.mesh];
+        for (i, position) in positions.into_iter().enumerate() {
+            let bone = match part.skin {
+                Some(skin) => {
+                    let influences = mesh.skin[i];
+                    let strongest = (0..influences.weights.len())
+                        .max_by(|a, b| influences.weights[*a].total_cmp(&influences.weights[*b]));
+                    let bone = influences.bones[strongest.unwrap_or(0)];
+                    data.rig.skins[skin].bones[usize::from(bone)]
+                }
+                None => part.bone,
+            };
+            surface[bone].push(position);
+        }
+    }
+    for points in &mut surface {
+        let step = points.len().div_ceil(ENOUGH).max(1);
+        *points = points.iter().step_by(step).copied().collect();
+    }
+    surface
 }

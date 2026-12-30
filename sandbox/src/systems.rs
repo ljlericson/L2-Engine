@@ -5,8 +5,10 @@ use l2_engine::{
     animation::Animator,
     audio::{Place, Playback, Sound},
     ecs::{Commands, Component, Entity, World},
-    hierarchy::lineage,
+    hierarchy::{lineage, world_transform},
     math::{Quat, Vec3},
+    physics::RigidBody,
+    ragdoll::{Ragdoll, RagdollState},
     scene::{LoadContext, Name, SaveContext, SceneComponent},
 };
 use serde::{Deserialize, Serialize};
@@ -130,8 +132,14 @@ pub fn stroll(world: &World, visitor: Vec3, dt: f32) {
     const TURN: f32 = 6.0;
 
     let flat = |v: Vec3| Vec3::new(v.x, 0.0, v.z);
-    let mut query = world.query::<(&mut Transform, &mut Animator, &mut Stroll)>();
-    for (transform, animator, stroll) in query.iter() {
+    let mut query = world.query::<(&mut Transform, &mut Animator, &mut Stroll, Option<&Ragdoll>)>();
+    for (transform, animator, stroll, ragdoll) in query.iter() {
+        if ragdoll.is_some_and(Ragdoll::in_control) {
+            // Busy with something else.
+            animator.speed = 1.0;
+            animator.play("idle", 0.2);
+            continue;
+        }
         let to_visitor = flat(visitor - transform.translation);
         let limit = if stroll.greeted { FAR } else { NEAR };
         let direction = if to_visitor.length() < limit {
@@ -163,6 +171,48 @@ pub fn stroll(world: &World, visitor: Vec3, dt: f32) {
         let facing = Quat::from_rotation_y(direction.x.atan2(direction.z));
         let amount = 1.0 - (-TURN * dt).exp();
         transform.rotation = transform.rotation.slerp(facing, amount).normalize();
+    }
+}
+
+/// Pushes everything near a point away from it.
+pub fn blast(engine: &mut Engine, center: Vec3) {
+    /// In meters.
+    const RADIUS: f32 = 4.5;
+    /// In m/s, for something right in the center.
+    const SPEED: f32 = 7.0;
+    /// In kg. Heavier things are moved less.
+    const HEAVY: f32 = 100.0;
+
+    let world = &engine.world;
+    let mut bodies = world.query::<(Entity, &Transform, Option<&RigidBody>, Option<&Ragdoll>)>();
+    let bodies = bodies
+        .iter()
+        .filter(|(.., body, ragdoll)| body.is_some() || ragdoll.is_some());
+    for (entity, _, _, ragdoll) in bodies {
+        let Some(mut place) = world_transform(world, entity).map(|place| place.translation) else {
+            continue;
+        };
+        if ragdoll.is_some_and(|ragdoll| ragdoll.state() != RagdollState::Down) {
+            // The feet are not where most of a person is.
+            place.y += 1.1;
+        }
+        let away = place - center;
+        let closeness = 1.0 - away.length() / RADIUS;
+        let Some(mass) = engine.physics.mass(entity).filter(|_| closeness > 0.0) else {
+            continue;
+        };
+        let direction = (away + Vec3::Y * 0.4).normalize_or(Vec3::Y);
+        let impulse = direction * closeness * SPEED * mass.min(HEAVY);
+        if ragdoll.is_some() {
+            // The legs fly ahead.
+            let legs = place - Vec3::Y * 0.5;
+            engine
+                .physics
+                .apply_impulse_at(entity, impulse * 0.35, legs);
+            engine.physics.apply_impulse(entity, impulse * 0.65);
+        } else {
+            engine.physics.apply_impulse(entity, impulse);
+        }
     }
 }
 

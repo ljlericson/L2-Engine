@@ -20,6 +20,7 @@ pub struct Settings {
     pub exposure: f32,
     pub bloom: f32,
     pub lamps: LampSettings,
+    pub people: PeopleSettings,
     /// Upward acceleration in m/s².
     pub gravity: f32,
 }
@@ -32,6 +33,13 @@ pub struct LampSettings {
     /// Multiplies the usual size.
     pub size: f32,
     pub shadows: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct PeopleSettings {
+    /// See [`Ragdoll::strength`](l2_engine::ragdoll::Ragdoll::strength).
+    pub strength: f32,
+    pub unconscious: bool,
 }
 
 impl Default for Settings {
@@ -49,6 +57,10 @@ impl Default for Settings {
                 brightness: 1.0,
                 size: 1.0,
                 shadows: true,
+            },
+            people: PeopleSettings {
+                strength: 1.0,
+                unconscious: false,
             },
             gravity: -9.81,
         }
@@ -142,6 +154,12 @@ impl Sandbox {
                     self.throw_ball(engine);
                 }
             });
+        });
+        section(ui, "People", |ui| {
+            let people = &mut self.settings.people;
+            // At 0, they cannot even stand.
+            ui.add(Slider::new(&mut people.strength, 0.0..=2.0).text("Strength"));
+            ui.checkbox(&mut people.unconscious, "Unconscious");
         });
         show_exhibit_clips(engine, ui);
         section(ui, "Scene", |ui| {

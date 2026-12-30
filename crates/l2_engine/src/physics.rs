@@ -53,6 +53,7 @@ pub use shape::{Geometry, Shape};
 use crate::{
     PreviousTransform, Transform,
     hierarchy::{Parent, lineage, local_transform, origin, place_in_parent, world_transform},
+    ragdoll::{Hooks, Ragdoll, Ragdolls},
 };
 
 /// Makes an entity solid. Without a [`RigidBody`] it stands still, like a wall.
@@ -219,6 +220,7 @@ pub struct Physics {
     bodies: BTreeMap<Entity, Body>,
     parts: BTreeMap<Entity, Part>,
     entities: HashMap<rapier::ColliderHandle, Entity>,
+    ragdolls: Ragdolls,
     impulses: Vec<Impulse>,
     collisions: Vec<Collision>,
     steps: u64,
@@ -285,6 +287,7 @@ impl Physics {
             bodies: BTreeMap::new(),
             parts: BTreeMap::new(),
             entities: HashMap::new(),
+            ragdolls: Ragdolls::default(),
             impulses: Vec::new(),
             collisions: Vec::new(),
             steps: 0,
@@ -323,11 +326,24 @@ impl Physics {
         });
     }
 
-    /// The mass of a dynamic body in kilograms. `None` for other entities and
-    /// before the first step.
+    /// The mass of a dynamic body or [`Ragdoll`] in kilograms. `None` for other entities
+    /// and before the first step.
     pub fn mass(&self, entity: Entity) -> Option<f32> {
+        if let Some(mass) = self.ragdolls.mass(entity) {
+            return Some(mass);
+        }
         let body = &self.simulation.bodies[self.body(entity)?.handle];
         body.is_dynamic().then(|| body.mass())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn doll(&self, entity: Entity) -> &crate::ragdoll::Doll {
+        self.ragdolls.doll(entity)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn simulation(&self) -> &rapier::PhysicsWorld {
+        &self.simulation
     }
 
     /// The body that an entity is, or is a part of.
@@ -374,6 +390,8 @@ impl Physics {
     /// fixed update.
     pub(crate) fn step(&mut self, world: &mut World, dt: f32) {
         self.steps += 1;
+        self.ragdolls
+            .read(world, &mut self.simulation, &mut self.entities);
         self.read_components(world);
         self.remove_missing();
         self.finish_bodies();
@@ -386,24 +404,27 @@ impl Physics {
             self.simulation.wake_up_all(true);
         }
         self.simulation.integration_parameters.dt = dt;
-        self.simulation.step_with_events(&(), &events);
+        self.ragdolls.act(world, &mut self.simulation, dt);
+        self.simulation.step_with_events(&Hooks, &events);
 
         self.store_collisions(events);
         self.write_components(world);
+        self.ragdolls.write(world, &self.simulation);
     }
 
     /// Brings the simulation up to date with changes made by the game.
     fn read_components(&mut self, world: &mut World) {
         let mut commands = Commands::new();
-        let mut query = world.query::<(
+        type Solid<'a> = (
             Entity,
-            &Collider,
-            &Transform,
-            Option<&Parent>,
-            Option<&RigidBody>,
-            Option<&Velocity>,
-            Option<&PreviousTransform>,
-        )>();
+            &'a Collider,
+            &'a Transform,
+            Option<&'a Parent>,
+            Option<&'a RigidBody>,
+            Option<&'a Velocity>,
+            Option<&'a PreviousTransform>,
+        );
+        let mut query = world.query_filtered::<Solid, Without<Ragdoll>>();
         let mut statics_changed = false;
         for (entity, collider, transform, parent, rigid_body, velocity, previous) in query.iter() {
             let (components, placement) = if parent.is_some() {
@@ -535,6 +556,10 @@ impl Physics {
 
     fn push(&mut self) {
         for push in mem::take(&mut self.impulses) {
+            if self.ragdolls.contains(push.entity) {
+                self.ragdolls.push(push.entity, push.impulse, push.point);
+                continue;
+            }
             let Some(handle) = self.body(push.entity).map(|body| body.handle) else {
                 continue;
             };
@@ -553,14 +578,32 @@ impl Physics {
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
         self.collisions.clear();
-        self.collisions
-            .extend(events.iter().map(|(event, impact)| Collision {
-                entities:
-                    [event.collider1(), event.collider2()].map(|handle| self.entities[&handle]),
+        for (event, impact) in &events {
+            let colliders = [event.collider1(), event.collider2()];
+            let entities = colliders.map(|handle| self.entities[&handle]);
+            if entities[0] == entities[1] {
+                // Someone who touches themselves.
+                continue;
+            }
+            self.collisions.push(Collision {
+                entities,
                 started: event.started(),
                 sensor: event.sensor(),
-                impact: *impact,
-            }));
+                impact: impact.as_ref().map(|(impact, _)| *impact),
+            });
+            let Some((impact, momentum)) = impact else {
+                continue;
+            };
+            for (i, sign) in [(0, -1.0), (1, 1.0)] {
+                self.ragdolls.feel(
+                    entities[i],
+                    colliders[i],
+                    impact.position,
+                    *momentum * sign,
+                    &self.simulation,
+                );
+            }
+        }
         // Only now, because events can mention colliders that were just removed.
         let colliders = &self.simulation.colliders;
         self.entities
@@ -783,7 +826,7 @@ impl Part {
 
 /// Collects what happens during a step.
 #[derive(Default)]
-struct Events(Mutex<Vec<(rapier::CollisionEvent, Option<Impact>)>>);
+struct Events(Mutex<Vec<(rapier::CollisionEvent, Option<(Impact, Vec3)>)>>);
 
 impl rapier::EventHandler for Events {
     fn handle_collision_event(
@@ -812,12 +855,13 @@ impl rapier::EventHandler for Events {
     fn handle_soft_body_tear_event(&self, _: &rapier::SoftBodySet, _: &rapier::SoftBodyTearEvent) {}
 }
 
-/// This is called before the collision changes any velocities.
+/// Also returns the momentum that the first body gives to the second, roughly. This is
+/// called before the collision changes any velocities.
 fn impact(
     bodies: &rapier::RigidBodySet,
     colliders: &rapier::ColliderSet,
     pair: &rapier::ContactPair,
-) -> Option<Impact> {
+) -> Option<(Impact, Vec3)> {
     let (manifold, contact) = pair.find_deepest_contact()?;
     let first = colliders.get(pair.collider1)?;
     let part = manifold.subshape_pos1().copied().unwrap_or_default();
@@ -829,19 +873,28 @@ fn impact(
         })
     };
     let approach = velocity(manifold.data.rigid_body1) - velocity(manifold.data.rigid_body2);
-    Some(Impact {
+    let normal = from_vector(manifold.data.normal);
+    let impact = Impact {
         position: from_vector(position),
-        speed: approach.dot(from_vector(manifold.data.normal)).max(0.0),
-    })
+        speed: approach.dot(normal).max(0.0),
+    };
+    // What stands still, such as the ground, does not hurt anyone who only steps on it.
+    let mass = |body: Option<rapier::RigidBodyHandle>| {
+        let body = body.and_then(|handle| bodies.get(handle));
+        let body = body.filter(|body| body.is_dynamic());
+        body.map_or(0.0, |body| body.mass())
+    };
+    let lighter = mass(manifold.data.rigid_body1).min(mass(manifold.data.rigid_body2));
+    Some((impact, normal * impact.speed * lighter))
 }
 
 // Rapier uses a different version of glam than we do.
 
-fn vector(v: Vec3) -> rapier::Vector {
+pub(crate) fn vector(v: Vec3) -> rapier::Vector {
     rapier::Vector::from_array(v.to_array())
 }
 
-fn from_vector(v: rapier::Vector) -> Vec3 {
+pub(crate) fn from_vector(v: rapier::Vector) -> Vec3 {
     Vec3::from_array(v.to_array())
 }
 

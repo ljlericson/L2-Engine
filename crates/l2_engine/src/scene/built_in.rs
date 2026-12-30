@@ -11,6 +11,7 @@ use crate::{
     BoxError, Light, MeshRenderer, ModelRenderer, SoundSource, Transform,
     animation::{Animator, BoneAttachment},
     physics::{Collider, Geometry, RigidBody, Shape, Velocity},
+    ragdoll::Ragdoll,
 };
 
 pub(super) fn component_types() -> Vec<ComponentType> {
@@ -22,6 +23,7 @@ pub(super) fn component_types() -> Vec<ComponentType> {
         ComponentType::new::<MeshRenderer>("mesh"),
         ComponentType::new::<ModelRenderer>("model"),
         ComponentType::new::<Animator>("animation"),
+        ComponentType::new::<Ragdoll>("ragdoll"),
         ComponentType::new::<Light>("light"),
         ComponentType::new::<Collider>("collider"),
         ComponentType::new::<RigidBody>("rigid_body"),

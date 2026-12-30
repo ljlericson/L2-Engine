@@ -11,18 +11,19 @@ use std::{
     process::ExitCode,
 };
 
-use debug_panel::{FrameTime, LampSettings, Settings};
+use debug_panel::{FrameTime, LampSettings, PeopleSettings, Settings};
 use fly_camera::FlyCamera;
 use l2_engine::{
     BoxError, Engine, Game, KeyCode, Light, MeshRenderer, Model, ModelRenderer, MouseButton,
     SoundSource, Transform, WindowConfig,
     animation::Animator,
     assets::{LoadError, ModelData, load_model},
-    audio::{Group, Playback, Sound},
+    audio::{Group, Place, Playback, Sound},
     ecs::{Commands, Entity},
     egui,
     math::{Mat4, Vec2, Vec3, Vec4},
     physics::{Collider, Geometry, Shape, Velocity},
+    ragdoll::Ragdoll,
     render::{Atmosphere, Canvas, Material, PointLight, Rect, Scene, Sky},
     scene::SceneId,
     ui::Ui,
@@ -32,6 +33,8 @@ use systems::Lamp;
 /// Meters per second.
 const THROW_SPEED: f32 = 14.0;
 const SHOVE_SPEED: f32 = 4.0;
+/// People are pushed as hard as another person can.
+const SHOVE_PERSON_SPEED: f32 = 1.7;
 
 const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets");
 
@@ -161,6 +164,9 @@ impl Game for Sandbox {
         if engine.input.mouse_just_pressed(MouseButton::Left) {
             self.shove(engine);
         }
+        if engine.input.key_just_pressed(KeyCode::KeyG) {
+            self.blast(engine);
+        }
 
         let dt = engine.time.delta();
         let settings = &mut self.settings;
@@ -180,12 +186,15 @@ impl Game for Sandbox {
     }
 
     fn debug_ui(&mut self, engine: &mut Engine, ui: &mut egui::Ui) {
-        let lamps = self.settings.lamps;
+        let Settings { lamps, people, .. } = self.settings;
         if self.settings.panel_open {
             self.show_panel(engine, ui.ctx());
         }
         if self.settings.lamps != lamps {
             update_lamps(engine, &self.settings.lamps);
+        }
+        if self.settings.people != people {
+            update_people(engine, &self.settings.people);
         }
     }
 
@@ -284,6 +293,18 @@ fn update_lamps(engine: &mut Engine, settings: &LampSettings) {
     commands.apply(world);
 }
 
+/// Makes everyone as strong as the settings say.
+fn update_people(engine: &mut Engine, settings: &PeopleSettings) {
+    for ragdoll in engine.world.query::<&mut Ragdoll>().iter() {
+        ragdoll.strength = settings.strength;
+        if settings.unconscious {
+            ragdoll.knock_out(f32::INFINITY);
+        } else {
+            ragdoll.wake_up();
+        }
+    }
+}
+
 /// Looks as bright as the light that a sphere gives off.
 fn glow(color: Vec3, radius: f32) -> Material {
     Material {
@@ -302,6 +323,9 @@ impl Sandbox {
             }
         }
         update_lamps(engine, &self.settings.lamps);
+        if self.settings.people != Settings::default().people {
+            update_people(engine, &self.settings.people);
+        }
     }
 
     /// Replaces the scene.
@@ -389,8 +413,30 @@ impl Sandbox {
         if let Some(hit) = physics.raycast(self.camera.position(), forward, 50.0)
             && let Some(mass) = physics.mass(hit.entity)
         {
-            physics.apply_impulse_at(hit.entity, forward * mass * SHOVE_SPEED, hit.point);
+            let speed = match engine.world.get::<Ragdoll>(hit.entity) {
+                Some(_) => SHOVE_PERSON_SPEED,
+                None => SHOVE_SPEED,
+            };
+            physics.apply_impulse_at(hit.entity, forward * mass * speed, hit.point);
         }
+    }
+
+    /// Lets something invisible explode in the center of the view.
+    fn blast(&self, engine: &mut Engine) {
+        let (from, forward) = (self.camera.position(), self.camera.forward());
+        let Some(hit) = engine.physics.raycast(from, forward, 50.0) else {
+            return;
+        };
+        systems::blast(engine, hit.point);
+        let playback = Playback {
+            speed: 0.35,
+            place: Some(Place {
+                radius: 3.0,
+                ..Place::new(hit.point)
+            }),
+            ..Default::default()
+        };
+        engine.audio.play_with(&self.throw_sound, playback);
     }
 }
 

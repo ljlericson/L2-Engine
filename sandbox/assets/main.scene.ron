@@ -113,17 +113,23 @@
                 (prefab: "wood", transform: (translation: (0.64, 0.37, 0.34), scale: (0.07, 0.74, 0.07))),
             ],
         ),
-        // Has a smooth surface that follows the bones of its model.
+        // Has a smooth surface that follows the bones of its model. Throw something at
+        // them, and the physics take over from the animation.
         "person": (
             model: "character.glb",
             animation: (clip: "idle"),
-            collider: (shape: Capsule(radius: 0.25, height: 1.75), offset: (0, 0.875, 0)),
-            rigid_body: (kind: Kinematic),
+            ragdoll: (),
             impact_sound: (sound: "sounds/hit_ball.wav", volume: 0.6, speed: 0.4),
             children: [
                 // The transform is relative to the bone.
                 (name: "lantern", prefab: "lamp", bone: "hand_l", transform: (translation: (0.09, -0.12, 0.05))),
             ],
+        ),
+        "bystander": (
+            model: "character.glb",
+            animation: (clip: "idle"),
+            ragdoll: (),
+            impact_sound: (sound: "sounds/hit_ball.wav", volume: 0.6, speed: 0.4),
         ),
         // An arm of the carousel, with a lamp at its end.
         "arm": (
@@ -199,6 +205,12 @@
             transform: (translation: (0.1, 0, 7)),
             stroll: (center: (-1.1, 0, 7), radius: 1.2, speed: 1.1),
         ),
+        // They stand so close that one can knock over the others.
+        (name: "bystander 1", prefab: "bystander", transform: (translation: (1.5, 0, 6.2), rotation: (0, 25, 0))),
+        (name: "bystander 2", prefab: "bystander", transform: (translation: (2.4, 0, 6), rotation: (0, -40, 0)), animation: (clip: "idle", time: 1.3)),
+        (name: "bystander 3", prefab: "bystander", transform: (translation: (1.9, 0, 5.2), rotation: (0, 5, 0)), animation: (clip: "idle", time: 2.6)),
+        // Has a wall to lean on.
+        (name: "bystander 4", prefab: "bystander", transform: (translation: (-4.35, 0, 4.4), rotation: (0, 135, 0)), animation: (clip: "idle", time: 3.4)),
 
         (prefab: "table", transform: (translation: (4.2, 0, 5.8), rotation: (0, 20, 0))),
         (prefab: "crate", transform: (translation: (4.2, 0.95, 5.8), scale: 0.3)),

@@ -9,11 +9,12 @@ use l2_engine::{
 
 use crate::{BALLS, Sandbox, debug_panel::clock};
 
-const HINTS: [(&str, &str); 5] = [
+const HINTS: [(&str, &str); 6] = [
     ("WASD", "move"),
     ("Right mouse", "look"),
     ("Left mouse", "shove"),
     ("Space", "throw crate"),
+    ("G", "blast"),
     ("Esc", "menu"),
 ];
 

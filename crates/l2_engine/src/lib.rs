@@ -1,6 +1,6 @@
 //! L2-Engine's main loop: window, input, timing, [`physics`], [parents and
-//! children](hierarchy), [animated characters](animation), [scene files](scene), the [`Game`] trait, and the components
-//! the engine itself understands.
+//! children](hierarchy), [animated characters](animation) that can [fall](ragdoll), [scene
+//! files](scene), the [`Game`] trait, and the components the engine itself understands.
 
 pub mod animation;
 mod app;
@@ -11,6 +11,7 @@ mod input;
 mod library;
 mod model;
 pub mod physics;
+pub mod ragdoll;
 pub mod scene;
 mod shared;
 mod sound;

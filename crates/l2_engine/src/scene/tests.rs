@@ -11,6 +11,7 @@ use crate::{
     animation::{Animator, BoneAttachment},
     hierarchy::{children, detach},
     physics::{BodyKind, Collider, RigidBody, Shape, Velocity},
+    ragdoll::{BodyPart, Ragdoll},
     test_util::TestDirectory,
 };
 
@@ -733,6 +734,25 @@ fn saving_over_the_file_keeps_track_of_children() {
         test.save(id, "main.ron"),
         text.replace("(0.0, 3.0, 0.0)", "(0.0, 9.0, 0.0)")
     );
+}
+
+#[test]
+fn ragdolls_can_name_their_bones() {
+    let mut test = Test::new("ragdoll");
+    let id = test.load(
+        r#"(entities: [
+            (name: "usual", ragdoll: ()),
+            (name: "giant", ragdoll: (mass: 300, bones: {LeftHand: "claw", Head: "neck 1"})),
+        ])"#,
+    );
+    let text = test.save(id.unwrap(), "saved.ron");
+    assert!(text.contains(r#"LeftHand: "claw""#), "{text}");
+    assert_eq!(test.get::<Ragdoll>("usual"), Ragdoll::default());
+    let giant = test.get::<Ragdoll>("giant");
+    assert_eq!((giant.mass, giant.strength), (300.0, 1.0));
+    assert_eq!(giant.bones[&BodyPart::Head], "neck 1");
+    let problem = test.load(r#"(entities: [(ragdoll: (bones: {Tail: "tail"}))])"#);
+    assert!(problem.unwrap_err().contains("Tail"));
 }
 
 #[test]

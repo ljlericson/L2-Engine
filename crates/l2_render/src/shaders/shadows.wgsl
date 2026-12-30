@@ -1,0 +1,177 @@
+// How much light reaches a point from the sun and from point lights.
+
+struct PointLight {
+    // w: distance at which the light ends.
+    position: vec4f,
+    // Light arriving at a distance of one meter. w: radius of the source.
+    color: vec4f,
+    // x: index of the shadow map or -1, y: its near plane.
+    shadow: vec4f,
+}
+
+struct PointLights {
+    count: vec4u,
+    sources: array<PointLight, 256>,
+}
+
+@group(2) @binding(0) var shadow_map: texture_depth_2d_array;
+@group(2) @binding(1) var shadow_sampler: sampler_comparison;
+@group(2) @binding(2) var sky_diffuse: texture_cube<f32>;
+@group(2) @binding(3) var sky_specular: texture_cube<f32>;
+@group(2) @binding(4) var linear_sampler: sampler;
+@group(2) @binding(5) var ambient_occlusion: texture_2d<f32>;
+@group(2) @binding(6) var cloud_shadow_map: texture_2d<f32>;
+@group(2) @binding(7) var<uniform> lights: PointLights;
+@group(2) @binding(8) var light_shadow_maps: texture_depth_cube_array;
+@group(2) @binding(9) var nearest_sampler: sampler;
+
+// How much sunlight gets past the objects of the scene, from 0 to 1.
+//
+// The blur grows with the distance between the point and whatever blocks the
+// sun, like a real penumbra (percentage-closer soft shadows, Fernando 2005).
+fn sun_visibility(position: vec3f, normal: vec3f, pixel: vec2f) -> f32 {
+    let noise = pixel_noise(pixel);
+    // Use the sharpest cascade that contains the point. The noise hides the seam.
+    // Beyond the depth of a map, its contents say nothing about the point.
+    var cascade = 0;
+    var info: vec4f;
+    var coords: vec3f;
+    loop {
+        if cascade == 4 {
+            return 1.0;
+        }
+        info = frame.cascade_info[cascade];
+        // Moving off the surface keeps it from shadowing itself.
+        let offset_position = position + normal * info.z * 1.5;
+        coords = (frame.cascade_matrices[cascade] * vec4f(offset_position, 1.0)).xyz;
+        if max(abs(coords.x), abs(coords.y)) < 0.95 - 0.08 * noise && coords.z < 0.99 {
+            break;
+        }
+        cascade++;
+    }
+    let uv = coords.xy * vec2f(0.5, -0.5) + 0.5;
+    let map_size = f32(textureDimensions(shadow_map).x);
+    let width = info.x;
+    let depth_range = info.y;
+    let texel = info.z;
+    let depth = coords.z - 0.5 * texel / depth_range;
+
+    // How depth changes across the surface, so that samples to the side are
+    // compared with the depth of the surface there.
+    let toward_sun = max(dot(normal, frame.to_sun.xyz), 0.1);
+    let slope = vec2f(dot(normal, frame.sun_right.xyz), dot(normal, frame.sun_up.xyz))
+        / toward_sun / depth_range;
+
+    let max_radius = 0.02 * width;
+    let search_radius = clamp(frame.to_sun.w * 20.0, 2.0 * texel, max_radius);
+    var blocker_depth = 0.0;
+    var blockers = 0.0;
+    const SEARCH_SAMPLES = 16u;
+    for (var i = 0u; i < SEARCH_SAMPLES; i++) {
+        let offset = disk_sample(i, SEARCH_SAMPLES, noise) * search_radius;
+        let sample_uv = uv + offset * vec2f(1.0, -1.0) / width;
+        let sample = textureLoad(shadow_map, vec2i(sample_uv * map_size), cascade, 0);
+        if sample < depth + dot(offset, slope) {
+            blocker_depth += sample;
+            blockers += 1.0;
+        }
+    }
+    if blockers == 0.0 {
+        return 1.0;
+    }
+    let distance = max(depth - blocker_depth / blockers, 0.0) * depth_range;
+    let radius = clamp(distance * frame.to_sun.w, 1.25 * texel, max_radius);
+
+    var visibility = 0.0;
+    const FILTER_SAMPLES = 32u;
+    for (var i = 0u; i < FILTER_SAMPLES; i++) {
+        let offset = disk_sample(i, FILTER_SAMPLES, noise) * radius;
+        let sample_uv = uv + offset * vec2f(1.0, -1.0) / width;
+        visibility += textureSampleCompareLevel(
+            shadow_map, shadow_sampler, sample_uv, cascade, depth + dot(offset, slope)
+        );
+    }
+    return visibility / f32(FILTER_SAMPLES);
+}
+
+// How much sunlight gets through the clouds, from 0 to 1.
+fn cloud_visibility(position: vec3f) -> f32 {
+    let width = frame.cloud_shadow.z;
+    if width == 0.0 {
+        return 1.0;
+    }
+    // The map is indexed by where the sun's rays enter the bottom of the clouds.
+    let rise = max(frame.cloud_shadow.w - position.y / 1000.0, 0.0);
+    let entry = position.xz / 1000.0 + frame.cloud_slope.xy * rise;
+    let uv = (entry - frame.cloud_shadow.xy) / width + 0.5;
+    // Mirror the map beyond its edges, which has no visible seam.
+    let mirrored = 1.0 - abs(fract(uv * 0.5) * 2.0 - 1.0);
+    return textureSampleLevel(cloud_shadow_map, linear_sampler, mirrored, 0.0).r;
+}
+
+// The depth in a cube map of a point relative to the light.
+fn cube_depth(from_light: vec3f, near: f32, bias: f32) -> f32 {
+    let along = abs(from_light);
+    return 1.0 - near / (max(along.x, max(along.y, along.z)) - bias);
+}
+
+// How much of a point light gets past the objects of the scene, from 0 to 1.
+// Works like `sun_visibility`.
+fn light_visibility(light: PointLight, position: vec3f, normal: vec3f, pixel: vec2f) -> f32 {
+    let map = i32(light.shadow.x);
+    if map < 0 {
+        return 1.0;
+    }
+    let near = light.shadow.y;
+    let noise = pixel_noise(pixel);
+    var from_light = position - light.position.xyz;
+    let along = abs(from_light);
+    let texel = 2.0 * max(along.x, max(along.y, along.z))
+        / f32(textureDimensions(light_shadow_maps).x);
+    // Moving off the surface keeps it from shadowing itself.
+    from_light += normal * texel * 1.5;
+    let bias = 0.5 * texel;
+    let distance = length(from_light);
+
+    // Samples are spread over a disk around the point that faces the light, and
+    // compared with the depth of the surface in the same direction.
+    let forward = from_light / distance;
+    let right = normalize(cross(forward, select(vec3f(0.0, 1.0, 0.0), vec3f(1.0, 0.0, 0.0), abs(forward.y) > 0.9)));
+    let up = cross(right, forward);
+    let facing = min(dot(from_light, normal), -1e-4 * distance);
+
+    let max_radius = 0.15 * distance;
+    let search_radius = clamp(light.color.w * 4.0, 2.0 * texel, max(max_radius, 2.0 * texel));
+    var penumbra = 0.0;
+    var blockers = 0.0;
+    const SEARCH_SAMPLES = 12u;
+    for (var i = 0u; i < SEARCH_SAMPLES; i++) {
+        let offset = disk_sample(i, SEARCH_SAMPLES, noise) * search_radius;
+        let direction = from_light + right * offset.x + up * offset.y;
+        let surface = direction * facing / min(dot(direction, normal), 0.5 * facing);
+        let depth = cube_depth(surface, near, bias);
+        let sample = textureSampleLevel(light_shadow_maps, nearest_sampler, direction, map, 0);
+        if sample < depth {
+            // The distance from blocker to surface, relative to that from the
+            // light to the blocker.
+            penumbra += (1.0 - sample) / (1.0 - depth) - 1.0;
+            blockers += 1.0;
+        }
+    }
+    if blockers == 0.0 {
+        return 1.0;
+    }
+    let radius = clamp(penumbra / blockers * light.color.w, 1.25 * texel, max(max_radius, 1.25 * texel));
+
+    var visibility = 0.0;
+    const FILTER_SAMPLES = 24u;
+    for (var i = 0u; i < FILTER_SAMPLES; i++) {
+        let offset = disk_sample(i, FILTER_SAMPLES, noise) * radius;
+        let direction = from_light + right * offset.x + up * offset.y;
+        let surface = direction * facing / min(dot(direction, normal), 0.5 * facing);
+        visibility += textureSampleCompareLevel(
+            light_shadow_maps, shadow_sampler, direction, map, cube_depth(surface, near, bias)
+        );
+    }
+    return visibility / f32(FILTER_SAMPLES);
+}

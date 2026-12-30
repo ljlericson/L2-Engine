@@ -10,11 +10,13 @@
 
 mod ambient_occlusion;
 mod camera;
+mod canvas;
 mod clouds;
 mod environment;
 mod frame;
 mod gpu;
 mod gpu_util;
+mod lights;
 mod material;
 mod mesh;
 mod pipelines;
@@ -26,11 +28,14 @@ mod surface;
 mod texture;
 
 pub use camera::Camera;
+pub use canvas::{Canvas, CanvasVertex, Paint, Rect};
 pub use gpu::{GpuContext, GpuError};
 pub use material::Material;
 pub use mesh::{Bounds, MeshData, Vertex};
 pub use renderer::{MaterialHandle, MeshHandle, Renderer, TextureHandle};
-pub use scene::{Atmosphere, Clouds, MeshInstance, Scene, Sky, Sun, ToneMapping};
+pub use scene::{
+    Atmosphere, Clouds, LightInstance, MeshInstance, PointLight, Scene, Sky, Sun, ToneMapping,
+};
 pub use surface::{Acquired, WindowSurface};
 pub use texture::{ColorSpace, Sampling, TextureData, Wrap};
 pub use wgpu;

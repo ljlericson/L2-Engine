@@ -7,12 +7,13 @@ use std::{
 };
 
 use glam::Vec2;
-use l2_assets::{LoadError, load_model, load_texture};
+use l2_assets::{LoadError, LoadErrorKind, load_model, load_texture};
 use l2_ecs::World;
 use l2_render::{
     Acquired, ColorSpace, GpuContext, GpuError, Renderer, Sampling, Scene, TextureHandle,
     WindowSurface, wgpu,
 };
+use l2_ui::{Font, Interface, Theme, Ui};
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
@@ -21,7 +22,7 @@ use winit::{
     window::{CursorGrabMode, Window, WindowId},
 };
 
-use crate::{Input, Model, Time, components};
+use crate::{Input, KeyCode, Model, Time, components, gui::Gui, physics::Physics, ui_input};
 
 /// Any error, for games to report why they could not start.
 pub type BoxError = Box<dyn Error + Send + Sync>;
@@ -56,31 +57,55 @@ impl Default for WindowConfig {
 }
 
 /// A game run by the engine. Each frame calls `fixed_update` zero or more
-/// times, then `update` once, then `render` once.
+/// times, each followed by a [`physics`](crate::physics) step, then `update`,
+/// `ui` and `render` once.
 pub trait Game: Sized {
     /// Loads resources and creates the initial state.
     fn new(engine: &mut Engine) -> Result<Self, BoxError>;
 
-    /// Advances the simulation by [`Time::fixed_delta`]. Put physics and game
-    /// rules here so they behave the same at any frame rate.
+    /// Advances the game by [`Time::fixed_delta`]. Put forces and game rules here
+    /// so they behave the same at any frame rate.
     fn fixed_update(&mut self, _engine: &mut Engine) {}
 
     /// Runs once per frame. Read input and move the camera here.
     fn update(&mut self, _engine: &mut Engine) {}
 
+    /// Describes the menus and information on top of the scene; see
+    /// [`l2_ui`](crate::ui). This runs once per frame, after `update`.
+    ///
+    /// Clicks on them do not show up in [`Engine::input`].
+    fn ui(&mut self, _engine: &mut Engine, _ui: &mut Ui) {}
+
+    /// Shows windows and widgets for development on top of the game, using
+    /// [`egui`]. This runs after `ui`, usually once per frame, though egui may
+    /// repeat it to settle the layout.
+    ///
+    /// Keys and clicks meant for these widgets do not show up in [`Engine::input`].
+    /// `ui` covers the whole window; to open a smaller one inside it, pass
+    /// `ui.ctx()` to [`egui::Window::show`].
+    fn debug_ui(&mut self, _engine: &mut Engine, _ui: &mut egui::Ui) {}
+
     /// Sets up the camera and lighting, which otherwise keep their values from
-    /// the previous frame. Entities with a [`MeshRenderer`](crate::MeshRenderer)
-    /// or [`ModelRenderer`](crate::ModelRenderer) are already in `scene.instances`; anything else can be added.
+    /// the previous frame. Entities with a [`MeshRenderer`](crate::MeshRenderer),
+    /// [`ModelRenderer`](crate::ModelRenderer) or [`Light`](crate::Light) are
+    /// already in the scene; anything else can be added, such as flat shapes on
+    /// the [`Canvas`](l2_render::Canvas).
     fn render(&self, engine: &Engine, scene: &mut Scene);
 }
 
 /// The engine services available to a game.
 pub struct Engine {
     pub world: World,
+    pub physics: Physics,
     pub input: Input,
     pub time: Time,
     pub renderer: Renderer,
-    window: Arc<Window>,
+    /// Makes the user interface larger, in addition to the
+    /// [`scale_factor`](Self::scale_factor).
+    pub ui_scale: f32,
+    interface: Interface,
+    pub(crate) window: Arc<Window>,
+    pub(crate) cursor_captured: bool,
     exit: bool,
 }
 
@@ -113,8 +138,42 @@ impl Engine {
             .add_texture(&load_texture(path, color_space, sampling)?))
     }
 
+    /// Loads a TrueType or OpenType font for the user interface. Load each weight of
+    /// a family from its own file; all of them give the same font.
+    pub fn load_font(&mut self, path: impl AsRef<Path>) -> Result<Font, LoadError> {
+        let path = path.as_ref();
+        let error = |kind| LoadError {
+            path: path.to_owned(),
+            kind,
+        };
+        let data = std::fs::read(path).map_err(|e| error(e.into()))?;
+        let font = self.interface.add_font(data);
+        font.ok_or_else(|| error(LoadErrorKind::Invalid("this is not a font".into())))
+    }
+
+    /// Changes the look of the user interface's widgets.
+    pub fn set_ui_theme(&mut self, theme: Theme) {
+        self.interface.theme = theme;
+    }
+
+    /// Size of the window's contents in pixels.
+    pub fn window_size(&self) -> Vec2 {
+        let size = self.window.inner_size();
+        Vec2::new(size.width as f32, size.height as f32)
+    }
+
+    /// How much larger to draw text and symbols on this screen, for example 2 if
+    /// its pixels are very small.
+    pub fn scale_factor(&self) -> f32 {
+        self.window.scale_factor() as f32
+    }
+
     /// Hides the cursor and keeps it in the window, for mouse look.
-    pub fn set_cursor_captured(&self, captured: bool) {
+    pub fn set_cursor_captured(&mut self, captured: bool) {
+        self.cursor_captured = captured;
+        if captured {
+            self.interface.pointer_left();
+        }
         let result = if captured {
             // Not every platform supports both modes.
             self.window
@@ -153,6 +212,7 @@ struct App<G> {
 struct Running<G> {
     game: G,
     engine: Engine,
+    gui: Gui,
     scene: Scene,
     /// `None` only while being recreated.
     surface: Option<WindowSurface>,
@@ -182,7 +242,16 @@ impl<G: Game> ApplicationHandler for App<G> {
         let Some(running) = &mut self.running else {
             return;
         };
-        running.engine.input.window_event(&event);
+        let engine = &mut running.engine;
+        let consumed = running
+            .gui
+            .window_event(&engine.window, &event, engine.cursor_captured);
+        let shift = [KeyCode::ShiftLeft, KeyCode::ShiftRight];
+        let shift = shift.iter().any(|key| engine.input.key_down(*key));
+        let free = !engine.cursor_captured;
+        let interface = &mut engine.interface;
+        let consumed = ui_input::window_event(interface, &event, shift, free, consumed) || consumed;
+        engine.input.window_event(&event, consumed);
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
@@ -232,18 +301,24 @@ impl<G: Game> Running<G> {
 
         let mut engine = Engine {
             world: World::new(),
+            physics: Physics::new(),
             input: Input::default(),
             time: Time::new(),
             renderer: Renderer::new(&gpu, surface.format()),
+            ui_scale: 1.0,
+            interface: Interface::new(),
             window,
+            cursor_captured: false,
             exit: false,
         };
+        let gui = Gui::new(&engine.window, &engine.renderer);
         let game = G::new(&mut engine).map_err(EngineError::Game)?;
         engine.window.request_redraw();
 
         Ok(Self {
             game,
             engine,
+            gui,
             scene: Scene::default(),
             surface: Some(surface),
             gpu,
@@ -259,13 +334,30 @@ impl<G: Game> Running<G> {
         for _ in 0..steps {
             components::store_previous_transforms(&self.engine.world);
             self.game.fixed_update(&mut self.engine);
+            let dt = self.engine.time.fixed_delta();
+            self.engine.physics.step(&mut self.engine.world, dt);
         }
         self.game.update(&mut self.engine);
+        self.run_ui();
+        self.gui.run(&mut self.engine, |engine, ui| {
+            self.game.debug_ui(engine, ui);
+        });
         self.engine.input.end_frame();
 
         self.draw()?;
         self.engine.window.request_redraw();
         Ok(())
+    }
+
+    fn run_ui(&mut self) {
+        let engine = &mut self.engine;
+        if self.gui.wants_pointer() {
+            engine.interface.pointer_left();
+        }
+        let scale = engine.scale_factor() * engine.ui_scale.max(0.1);
+        let mut ui = engine.interface.start(engine.window_size(), scale);
+        self.game.ui(engine, &mut ui);
+        engine.interface.finish(ui, &mut engine.renderer);
     }
 
     fn draw(&mut self) -> Result<(), EngineError> {
@@ -275,10 +367,14 @@ impl<G: Game> Running<G> {
         match surface.acquire(&self.gpu) {
             Acquired::Frame { texture, view } => {
                 self.scene.instances.clear();
+                self.scene.lights.clear();
+                self.scene.canvas.clear();
                 self.scene.time = self.engine.time.elapsed().as_secs_f32();
                 let alpha = self.engine.time.alpha();
                 components::draw_entities(&self.engine.world, alpha, &mut self.scene);
                 self.game.render(&self.engine, &mut self.scene);
+                self.engine.interface.paint(&mut self.scene.canvas);
+                self.gui.paint(&mut self.scene.canvas);
                 self.engine
                     .renderer
                     .render(&view, surface.size(), &self.scene);

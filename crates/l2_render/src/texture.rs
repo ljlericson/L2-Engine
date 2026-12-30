@@ -21,12 +21,26 @@ impl ColorSpace {
 }
 
 /// How a texture is read outside its edges and between its pixels.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Sampling {
     pub wrap_u: Wrap,
     pub wrap_v: Wrap,
     /// Show crisp pixels up close instead of blending them, for pixel art.
     pub pixelated: bool,
+    /// Keep smaller copies, so that the texture looks smooth from a distance.
+    /// Unnecessary if it is always shown at its full size.
+    pub mipmaps: bool,
+}
+
+impl Default for Sampling {
+    fn default() -> Self {
+        Self {
+            wrap_u: Wrap::default(),
+            wrap_v: Wrap::default(),
+            pixelated: false,
+            mipmaps: true,
+        }
+    }
 }
 
 /// What lies beyond the edge of a texture.
@@ -74,6 +88,8 @@ impl TextureData {
 }
 
 pub(crate) struct GpuTexture {
+    texture: wgpu::Texture,
+    color_space: ColorSpace,
     pub view: wgpu::TextureView,
     pub sampler: wgpu::Sampler,
 }
@@ -109,18 +125,15 @@ impl TextureUploader {
             (1..=limit).contains(&width) && (1..=limit).contains(&height),
             "texture size {width}x{height} is outside the supported range of 1 to {limit}"
         );
-        assert_eq!(
-            data.pixels.len() as u64,
-            u64::from(width) * u64::from(height) * 4,
-            "texture data does not match its size of {width}x{height}"
-        );
-
         let size = wgpu::Extent3d {
             width,
             height,
             depth_or_array_layers: 1,
         };
-        let mip_level_count = width.max(height).ilog2() + 1;
+        let mip_level_count = match data.sampling.mipmaps {
+            true => width.max(height).ilog2() + 1,
+            false => 1,
+        };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("material texture"),
             size,
@@ -134,19 +147,64 @@ impl TextureUploader {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
+        let gpu_texture = GpuTexture {
+            view: texture.create_view(&Default::default()),
+            sampler: create_sampler(device, data.sampling),
+            color_space: data.color_space,
+            texture,
+        };
+        self.write(device, queue, &gpu_texture, (0, 0), data);
+        gpu_texture
+    }
+
+    /// Replaces a part of a texture.
+    pub fn write(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target: &GpuTexture,
+        (x, y): (u32, u32),
+        data: &TextureData,
+    ) {
+        let &TextureData { width, height, .. } = data;
+        assert_eq!(
+            data.pixels.len() as u64,
+            u64::from(width) * u64::from(height) * 4,
+            "texture data does not match its size of {width}x{height}"
+        );
+        assert_eq!(data.color_space, target.color_space);
+        let texture = &target.texture;
+        assert!(
+            x + width <= texture.width() && y + height <= texture.height(),
+            "{width}x{height} pixels at {x}, {y} do not fit into the texture"
+        );
         queue.write_texture(
-            texture.as_image_copy(),
+            wgpu::TexelCopyTextureInfo {
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                ..texture.as_image_copy()
+            },
             &data.pixels,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(width * 4),
                 rows_per_image: None,
             },
-            size,
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
         );
+        if texture.mip_level_count() > 1 {
+            self.generate_mipmaps(device, queue, target);
+        }
+    }
+
+    fn generate_mipmaps(&self, device: &wgpu::Device, queue: &wgpu::Queue, target: &GpuTexture) {
+        let texture = &target.texture;
 
         // Draw each mip level at half the size of the one before it.
-        let levels: Vec<_> = (0..mip_level_count)
+        let levels: Vec<_> = (0..texture.mip_level_count())
             .map(|level| {
                 texture.create_view(&wgpu::TextureViewDescriptor {
                     base_mip_level: level,
@@ -158,7 +216,7 @@ impl TextureUploader {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("generate mipmaps"),
         });
-        let blitter = match data.color_space {
+        let blitter = match target.color_space {
             ColorSpace::Srgb => &self.srgb_blitter,
             ColorSpace::Linear => &self.linear_blitter,
         };
@@ -166,11 +224,6 @@ impl TextureUploader {
             blitter.copy(device, &mut encoder, &pair[0], &pair[1]);
         }
         queue.submit([encoder.finish()]);
-
-        GpuTexture {
-            view: texture.create_view(&Default::default()),
-            sampler: create_sampler(device, data.sampling),
-        }
     }
 }
 

@@ -31,14 +31,14 @@ impl FlyCamera {
     }
 
     pub fn update(&mut self, engine: &mut Engine) {
-        let input = &engine.input;
-
-        if input.mouse_just_pressed(MouseButton::Right) {
+        if engine.input.mouse_just_pressed(MouseButton::Right) {
             engine.set_cursor_captured(true);
         }
-        if input.mouse_just_released(MouseButton::Right) {
+        if engine.input.mouse_just_released(MouseButton::Right) {
             engine.set_cursor_captured(false);
         }
+
+        let input = &engine.input;
         if input.mouse_down(MouseButton::Right) {
             let look = input.mouse_motion() * LOOK_SPEED;
             self.yaw -= look.x;

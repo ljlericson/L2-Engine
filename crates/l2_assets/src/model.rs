@@ -305,6 +305,7 @@ fn read_sampling(sampler: &gltf::texture::Sampler) -> Sampling {
         wrap_u: wrap(sampler.wrap_s()),
         wrap_v: wrap(sampler.wrap_t()),
         pixelated: sampler.mag_filter() == Some(MagFilter::Nearest),
+        mipmaps: true,
     }
 }
 

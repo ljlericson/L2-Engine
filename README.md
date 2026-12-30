@@ -11,8 +11,11 @@ cargo test --workspace    # needs a GPU, or a software Vulkan driver like llvmpi
 ```
 
 Sandbox controls: WASD to move, Q/E for down/up, Shift to go faster, hold the
-right mouse button to look around, Space to throw a crate, left/right arrows to
-change the time of day, up/down arrows for more or fewer clouds, Escape to quit.
+right mouse button to look around, Space to throw a crate, F to throw a
+glowing ball, left click to shove what is in the center of the view, left/right
+arrows to change the time of day, up/down arrows for more or fewer clouds, F1 to
+show or hide the settings window, Escape for the menu, which also works with the
+arrow keys, Tab and Enter.
 
 Set `WGPU_BACKEND=vulkan` or `gl` to force a graphics backend, and `RUST_LOG` to
 change log levels.
@@ -23,6 +26,7 @@ change log levels.
 |------|----------|
 | `crates/l2_assets` | Loads glTF models and PNG/JPEG textures. |
 | `crates/l2_ecs` | Entity component system: worlds, components, queries and commands. |
-| `crates/l2_render` | Physically based renderer: materials, sun and soft shadows, sky, volumetric clouds, ambient occlusion, bloom and tone mapping. Independent of windowing. |
-| `crates/l2_engine` | Main loop, window, input, timing, the `Game` trait and built-in components. |
+| `crates/l2_render` | Physically based renderer: materials, sun and point lights with soft shadows, sky, volumetric clouds, ambient occlusion, bloom, tone mapping and a 2D canvas on top. Independent of windowing. |
+| `crates/l2_ui` | User interface for games: layout (using [taffy](https://github.com/DioxusLabs/taffy)), text (using [cosmic-text](https://github.com/pop-os/cosmic-text)), buttons, sliders and menus. Includes the font Open Sans under the [Apache License](crates/l2_ui/fonts/LICENSE-OpenSans.txt). |
+| `crates/l2_engine` | Main loop, window, input, timing, physics (using [rapier](https://rapier.rs)), debug windows (using [egui](https://www.egui.rs)), the `Game` trait and built-in components. |
 | `sandbox` | Small scene for trying out engine features. |

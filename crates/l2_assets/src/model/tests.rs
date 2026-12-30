@@ -155,6 +155,7 @@ fn reads_materials_and_embedded_images() {
             wrap_u: Wrap::ClampToEdge,
             wrap_v: Wrap::Repeat,
             pixelated: true,
+            mipmaps: true,
         }
     );
 }

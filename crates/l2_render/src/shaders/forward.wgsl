@@ -1,80 +1,5 @@
-// Shades surfaces: a physically based material lit by the sun and the sky.
-
-@group(2) @binding(0) var shadow_map: texture_depth_2d_array;
-@group(2) @binding(1) var shadow_sampler: sampler_comparison;
-@group(2) @binding(2) var sky_diffuse: texture_cube<f32>;
-@group(2) @binding(3) var sky_specular: texture_cube<f32>;
-@group(2) @binding(4) var sky_sampler: sampler;
-@group(2) @binding(5) var ambient_occlusion: texture_2d<f32>;
-
-// How much sunlight reaches a point, from 0 to 1.
-//
-// The blur grows with the distance between the point and whatever blocks the
-// sun, like a real penumbra (percentage-closer soft shadows, Fernando 2005).
-fn sun_visibility(position: vec3f, normal: vec3f, pixel: vec2f) -> f32 {
-    let noise = pixel_noise(pixel);
-    // Use the sharpest cascade that contains the point. The noise hides the seam.
-    // Beyond the depth of a map, its contents say nothing about the point.
-    var cascade = 0;
-    var info: vec4f;
-    var coords: vec3f;
-    loop {
-        if cascade == 4 {
-            return 1.0;
-        }
-        info = frame.cascade_info[cascade];
-        // Moving off the surface keeps it from shadowing itself.
-        let offset_position = position + normal * info.z * 1.5;
-        coords = (frame.cascade_matrices[cascade] * vec4f(offset_position, 1.0)).xyz;
-        if max(abs(coords.x), abs(coords.y)) < 0.95 - 0.08 * noise && coords.z < 0.99 {
-            break;
-        }
-        cascade++;
-    }
-    let uv = coords.xy * vec2f(0.5, -0.5) + 0.5;
-    let map_size = f32(textureDimensions(shadow_map).x);
-    let width = info.x;
-    let depth_range = info.y;
-    let texel = info.z;
-    let depth = coords.z - 0.5 * texel / depth_range;
-
-    // How depth changes across the surface, so that samples to the side are
-    // compared with the depth of the surface there.
-    let toward_sun = max(dot(normal, frame.to_sun.xyz), 0.1);
-    let slope = vec2f(dot(normal, frame.sun_right.xyz), dot(normal, frame.sun_up.xyz))
-        / toward_sun / depth_range;
-
-    let max_radius = 0.02 * width;
-    let search_radius = clamp(frame.to_sun.w * 20.0, 2.0 * texel, max_radius);
-    var blocker_depth = 0.0;
-    var blockers = 0.0;
-    const SEARCH_SAMPLES = 16u;
-    for (var i = 0u; i < SEARCH_SAMPLES; i++) {
-        let offset = disk_sample(i, SEARCH_SAMPLES, noise) * search_radius;
-        let sample_uv = uv + offset * vec2f(1.0, -1.0) / width;
-        let sample = textureLoad(shadow_map, vec2i(sample_uv * map_size), cascade, 0);
-        if sample < depth + dot(offset, slope) {
-            blocker_depth += sample;
-            blockers += 1.0;
-        }
-    }
-    if blockers == 0.0 {
-        return 1.0;
-    }
-    let distance = max(depth - blocker_depth / blockers, 0.0) * depth_range;
-    let radius = clamp(distance * frame.to_sun.w, 1.25 * texel, max_radius);
-
-    var visibility = 0.0;
-    const FILTER_SAMPLES = 32u;
-    for (var i = 0u; i < FILTER_SAMPLES; i++) {
-        let offset = disk_sample(i, FILTER_SAMPLES, noise) * radius;
-        let sample_uv = uv + offset * vec2f(1.0, -1.0) / width;
-        visibility += textureSampleCompareLevel(
-            shadow_map, shadow_sampler, sample_uv, cascade, depth + dot(offset, slope)
-        );
-    }
-    return visibility / f32(FILTER_SAMPLES);
-}
+// Shades surfaces: a physically based material lit by the sun, point lights and
+// the sky.
 
 // Applies a normal map without precomputed tangents, by deriving the direction
 // of the texture's axes from how position and coordinates change on screen.
@@ -103,6 +28,44 @@ fn environment_brdf(roughness: f32, n_dot_v: f32) -> vec2f {
     return vec2f(-1.04, 1.04) * a + r.zw;
 }
 
+struct Surface {
+    normal: vec3f,
+    to_camera: vec3f,
+    n_dot_v: f32,
+    diffuse_color: vec3f,
+    specular_color: vec3f,
+    // The square of the roughness.
+    alpha: f32,
+    // Rough metals bounce light several times between their facets.
+    multiple_scattering: vec3f,
+}
+
+// The part of the light from one direction that is reflected to the camera.
+//
+// A light with a visible size has its highlight in a slightly different
+// direction, and `source_size`, its radius divided by its distance, widens it.
+fn reflected_light(surface: Surface, to_light: vec3f, to_highlight: vec3f, source_size: f32) -> vec3f {
+    let half = normalize(surface.to_camera + to_highlight);
+    let n_dot_l = saturate(dot(surface.normal, to_highlight));
+    let n_dot_h = saturate(dot(surface.normal, half));
+    let v_dot_h = saturate(dot(surface.to_camera, half));
+    // Cook-Torrance with GGX.
+    let a2 = surface.alpha * surface.alpha;
+    let widened = min(surface.alpha + 0.33 * source_size, 1.0);
+    let w2 = widened * widened;
+    let d = (n_dot_h * w2 - n_dot_h) * n_dot_h + 1.0;
+    // Using the original width here keeps the wider highlight from gaining energy
+    // (Karis 2013).
+    let distribution = a2 / (PI * d * d);
+    let n_dot_v = surface.n_dot_v;
+    let masking = 0.5 / (n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2)
+        + n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2));
+    let fresnel = surface.specular_color + (1.0 - surface.specular_color) * pow(1.0 - v_dot_h, 5.0);
+    let specular = distribution * masking * fresnel * surface.multiple_scattering;
+    let diffuse = surface.diffuse_color / PI * (1.0 - fresnel);
+    return diffuse * saturate(dot(surface.normal, to_light)) + specular * n_dot_l;
+}
+
 @fragment
 fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
     // Sample all textures first: this must not depend on earlier branches.
@@ -126,7 +89,6 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     // normal changes quickly (Tokuyoshi and Kaplanyan 2019).
     let alpha2 = pow(base_roughness, 4.0) + min(0.5 * normal_change, 0.18);
     let roughness = pow(saturate(alpha2), 0.25);
-    let alpha = roughness * roughness;
 
     let to_camera = normalize(frame.camera_position.xyz - in.world_position);
     let n_dot_v = clamp(dot(normal, to_camera), 1e-3, 1.0);
@@ -135,37 +97,52 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     let brdf = environment_brdf(roughness, n_dot_v);
     let single_scattering = brdf.x + brdf.y;
 
-    // Sunlight.
-    let to_sun = frame.to_sun.xyz;
-    let n_dot_l = saturate(dot(normal, to_sun));
+    var surface: Surface;
+    surface.normal = normal;
+    surface.to_camera = to_camera;
+    surface.n_dot_v = n_dot_v;
+    surface.diffuse_color = diffuse_color;
+    surface.specular_color = specular_color;
+    surface.alpha = roughness * roughness;
+    surface.multiple_scattering = 1.0 + specular_color * (1.0 / single_scattering - 1.0);
+    let reflected = reflect(-to_camera, normal);
     var light = vec3f(0.0);
-    if frame.sun_color.w > 0.0 && n_dot_l > 0.0 && dot(surface_normal, to_sun) > 0.0 {
-        let half = normalize(to_camera + to_sun);
-        let n_dot_h = saturate(dot(normal, half));
-        let v_dot_h = saturate(dot(to_camera, half));
-        // Cook-Torrance with GGX.
-        let a2 = alpha * alpha;
-        let d = (n_dot_h * a2 - n_dot_h) * n_dot_h + 1.0;
-        let distribution = a2 / (PI * d * d);
-        let masking = 0.5 / (n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2)
-            + n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2));
-        let fresnel = specular_color + (1.0 - specular_color) * pow(1.0 - v_dot_h, 5.0);
-        // Rough metals bounce light several times between their facets.
-        let multiple_scattering = 1.0 + specular_color * (1.0 / single_scattering - 1.0);
-        let specular = distribution * masking * fresnel * multiple_scattering;
-        let diffuse = diffuse_color / PI * (1.0 - fresnel);
-        let visibility = sun_visibility(in.world_position, surface_normal, in.clip_position.xy);
-        light += frame.sun_color.rgb * n_dot_l * visibility * (diffuse + specular);
+
+    let to_sun = frame.to_sun.xyz;
+    if frame.sun_color.w > 0.0 && dot(normal, to_sun) > 0.0 && dot(surface_normal, to_sun) > 0.0 {
+        let visibility = cloud_visibility(in.world_position)
+            * sun_visibility(in.world_position, surface_normal, in.clip_position.xy);
+        light += frame.sun_color.rgb * visibility * reflected_light(surface, to_sun, to_sun, 0.0);
+    }
+
+    for (var i = 0u; i < lights.count.x; i++) {
+        let source = lights.sources[i];
+        let offset = source.position.xyz - in.world_position;
+        let distance_squared = dot(offset, offset);
+        let fraction = distance_squared / (source.position.w * source.position.w);
+        if fraction >= 1.0 || dot(normal, offset) <= 0.0 || dot(surface_normal, offset) <= 0.0 {
+            continue;
+        }
+        // The point of the source that is closest to the mirror direction.
+        let radius = source.color.w;
+        let to_ray = dot(offset, reflected) * reflected - offset;
+        let highlight = offset + to_ray * saturate(radius / max(length(to_ray), 1e-6));
+        // Falls to zero at the end of the range without a visible edge.
+        let fade = 1.0 - fraction * fraction;
+        let falloff = fade * fade / max(distance_squared, max(radius * radius, 1e-4));
+        let distance = sqrt(distance_squared);
+        light += source.color.rgb * falloff
+            * light_visibility(source, in.world_position, surface_normal, in.clip_position.xy)
+            * reflected_light(surface, offset / distance, normalize(highlight), radius / distance);
     }
 
     // Skylight and light reflected by the ground (Fdez-Aguera 2019). This loses
     // no energy: a white object under a uniformly white sky is invisible.
     let occlusion = textureLoad(ambient_occlusion, vec2i(in.clip_position.xy), 0).r
         * mix(1.0, baked_occlusion, material.occlusion_strength);
-    let sky = textureSampleLevel(sky_diffuse, sky_sampler, normal, 0.0).rgb;
-    let reflected = reflect(-to_camera, normal);
+    let sky = textureSampleLevel(sky_diffuse, linear_sampler, normal, 0.0).rgb;
     let last_mip = f32(textureNumLevels(sky_specular) - 1);
-    let reflection = textureSampleLevel(sky_specular, sky_sampler, reflected, roughness * last_mip).rgb;
+    let reflection = textureSampleLevel(sky_specular, linear_sampler, reflected, roughness * last_mip).rgb;
     let single = specular_color * brdf.x + brdf.y;
     let average_fresnel = specular_color + (1.0 - specular_color) / 21.0;
     let missing = 1.0 - single_scattering;

@@ -15,6 +15,7 @@ pub struct Time {
     elapsed: Duration,
     accumulator: Duration,
     step: Duration,
+    paused: bool,
 }
 
 impl Time {
@@ -24,12 +25,16 @@ impl Time {
             elapsed: Duration::ZERO,
             accumulator: Duration::ZERO,
             step: Duration::from_secs(1) / FIXED_RATE,
+            paused: false,
         }
     }
 
     /// Starts a frame that took `real_delta` and returns how many fixed steps to run.
     pub(crate) fn advance(&mut self, real_delta: Duration) -> u32 {
         self.delta = real_delta.min(MAX_FRAME);
+        if self.paused {
+            return 0;
+        }
         self.elapsed += self.delta;
         self.accumulator += self.delta;
 
@@ -41,7 +46,18 @@ impl Time {
         steps
     }
 
-    /// Seconds since the previous frame.
+    /// Stops or continues fixed updates, physics and [`elapsed`](Self::elapsed), for
+    /// example while a menu is open. [`Game::update`](crate::Game::update) and the
+    /// user interface still run.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Seconds since the previous frame, even if paused.
     pub fn delta(&self) -> f32 {
         self.delta.as_secs_f32()
     }
@@ -51,7 +67,7 @@ impl Time {
         self.step.as_secs_f32()
     }
 
-    /// Time since the game started, excluding long stalls.
+    /// Time since the game started, excluding pauses and long stalls.
     pub fn elapsed(&self) -> Duration {
         self.elapsed
     }
@@ -82,6 +98,19 @@ mod tests {
     fn slow_frames_run_several_steps() {
         let mut time = Time::new();
         assert_eq!(time.advance(time.step * 3), 3);
+    }
+
+    #[test]
+    fn time_stands_still_while_paused() {
+        let mut time = Time::new();
+        time.advance(time.step * 3 / 2);
+        let (elapsed, alpha) = (time.elapsed(), time.alpha());
+        time.set_paused(true);
+        assert_eq!(time.advance(time.step * 3), 0);
+        assert_eq!((time.elapsed(), time.alpha()), (elapsed, alpha));
+        assert!(time.delta() > 0.0);
+        time.set_paused(false);
+        assert_eq!(time.advance(time.step), 1);
     }
 
     #[test]

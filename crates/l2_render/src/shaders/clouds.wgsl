@@ -153,3 +153,18 @@ fn fs_clouds(in: FullscreenOutput) -> @location(0) vec4f {
     }
     return mix(textureSampleLevel(history, linear_sampler, uv, 0.0), current, 0.07);
 }
+
+// How much sunlight passes through the clouds, by where it leaves them.
+@fragment
+fn fs_shadow(in: FullscreenOutput) -> @location(0) vec4f {
+    let start = frame.cloud_shadow.xy + (in.uv - 0.5) * frame.cloud_shadow.z;
+    let slope = frame.cloud_slope.xy;
+    const STEPS = 32;
+    var density = 0.0;
+    for (var i = 0; i < STEPS; i++) {
+        let h = (f32(i) + 0.5) / f32(STEPS);
+        density += cloud_density(start + slope * h * clouds.layer.y, h, true);
+    }
+    let path = clouds.layer.y * sqrt(1.0 + dot(slope, slope)) / f32(STEPS);
+    return vec4f(exp(-density * path * clouds.layer.w));
+}

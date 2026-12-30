@@ -13,9 +13,20 @@ l2_assets = { path = "crates/l2_assets" }
 l2_ecs = { path = "crates/l2_ecs" }
 l2_engine = { path = "crates/l2_engine" }
 l2_render = { path = "crates/l2_render" }
+l2_ui = { path = "crates/l2_ui" }
 
 bytemuck = { version = "1.25", features = ["derive"] }
+egui = { version = "0.38", features = ["bytemuck", "default_fonts"] }
+egui-winit = { version = "0.38", default-features = false, features = [
+    "clipboard",
+    "wayland",
+    "x11",
+] }
 env_logger = "0.11"
+cosmic-text = { version = "0.19", default-features = false, features = [
+    "std",
+    "swash",
+] }
 glam = { version = "0.34", features = ["bytemuck"] }
 gltf = { version = "1.4", default-features = false, features = [
     "guess_mime_type",
@@ -27,6 +38,12 @@ gltf = { version = "1.4", default-features = false, features = [
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 log = "0.4"
 pollster = "1.0"
+rapier3d = "0.36"
+taffy = { version = "0.17", default-features = false, features = [
+    "flexbox",
+    "std",
+    "taffy_tree",
+] }
 thiserror = "2.0"
 wgpu = "31.0"
 winit = "0.30"

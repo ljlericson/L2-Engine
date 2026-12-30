@@ -1,6 +1,6 @@
 use glam::{Mat4, Vec2, Vec3};
 
-use crate::{Camera, MaterialHandle, MeshHandle};
+use crate::{Camera, Canvas, MaterialHandle, MeshHandle};
 
 /// The sun: a light so far away that its rays are parallel.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -56,8 +56,7 @@ impl Default for Atmosphere {
 
 /// A layer of volumetric clouds. The camera should stay below it.
 ///
-/// Clouds brighten shadows and, as the sky becomes overcast, block the sun.
-/// Single clouds do not cast shadows on the ground.
+/// Clouds cast shadows on the scene, and light up what is in the shade.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Clouds {
     /// How much of the sky is covered, from 0 to 1.
@@ -97,6 +96,41 @@ impl Default for Clouds {
     }
 }
 
+/// A light that shines in all directions from one place, such as a lamp.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointLight {
+    /// Color and brightness, measured at a distance of one meter. At twice the
+    /// distance, a quarter remains. Compare with [`Sun::color`].
+    pub color: Vec3,
+    /// Nothing farther away than this many meters is lit. A smaller range is
+    /// faster to draw.
+    pub range: f32,
+    /// Size of the light source in meters. A larger one casts softer shadows.
+    /// Objects within this distance, such as the bulb itself, cast no shadow.
+    pub radius: f32,
+    /// Whether objects block the light. Only the eight most important lights in
+    /// view cast shadows at the same time.
+    pub shadows: bool,
+}
+
+impl Default for PointLight {
+    fn default() -> Self {
+        Self {
+            color: Vec3::splat(10.0),
+            range: 15.0,
+            radius: 0.05,
+            shadows: true,
+        }
+    }
+}
+
+/// A light and where it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightInstance {
+    pub light: PointLight,
+    pub position: Vec3,
+}
+
 /// How the brightness of the scene is turned into colors on the screen.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ToneMapping {
@@ -133,6 +167,10 @@ pub struct Scene {
     /// Seconds since the start, for things that move by themselves.
     pub time: f32,
     pub instances: Vec<MeshInstance>,
+    /// Up to 256 of those in view are drawn, starting with the most important.
+    pub lights: Vec<LightInstance>,
+    /// Drawn on top of everything else.
+    pub canvas: Canvas,
 }
 
 impl Default for Scene {
@@ -148,6 +186,8 @@ impl Default for Scene {
             bloom: 0.04,
             time: 0.0,
             instances: Vec::new(),
+            lights: Vec::new(),
+            canvas: Canvas::default(),
         }
     }
 }
@@ -159,5 +199,9 @@ impl Scene {
             material,
             transform,
         });
+    }
+
+    pub fn add_light(&mut self, light: PointLight, position: Vec3) {
+        self.lights.push(LightInstance { light, position });
     }
 }

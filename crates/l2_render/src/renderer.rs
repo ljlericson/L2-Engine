@@ -3,12 +3,15 @@ use glam::{Mat3, Mat4, Vec3};
 use wgpu::util::DeviceExt;
 
 use crate::{
-    Bounds, GpuContext, Material, MeshData, Scene, TextureData,
+    Bounds, GpuContext, LightInstance, Material, MeshData, Scene, TextureData,
     ambient_occlusion::{AmbientOcclusion, AmbientOcclusionTargets},
-    clouds::CloudRenderer,
+    camera::ViewVolume,
+    canvas::CanvasRenderer,
+    clouds::{self, CloudRenderer, CloudShadow},
     environment::{Environment, sunlight},
     frame::{FrameInputs, FrameRaw},
     gpu_util::{HDR_FORMAT, bind_group, constant_buffer, extent, render_target, uniform_buffer},
+    lights::{self, FACES, LightRaw, LightShadowMaps, MAX_LIGHTS, MAX_SHADOWED},
     pipelines::{InstanceRaw, Pipelines, SAMPLES},
     post::{PostProcessing, PostTargets},
     shadows::{CASCADES, Cascades, ShadowMaps, bounding_sphere},
@@ -24,6 +27,13 @@ pub struct MeshHandle(u32);
 /// the renderer that returned it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TextureHandle(u32);
+
+#[cfg(test)]
+impl TextureHandle {
+    pub(crate) fn for_test(index: u32) -> Self {
+        Self(index)
+    }
+}
 
 /// Refers to a material created with [`Renderer::add_material`]. Only valid for
 /// the renderer that returned it.
@@ -72,6 +82,17 @@ struct Batch {
     instances: std::ops::Range<u32>,
 }
 
+/// The scene's instances, sorted into batches.
+struct DrawList {
+    batches: Vec<Batch>,
+    /// The bounding sphere of every instance.
+    bounds: Vec<(Vec3, f32)>,
+}
+
+/// The first shadow map of a point light in `Renderer::views`.
+const FIRST_LIGHT_VIEW: usize = 1 + CASCADES;
+const VIEWS: usize = FIRST_LIGHT_VIEW + MAX_SHADOWED * FACES;
+
 /// What a pass over the scene's meshes writes.
 #[derive(Clone, Copy, PartialEq)]
 enum MeshPass {
@@ -94,7 +115,8 @@ struct Targets {
 /// Draws scenes.
 ///
 /// Each frame goes through these passes: shadow maps, depth, ambient occlusion,
-/// clouds, colors with the sky behind them, bloom and tone mapping.
+/// clouds and their shadows, colors with the sky behind them, bloom and tone
+/// mapping, and the canvas.
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -102,24 +124,31 @@ pub struct Renderer {
     texture_uploader: TextureUploader,
     /// Used by materials without a texture.
     white: GpuTexture,
-    textures: Vec<GpuTexture>,
+    /// `None` if removed. Their places are not used again, so that old handles
+    /// never refer to something else.
+    textures: Vec<Option<GpuTexture>>,
     materials: Vec<GpuMaterial>,
     meshes: Vec<GpuMesh>,
 
     frame: wgpu::Buffer,
-    /// The view-projection matrices of the camera and the shadow cascades.
+    /// The view-projection matrices of the camera, the shadow cascades, and the
+    /// shadow maps of point lights.
     views: wgpu::Buffer,
     view_stride: u32,
     frame_bind_group: wgpu::BindGroup,
     instances: wgpu::Buffer,
+    lights: wgpu::Buffer,
 
     environment: Environment,
     shadow_maps: ShadowMaps,
+    light_shadow_maps: LightShadowMaps,
+    cloud_shadow_map: wgpu::TextureView,
     ambient_occlusion: AmbientOcclusion,
     /// Created when a scene first has clouds, since generating them takes time.
     clouds: Option<CloudRenderer>,
     no_clouds: wgpu::TextureView,
     post: PostProcessing,
+    canvas: CanvasRenderer,
 
     targets: Option<Targets>,
     previous_view_projection: Mat4,
@@ -138,11 +167,7 @@ impl Renderer {
         let frame = uniform_buffer(&device, "frame", size_of::<FrameRaw>() as u64);
         let view_stride = (size_of::<Mat4>() as u32)
             .next_multiple_of(device.limits().min_uniform_buffer_offset_alignment);
-        let views = uniform_buffer(
-            &device,
-            "views",
-            u64::from(view_stride) * (1 + CASCADES as u64),
-        );
+        let views = uniform_buffer(&device, "views", u64::from(view_stride) * VIEWS as u64);
         let frame_bind_group = bind_group(
             &device,
             "frame",
@@ -192,12 +217,20 @@ impl Renderer {
             view_stride,
             frame_bind_group,
             instances: create_instance_buffer(&device, 64),
+            lights: uniform_buffer(
+                &device,
+                "lights",
+                LIGHTS_OFFSET + (MAX_LIGHTS * size_of::<LightRaw>()) as u64,
+            ),
             environment: Environment::new(&device),
             shadow_maps: ShadowMaps::new(&device),
+            light_shadow_maps: LightShadowMaps::new(&device),
+            cloud_shadow_map: clouds::create_shadow_map(&device),
             ambient_occlusion: AmbientOcclusion::new(&device),
             clouds: None,
             no_clouds,
             post: PostProcessing::new(&device, target_format),
+            canvas: CanvasRenderer::new(&device, target_format),
             targets: None,
             previous_view_projection: Mat4::IDENTITY,
             frame_number: 0,
@@ -240,14 +273,53 @@ impl Renderer {
     /// If the pixel data does not match the size, or if the texture is empty or
     /// larger than the GPU supports.
     pub fn add_texture(&mut self, texture: &TextureData) -> TextureHandle {
-        self.textures.push(
-            self.texture_uploader
-                .upload(&self.device, &self.queue, texture),
-        );
+        self.textures.push(Some(self.texture_uploader.upload(
+            &self.device,
+            &self.queue,
+            texture,
+        )));
         TextureHandle(self.textures.len() as u32 - 1)
     }
 
+    /// Replaces the part of a texture that starts at `position`, counted in pixels
+    /// from the top left. The sampling of `data` is ignored.
+    ///
+    /// # Panics
+    ///
+    /// If the data does not fit, or has another color space than the texture.
+    pub fn update_texture(
+        &mut self,
+        texture: TextureHandle,
+        position: (u32, u32),
+        data: &TextureData,
+    ) {
+        let target = get_texture(&self.textures, texture);
+        self.texture_uploader
+            .write(&self.device, &self.queue, target, position, data);
+    }
+
+    /// Frees a texture. Materials that already use it keep it; anything else that
+    /// uses the handle from now on panics.
+    pub fn remove_texture(&mut self, texture: TextureHandle) {
+        self.textures[texture.0 as usize] = None;
+    }
+
+    /// The largest width and height of a texture.
+    pub fn max_texture_size(&self) -> u32 {
+        self.device.limits().max_texture_dimension_2d
+    }
+
     pub fn add_material(&mut self, material: &Material) -> MaterialHandle {
+        self.materials.push(self.create_material(material));
+        MaterialHandle(self.materials.len() as u32 - 1)
+    }
+
+    /// Changes the look of everything that uses a material.
+    pub fn update_material(&mut self, handle: MaterialHandle, material: &Material) {
+        self.materials[handle.0 as usize] = self.create_material(material);
+    }
+
+    fn create_material(&self, material: &Material) -> GpuMaterial {
         // Without a normal map, a strength of zero ignores the white placeholder.
         let normal_strength = match material.normal_texture {
             Some(_) => material.normal_strength,
@@ -274,7 +346,7 @@ impl Renderer {
             material.emissive_texture,
         ] {
             let texture = match texture {
-                Some(handle) => &self.textures[handle.0 as usize],
+                Some(handle) => get_texture(&self.textures, handle),
                 None => &self.white,
             };
             let binding = resources.len() as u32;
@@ -284,7 +356,7 @@ impl Renderer {
                 wgpu::BindingResource::Sampler(&texture.sampler),
             ));
         }
-        self.materials.push(GpuMaterial {
+        GpuMaterial {
             bind_group: bind_group(
                 &self.device,
                 "material",
@@ -293,22 +365,35 @@ impl Renderer {
             ),
             cutout: material.alpha_cutoff.is_some(),
             double_sided: material.double_sided,
-        });
-        MaterialHandle(self.materials.len() as u32 - 1)
+        }
     }
 
     /// Draws `scene` into `target`, whose size in pixels must be `size`.
     pub fn render(&mut self, target: &wgpu::TextureView, size: (u32, u32), scene: &Scene) {
-        let batches = self.upload_instances(scene);
+        let list = self.upload_instances(scene);
+        let aspect = size.0 as f32 / size.1 as f32;
+        let selected = lights::select(&scene.lights, &ViewVolume::of_camera(&scene.camera, aspect));
+        let shadowed: Vec<_> = lights::shadowed(&selected).collect();
+        let maps_replaced = self.light_shadow_maps.reserve(&self.device, shadowed.len());
         let targets = match self.targets.take() {
-            Some(targets) if targets.size == size => targets,
+            Some(mut targets) if targets.size == size => {
+                if maps_replaced {
+                    targets.lighting = self.create_lighting(&targets.ambient_occlusion.result);
+                }
+                targets
+            }
             _ => self.create_targets(size),
         };
 
         let to_sun = -scene.sun.direction.normalize_or(Vec3::NEG_Y);
-        let blocked = scene.clouds.as_ref().map_or(0.0, |c| c.overcast());
-        let sun_color = sunlight(&scene.sky, &scene.sun, to_sun, 0.0) * (1.0 - blocked);
-        let shadows = self.write_uniforms(scene, size, to_sun, sun_color);
+        // Saves the work for shadows that nobody can see.
+        let overcast = scene.clouds.as_ref().is_some_and(|c| c.overcast() >= 1.0);
+        let sun_color = match overcast {
+            true => Vec3::ZERO,
+            false => sunlight(&scene.sky, &scene.sun, to_sun, 0.0),
+        };
+        let shadows = self.write_uniforms(scene, aspect, to_sun, sun_color, &list);
+        self.write_lights(&selected);
 
         let mut encoder = self
             .device
@@ -325,16 +410,29 @@ impl Renderer {
         );
         if shadows {
             for (i, layer) in self.shadow_maps.layers.iter().enumerate() {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("shadow map"),
-                    depth_stencil_attachment: Some(depth_attachment(
-                        layer,
-                        wgpu::LoadOp::Clear(1.0),
-                        wgpu::StoreOp::Store,
-                    )),
-                    ..Default::default()
-                });
-                self.draw_batches(&mut pass, MeshPass::Shadow, 1 + i as u32, &batches);
+                let mut pass = begin_shadow_pass(&mut encoder, layer);
+                self.draw_batches(&mut pass, MeshPass::Shadow, 1 + i, &list, |_| true);
+            }
+        }
+        for (i, instance) in shadowed.iter().enumerate() {
+            let position = instance.position;
+            for (side, (matrix, volume)) in lights::sides(instance).into_iter().enumerate() {
+                let index = i * FACES + side;
+                let view = FIRST_LIGHT_VIEW + index;
+                self.write_view(view, &matrix);
+                let mut pass =
+                    begin_shadow_pass(&mut encoder, &self.light_shadow_maps.sides[index]);
+                self.draw_batches(
+                    &mut pass,
+                    MeshPass::Shadow,
+                    view,
+                    &list,
+                    |(center, radius)| {
+                        let reach = instance.light.range + radius;
+                        center.distance_squared(position) < reach * reach
+                            && volume.contains(center, radius)
+                    },
+                );
             }
         }
         {
@@ -348,16 +446,21 @@ impl Renderer {
                 )),
                 ..Default::default()
             });
-            self.draw_batches(&mut pass, MeshPass::Depth, 0, &batches);
+            self.draw_batches(&mut pass, MeshPass::Depth, 0, &list, |_| true);
         }
         self.ambient_occlusion
             .draw(&mut encoder, &targets.ambient_occlusion);
 
         let cloud_view = match &scene.clouds {
-            Some(clouds) => self
-                .clouds
-                .get_or_insert_with(|| CloudRenderer::new(&self.device, &self.queue))
-                .draw(
+            Some(clouds) => {
+                let renderer = self
+                    .clouds
+                    .get_or_insert_with(|| CloudRenderer::new(&self.device, &self.queue));
+                if shadows {
+                    let target = &self.cloud_shadow_map;
+                    renderer.draw_shadows(&self.device, &mut encoder, &self.frame, target);
+                }
+                renderer.draw(
                     &self.device,
                     &self.queue,
                     &mut encoder,
@@ -367,7 +470,8 @@ impl Renderer {
                     clouds,
                     sunlight(&scene.sky, &scene.sun, to_sun, clouds.middle()),
                     scene.time,
-                ),
+                )
+            }
             None => {
                 if let Some(clouds) = &mut self.clouds {
                     clouds.reset();
@@ -406,12 +510,24 @@ impl Renderer {
                 ..Default::default()
             });
             pass.set_bind_group(2, &targets.lighting, &[]);
-            self.draw_batches(&mut pass, MeshPass::Color, 0, &batches);
+            self.draw_batches(&mut pass, MeshPass::Color, 0, &list, |_| true);
             pass.set_pipeline(&self.pipelines.sky);
             pass.set_bind_group(0, &sky_bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
         self.post.draw(&mut encoder, &targets.post, target);
+        self.canvas.draw(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            target,
+            size,
+            &scene.canvas,
+            |texture| match texture {
+                Some(handle) => get_texture(&self.textures, handle),
+                None => &self.white,
+            },
+        );
         self.queue.submit([encoder.finish()]);
 
         self.targets = Some(targets);
@@ -422,19 +538,22 @@ impl Renderer {
     fn write_uniforms(
         &mut self,
         scene: &Scene,
-        size: (u32, u32),
+        aspect: f32,
         to_sun: Vec3,
         sun_color: Vec3,
+        list: &DrawList,
     ) -> bool {
-        let aspect = size.0 as f32 / size.1 as f32;
-        let cascades = (sun_color.max_element() > 0.0).then(|| {
-            let casters = scene.instances.iter().filter_map(|instance| {
-                let bounds = self.meshes[instance.mesh.0 as usize].bounds?;
-                Some(bounding_sphere(bounds, instance.transform))
-            });
+        let sun_shines = sun_color.max_element() > 0.0;
+        let cascades = sun_shines.then(|| {
+            let casters = list.bounds.iter().copied();
             let distance = scene.shadow_distance.max(1.0);
             Cascades::new(&scene.camera, aspect, to_sun, distance, casters)
         });
+        let cloud_shadow = scene
+            .clouds
+            .as_ref()
+            .filter(|_| sun_shines)
+            .map(|clouds| CloudShadow::new(clouds, scene.camera.position, to_sun));
 
         let view_projection = scene.camera.view_projection(aspect);
         let raw = FrameRaw::new(&FrameInputs {
@@ -444,6 +563,7 @@ impl Renderer {
             to_sun,
             sun_color,
             cascades: cascades.as_ref(),
+            cloud_shadow: cloud_shadow.as_ref(),
             number: self.frame_number,
         });
         self.previous_view_projection = view_projection;
@@ -457,15 +577,28 @@ impl Renderer {
             .chain(cascade_matrices)
             .enumerate()
         {
-            let offset = i as u64 * u64::from(self.view_stride);
-            self.queue
-                .write_buffer(&self.views, offset, bytemuck::bytes_of(&view));
+            self.write_view(i, &view);
         }
         cascades.is_some()
     }
 
+    fn write_view(&self, index: usize, view_projection: &Mat4) {
+        let offset = index as u64 * u64::from(self.view_stride);
+        self.queue
+            .write_buffer(&self.views, offset, bytemuck::bytes_of(view_projection));
+    }
+
+    fn write_lights(&self, selected: &[&LightInstance]) {
+        let count = [selected.len() as u32, 0, 0, 0];
+        self.queue
+            .write_buffer(&self.lights, 0, bytemuck::bytes_of(&count));
+        let raw = lights::to_raw(selected);
+        self.queue
+            .write_buffer(&self.lights, LIGHTS_OFFSET, bytemuck::cast_slice(&raw));
+    }
+
     /// Uploads the scene's instances, grouped into as few draw calls as possible.
-    fn upload_instances(&mut self, scene: &Scene) -> Vec<Batch> {
+    fn upload_instances(&mut self, scene: &Scene) -> DrawList {
         let mut sorted: Vec<_> = scene
             .instances
             .iter()
@@ -497,8 +630,17 @@ impl Renderer {
         }
         self.queue.write_buffer(&self.instances, 0, bytes);
 
+        let bounds = sorted
+            .iter()
+            .map(
+                |(key, transform)| match self.meshes[key.mesh.0 as usize].bounds {
+                    Some(bounds) => bounding_sphere(bounds, *transform),
+                    None => (transform.w_axis.truncate(), 0.0),
+                },
+            )
+            .collect();
         let mut end = 0;
-        sorted
+        let batches = sorted
             .chunk_by(|(a, _), (b, _)| a == b)
             .map(|batch| {
                 let start = end;
@@ -508,21 +650,26 @@ impl Renderer {
                     instances: start..end,
                 }
             })
-            .collect()
+            .collect();
+        DrawList { batches, bounds }
     }
+
+    /// Draws the instances whose bounding sphere is `visible`.
 
     fn draw_batches(
         &self,
         pass: &mut wgpu::RenderPass,
         kind: MeshPass,
-        view: u32,
-        batches: &[Batch],
+        view: usize,
+        list: &DrawList,
+        visible: impl Fn((Vec3, f32)) -> bool,
     ) {
-        pass.set_bind_group(0, &self.frame_bind_group, &[view * self.view_stride]);
+        pass.set_bind_group(0, &self.frame_bind_group, &[view as u32 * self.view_stride]);
         pass.set_vertex_buffer(1, self.instances.slice(..));
-        for Batch { key, instances } in batches {
+        for Batch { key, instances } in &list.batches {
             let mesh = &self.meshes[key.mesh.0 as usize];
-            if mesh.index_count == 0 {
+            let is_visible = |i: &u32| visible(list.bounds[*i as usize]);
+            if mesh.index_count == 0 || !instances.clone().any(|i| is_visible(&i)) {
                 continue;
             }
             let [cutout, mirrored, double_sided] =
@@ -536,7 +683,12 @@ impl Renderer {
             pass.set_bind_group(1, &material.bind_group, &[]);
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..mesh.index_count, 0, instances.clone());
+            // Neighbors that are visible are still drawn together.
+            let mut rest = instances.clone();
+            while let Some(start) = rest.find(is_visible) {
+                let end = rest.find(|i| !is_visible(i)).unwrap_or(instances.end);
+                pass.draw_indexed(0..mesh.index_count, 0, start..end);
+            }
         }
     }
 
@@ -568,9 +720,25 @@ impl Renderer {
             self.ambient_occlusion
                 .create_targets(device, size, &self.frame, &depth);
 
+        Targets {
+            size,
+            multisampled: multisampled(
+                "multisampled scene",
+                HDR_FORMAT,
+                wgpu::TextureUsages::empty(),
+            ),
+            lighting: self.create_lighting(&ambient_occlusion.result),
+            post: self.post.create_targets(device, size, &self.frame, &scene),
+            depth,
+            scene,
+            ambient_occlusion,
+        }
+    }
+
+    fn create_lighting(&self, ambient_occlusion: &wgpu::TextureView) -> wgpu::BindGroup {
         use wgpu::BindingResource::{Sampler, TextureView};
-        let lighting = bind_group(
-            device,
+        bind_group(
+            &self.device,
             "lighting",
             &self.pipelines.lighting_layout,
             &[
@@ -579,23 +747,38 @@ impl Renderer {
                 (2, TextureView(&self.environment.diffuse)),
                 (3, TextureView(&self.environment.specular)),
                 (4, Sampler(&self.environment.sampler)),
-                (5, TextureView(&ambient_occlusion.result)),
+                (5, TextureView(ambient_occlusion)),
+                (6, TextureView(&self.cloud_shadow_map)),
+                (7, self.lights.as_entire_binding()),
+                (8, TextureView(&self.light_shadow_maps.all)),
+                (9, Sampler(&self.light_shadow_maps.sampler)),
             ],
-        );
-        Targets {
-            size,
-            multisampled: multisampled(
-                "multisampled scene",
-                HDR_FORMAT,
-                wgpu::TextureUsages::empty(),
-            ),
-            lighting,
-            post: self.post.create_targets(device, size, &self.frame, &scene),
-            depth,
-            scene,
-            ambient_occlusion,
-        }
+        )
     }
+}
+
+/// The lights follow after their number.
+const LIGHTS_OFFSET: u64 = 16;
+
+fn begin_shadow_pass<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
+) -> wgpu::RenderPass<'a> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("shadow map"),
+        depth_stencil_attachment: Some(depth_attachment(
+            target,
+            wgpu::LoadOp::Clear(1.0),
+            wgpu::StoreOp::Store,
+        )),
+        ..Default::default()
+    })
+}
+
+fn get_texture(textures: &[Option<GpuTexture>], handle: TextureHandle) -> &GpuTexture {
+    textures[handle.0 as usize]
+        .as_ref()
+        .expect("the texture was removed")
 }
 
 fn depth_attachment(

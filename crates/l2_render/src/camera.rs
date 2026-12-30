@@ -31,6 +31,44 @@ impl Camera {
     }
 }
 
+/// The part of space that is visible from a point.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ViewVolume {
+    pub origin: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub forward: Vec3,
+    /// Tangents of half the angle of view.
+    pub tan_x: f32,
+    pub tan_y: f32,
+}
+
+impl ViewVolume {
+    pub fn of_camera(camera: &Camera, aspect: f32) -> Self {
+        let tan_y = (camera.fov_y / 2.0).tan();
+        Self {
+            origin: camera.position,
+            right: camera.rotation * Vec3::X,
+            up: camera.rotation * Vec3::Y,
+            forward: camera.rotation * Vec3::NEG_Z,
+            tan_x: tan_y * aspect,
+            tan_y,
+        }
+    }
+
+    /// Whether any part of a sphere may be visible.
+    pub fn contains(&self, center: Vec3, radius: f32) -> bool {
+        let offset = center - self.origin;
+        let depth = offset.dot(self.forward);
+        // The distance to the two planes that limit the view along an axis.
+        let inside = |axis: Vec3, tan: f32| {
+            let outside = offset.dot(axis).abs() - depth * tan;
+            outside <= radius * (1.0 + tan * tan).sqrt()
+        };
+        depth >= -radius && inside(self.right, self.tan_x) && inside(self.up, self.tan_y)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -42,6 +80,25 @@ mod tests {
         assert!((depth(-0.1) - 1.0).abs() < 1e-5);
         assert!(depth(-1.0) > depth(-10.0));
         assert!(depth(-10_000.0) > 0.0);
+    }
+
+    #[test]
+    fn view_volume_agrees_with_the_projection() {
+        let camera = Camera {
+            position: Vec3::new(1.0, 2.0, 3.0),
+            rotation: Quat::from_rotation_y(0.8) * Quat::from_rotation_x(0.4),
+            ..Default::default()
+        };
+        let volume = ViewVolume::of_camera(&camera, 1.5);
+        let matrix = camera.view_projection(1.5);
+        for i in 0..1000 {
+            let coordinate = |n: i32| ((i * n) % 101) as f32 / 5.0 - 10.0;
+            let point = Vec3::new(coordinate(7), coordinate(13), coordinate(29));
+            let clip = matrix * point.extend(1.0);
+            let visible = clip.w > 0.0 && clip.x.abs() <= clip.w && clip.y.abs() <= clip.w;
+            assert_eq!(volume.contains(point, 0.0), visible, "{point}");
+            assert!(volume.contains(point, 30.0));
+        }
     }
 
     #[test]

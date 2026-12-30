@@ -5,6 +5,7 @@ use glam::{Mat4, Vec3};
 
 use crate::{
     Scene, ToneMapping,
+    clouds::{CloudShadow, SHADOW_WIDTH},
     shadows::{CASCADES, Cascades},
 };
 
@@ -24,6 +25,8 @@ pub(crate) struct FrameRaw {
     sun_up: [f32; 4],
     cascade_matrices: [Mat4; CASCADES],
     cascade_info: [[f32; 4]; CASCADES],
+    cloud_shadow: [f32; 4],
+    cloud_slope: [f32; 4],
     post: [f32; 4],
 }
 
@@ -36,6 +39,7 @@ pub(crate) struct FrameInputs<'a> {
     pub sun_color: Vec3,
     /// `None` if the sun does not light the scene.
     pub cascades: Option<&'a Cascades>,
+    pub cloud_shadow: Option<&'a CloudShadow>,
     /// Counts up, to vary noise between frames.
     pub number: u32,
 }
@@ -82,6 +86,15 @@ impl FrameRaw {
                     0.0,
                 ]
             });
+        }
+        if let Some(shadow) = inputs.cloud_shadow {
+            raw.cloud_shadow = [
+                shadow.center.x,
+                shadow.center.y,
+                SHADOW_WIDTH,
+                shadow.bottom,
+            ];
+            raw.cloud_slope = [shadow.slope.x, shadow.slope.y, 0.0, 0.0];
         }
         raw
     }

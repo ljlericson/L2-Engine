@@ -1,18 +1,23 @@
-//! L2-Engine's main loop: window, input, timing, the [`Game`] trait, and the
-//! components the engine itself understands.
+//! L2-Engine's main loop: window, input, timing, [`physics`], the [`Game`] trait,
+//! and the components the engine itself understands.
 
 mod app;
 mod components;
+mod gui;
 mod input;
 mod model;
+pub mod physics;
 mod time;
+mod ui_input;
 
 pub use app::{BoxError, Engine, EngineError, Game, WindowConfig, run};
-pub use components::{MeshRenderer, ModelRenderer, PreviousTransform, Transform};
+pub use components::{Light, MeshRenderer, ModelRenderer, PreviousTransform, Transform};
+pub use egui;
 pub use glam as math;
 pub use input::{Input, KeyCode, MouseButton};
 pub use l2_assets as assets;
 pub use l2_ecs as ecs;
 pub use l2_render as render;
+pub use l2_ui as ui;
 pub use model::{Model, ModelPart};
 pub use time::Time;

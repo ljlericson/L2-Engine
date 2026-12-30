@@ -6,15 +6,14 @@ use l2_engine::{
     math::{Quat, Vec3},
 };
 
-const GRAVITY: Vec3 = Vec3::new(0.0, -9.81, 0.0);
+/// Marks the lamps that the debug panel controls.
+#[derive(Clone, Copy)]
+pub struct Lamp;
+impl Component for Lamp {}
 
 /// Rotation around each world axis, in radians per second.
 pub struct Spin(pub Vec3);
 impl Component for Spin {}
-
-/// Meters per second. Entities with a velocity also fall and bounce.
-pub struct Velocity(pub Vec3);
-impl Component for Velocity {}
 
 /// Seconds until the entity is despawned.
 pub struct Lifetime(pub f32);
@@ -24,20 +23,6 @@ pub fn spin(world: &World, dt: f32) {
     for (transform, spin) in world.query::<(&mut Transform, &Spin)>().iter() {
         let turn = Quat::from_scaled_axis(spin.0 * dt);
         transform.rotation = (turn * transform.rotation).normalize();
-    }
-}
-
-pub fn fall_and_bounce(world: &World, dt: f32) {
-    let mut query = world.query::<(&mut Transform, &mut Velocity)>();
-    for (transform, velocity) in query.iter() {
-        velocity.0 += GRAVITY * dt;
-        transform.translation += velocity.0 * dt;
-
-        let resting_height = transform.scale.y / 2.0;
-        if transform.translation.y < resting_height && velocity.0.y < 0.0 {
-            transform.translation.y = resting_height;
-            velocity.0 *= Vec3::new(0.8, -0.5, 0.8);
-        }
     }
 }
 
@@ -57,22 +42,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn thrown_cubes_stay_above_ground_and_then_expire() {
+    fn entities_expire_on_time() {
         let mut world = World::new();
-        let cube = world.spawn((
-            Transform::from_translation(Vec3::Y * 3.0),
-            Velocity(Vec3::X),
-            Lifetime(2.0),
-        ));
-        let dt = 1.0 / 60.0;
-        for _ in 0..115 {
-            fall_and_bounce(&world, dt);
-            expire(&mut world, dt);
-            assert!(world.get::<Transform>(cube).unwrap().translation.y >= 0.5);
+        let entity = world.spawn((Lifetime(1.0),));
+        for _ in 0..3 {
+            expire(&mut world, 0.3);
         }
-        for _ in 0..10 {
-            expire(&mut world, dt);
-        }
-        assert!(!world.contains(cube));
+        assert!(world.contains(entity));
+        expire(&mut world, 0.3);
+        assert!(!world.contains(entity));
     }
 }

@@ -1,7 +1,7 @@
 //! Volumetric clouds. See `clouds.wgsl` for how they are drawn.
 
 use bytemuck::{Pod, Zeroable};
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 
 use crate::{
     Clouds,
@@ -18,6 +18,52 @@ const DETAIL_SIZE: u32 = 32;
 /// How much light a kilometer of dense cloud absorbs.
 const EXTINCTION: f32 = 45.0;
 
+/// The area covered by the shadow map in kilometers.
+pub(crate) const SHADOW_WIDTH: f32 = 12.8;
+/// At 25 meters, a pixel is about as wide as the blur caused by the size of the
+/// sun.
+const SHADOW_SIZE: u32 = 512;
+
+/// Where the clouds' shadow map is, in kilometers.
+pub(crate) struct CloudShadow {
+    /// At the bottom of the clouds.
+    pub center: Vec2,
+    pub bottom: f32,
+    /// How far the sun's rays move sideways per distance upwards.
+    pub slope: Vec2,
+}
+
+impl CloudShadow {
+    /// Surrounds the place where the clouds block the sun for the camera.
+    pub fn new(clouds: &Clouds, camera: Vec3, to_sun: Vec3) -> Self {
+        // Rays from a setting sun would pass through many kilometers of clouds
+        // and hardly ever arrive. Pretend that they come in more steeply.
+        let slope = Vec2::new(to_sun.x, to_sun.z) / to_sun.y.max(0.3);
+        let bottom = bottom(clouds);
+        let camera = camera / 1000.0;
+        let center = Vec2::new(camera.x, camera.z) + slope * (bottom - camera.y).max(0.0);
+        // Moving in whole pixels keeps the edges from shimmering.
+        let pixel = SHADOW_WIDTH / SHADOW_SIZE as f32;
+        Self {
+            center: (center / pixel).round() * pixel,
+            bottom,
+            slope,
+        }
+    }
+}
+
+/// The height of the bottom of the clouds in kilometers.
+fn bottom(clouds: &Clouds) -> f32 {
+    clouds.altitude.max(50.0) / 1000.0
+}
+
+pub(crate) fn create_shadow_map(device: &wgpu::Device) -> wgpu::TextureView {
+    let size = (SHADOW_SIZE, SHADOW_SIZE);
+    render_target(device, "cloud shadows", size, 1, SHADOW_FORMAT).create_view(&Default::default())
+}
+
+const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+
 /// Mirrors `Clouds` in `clouds.wgsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -27,8 +73,26 @@ struct CloudsRaw {
     sun_color: [f32; 4],
 }
 
+/// How far the wind has moved the clouds.
+#[derive(Default)]
+struct Drift {
+    distance: Vec2,
+    time: f32,
+}
+
+impl Drift {
+    /// Adds only the movement since the last call. Otherwise, a change of the wind
+    /// would also apply to the past, and the clouds would jump.
+    fn advance(&mut self, wind: Vec2, time: f32) -> Vec2 {
+        self.distance += wind * (time - self.time);
+        self.time = time;
+        self.distance
+    }
+}
+
 pub(crate) struct CloudRenderer {
     pipeline: wgpu::RenderPipeline,
+    shadow_pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
     shape_noise: wgpu::TextureView,
     detail_noise: wgpu::TextureView,
@@ -38,6 +102,7 @@ pub(crate) struct CloudRenderer {
     targets: [wgpu::TextureView; 2],
     current: usize,
     has_history: bool,
+    drift: Drift,
 }
 
 impl CloudRenderer {
@@ -95,6 +160,12 @@ impl CloudRenderer {
 
         Self {
             pipeline: fullscreen_pipeline(device, &module, "fs_clouds", HDR_FORMAT.into()),
+            shadow_pipeline: fullscreen_pipeline(
+                device,
+                &module,
+                "fs_shadow",
+                SHADOW_FORMAT.into(),
+            ),
             uniform: uniform_buffer(device, "clouds", size_of::<CloudsRaw>() as u64),
             shape_noise,
             detail_noise,
@@ -103,12 +174,44 @@ impl CloudRenderer {
             targets: create_targets(device, (1, 1)),
             current: 0,
             has_history: false,
+            drift: Drift::default(),
         }
     }
 
     /// Forgets the previous frame, because it shows something else.
     pub fn reset(&mut self) {
         self.has_history = false;
+    }
+
+    /// Draws the shadows of the clouds that `draw` shows in the same frame.
+    pub fn draw_shadows(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &wgpu::Buffer,
+        target: &wgpu::TextureView,
+    ) {
+        use wgpu::BindingResource::{Sampler, TextureView};
+        let bind_group = bind_group(
+            device,
+            "cloud shadows",
+            &self.shadow_pipeline.get_bind_group_layout(0),
+            &[
+                (0, frame.as_entire_binding()),
+                (1, self.uniform.as_entire_binding()),
+                (2, TextureView(&self.shape_noise)),
+                (3, TextureView(&self.detail_noise)),
+                (4, Sampler(&self.noise_sampler)),
+            ],
+        );
+        fullscreen_pass(
+            encoder,
+            "cloud shadows",
+            target,
+            wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+            &self.shadow_pipeline,
+            &bind_group,
+        );
     }
 
     /// Draws the clouds and returns the result, for a screen of the given size.
@@ -132,16 +235,16 @@ impl CloudRenderer {
             self.has_history = false;
         }
 
-        let wind = clouds.wind * time / 1000.0;
+        let drift = self.drift.advance(clouds.wind, time) / 1000.0;
         let raw = CloudsRaw {
             layer: [
-                clouds.altitude.max(50.0) / 1000.0,
+                bottom(clouds),
                 clouds.thickness.max(1.0) / 1000.0,
                 clouds.coverage.clamp(0.0, 1.0),
                 clouds.density.max(0.0) * EXTINCTION,
             ],
             // Moving the clouds one way means sampling the noise the other way.
-            motion: [-wind.x, -wind.y, f32::from(self.has_history), 0.0],
+            motion: [-drift.x, -drift.y, f32::from(self.has_history), 0.0],
             sun_color: sun_color.extend(0.0).to_array(),
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&raw));
@@ -183,4 +286,17 @@ fn create_targets(device: &wgpu::Device, size: (u32, u32)) -> [wgpu::TextureView
     [(); 2].map(|()| {
         render_target(device, "clouds", size, 1, HDR_FORMAT).create_view(&Default::default())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clouds_do_not_jump_when_the_wind_changes() {
+        let mut drift = Drift::default();
+        assert_eq!(drift.advance(Vec2::X, 600.0), Vec2::new(600.0, 0.0));
+        assert_eq!(drift.advance(Vec2::Y * 9.0, 600.0), Vec2::new(600.0, 0.0));
+        assert_eq!(drift.advance(Vec2::Y * 9.0, 601.0), Vec2::new(600.0, 9.0));
+    }
 }

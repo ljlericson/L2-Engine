@@ -21,6 +21,11 @@ struct Frame {
     cascade_matrices: array<mat4x4f, 4>,
     // x: width, y: depth range, z: texel size, all in meters.
     cascade_info: array<vec4f, 4>,
+    // The map of the clouds' shadows, in kilometers. xy: center, z: width or 0 if
+    // there is none, w: height of the bottom of the clouds.
+    cloud_shadow: vec4f,
+    // xy: how far the sun's rays move sideways per distance upwards.
+    cloud_slope: vec4f,
     // x: exposure, y: bloom, z: tone mapping mode.
     post: vec4f,
 }

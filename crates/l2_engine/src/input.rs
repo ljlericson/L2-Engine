@@ -110,15 +110,24 @@ impl Input {
         f32::from(self.key_down(positive)) - f32::from(self.key_down(negative))
     }
 
-    pub(crate) fn window_event(&mut self, event: &WindowEvent) {
+    /// Presses and scrolling that are `consumed` by the user interface are left
+    /// out. Releases are not, since their press may have come from before that.
+    pub(crate) fn window_event(&mut self, event: &WindowEvent, consumed: bool) {
+        let ignored = |state| consumed && state == ElementState::Pressed;
         match event {
             WindowEvent::KeyboardInput { event, .. } => {
-                if let PhysicalKey::Code(key) = event.physical_key {
+                if let PhysicalKey::Code(key) = event.physical_key
+                    && !ignored(event.state)
+                {
                     self.keys.set(key, event.state);
                 }
             }
-            WindowEvent::MouseInput { state, button, .. } => self.mouse.set(*button, *state),
-            WindowEvent::MouseWheel { delta, .. } => {
+            WindowEvent::MouseInput { state, button, .. } => {
+                if !ignored(*state) {
+                    self.mouse.set(*button, *state);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } if !consumed => {
                 self.scroll += match delta {
                     MouseScrollDelta::LineDelta(_, y) => *y,
                     // Touchpads report pixels; treat 20 of them as a line.
@@ -149,6 +158,8 @@ impl Input {
 
 #[cfg(test)]
 mod tests {
+    use winit::event::{DeviceId, TouchPhase};
+
     use super::*;
 
     #[test]
@@ -177,8 +188,39 @@ mod tests {
         let mut input = Input::default();
         input.keys.set(KeyCode::KeyW, ElementState::Pressed);
         input.end_frame();
-        input.window_event(&WindowEvent::Focused(false));
+        input.window_event(&WindowEvent::Focused(false), false);
         assert!(!input.key_down(KeyCode::KeyW));
         assert!(input.key_just_released(KeyCode::KeyW));
+    }
+
+    #[test]
+    fn consumed_presses_are_ignored_but_releases_are_not() {
+        let mut input = Input::default();
+        let click = |state| WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state,
+            button: MouseButton::Left,
+        };
+        input.window_event(&click(ElementState::Pressed), true);
+        input.window_event(&click(ElementState::Released), false);
+        assert!(!input.mouse_just_pressed(MouseButton::Left));
+        assert!(!input.mouse_just_released(MouseButton::Left));
+
+        // Pressed in the game, then released above a window.
+        input.window_event(&click(ElementState::Pressed), false);
+        assert!(input.mouse_down(MouseButton::Left));
+        input.window_event(&click(ElementState::Released), true);
+        assert!(!input.mouse_down(MouseButton::Left));
+        assert!(input.mouse_just_released(MouseButton::Left));
+
+        let scroll = WindowEvent::MouseWheel {
+            device_id: DeviceId::dummy(),
+            delta: MouseScrollDelta::LineDelta(0.0, 1.0),
+            phase: TouchPhase::Moved,
+        };
+        input.window_event(&scroll, true);
+        assert_eq!(input.scroll(), 0.0);
+        input.window_event(&scroll, false);
+        assert_eq!(input.scroll(), 1.0);
     }
 }

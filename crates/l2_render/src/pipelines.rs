@@ -57,6 +57,7 @@ impl Pipelines {
             &[
                 common,
                 include_str!("shaders/mesh.wgsl"),
+                include_str!("shaders/shadows.wgsl"),
                 include_str!("shaders/forward.wgsl"),
             ],
         );
@@ -327,7 +328,7 @@ fn create_material_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
 }
 
 fn create_lighting_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    use wgpu::TextureViewDimension::{Cube, D2, D2Array};
+    use wgpu::TextureViewDimension::{Cube, CubeArray, D2, D2Array};
     layout(
         device,
         "lighting",
@@ -339,6 +340,10 @@ fn create_lighting_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             texture_binding(FILTERABLE, Cube),
             wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
             texture_binding(FILTERABLE, D2),
+            texture_binding(FILTERABLE, D2),
+            uniform_binding(false),
+            texture_binding(wgpu::TextureSampleType::Depth, CubeArray),
+            wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
         ],
     )
 }

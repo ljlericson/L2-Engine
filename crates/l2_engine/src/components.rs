@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use glam::{Mat4, Quat, Vec3};
 use l2_ecs::{Component, World};
-use l2_render::{MaterialHandle, MeshHandle, Scene};
+use l2_render::{MaterialHandle, MeshHandle, PointLight, Scene};
 
 use crate::Model;
 
@@ -73,6 +73,12 @@ pub struct ModelRenderer(pub Arc<Model>);
 
 impl Component for ModelRenderer {}
 
+/// Shines from the entity's [`Transform`]. The scale has no effect.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Light(pub PointLight);
+
+impl Component for Light {}
+
 /// Runs before every fixed update.
 pub(crate) fn store_previous_transforms(world: &World) {
     let mut query = world.query::<(&mut PreviousTransform, &Transform)>();
@@ -81,7 +87,8 @@ pub(crate) fn store_previous_transforms(world: &World) {
     }
 }
 
-/// Adds every entity with a [`MeshRenderer`] or [`ModelRenderer`] to the scene.
+/// Adds every entity with a [`MeshRenderer`], [`ModelRenderer`] or [`Light`] to
+/// the scene.
 pub(crate) fn draw_entities(world: &World, alpha: f32, scene: &mut Scene) {
     let matrix = |transform: &Transform, previous: Option<&PreviousTransform>| match previous {
         Some(previous) => previous.0.interpolate(transform, alpha).matrix(),
@@ -100,11 +107,34 @@ pub(crate) fn draw_entities(world: &World, alpha: f32, scene: &mut Scene) {
             scene.draw(part.mesh, part.material, matrix * part.transform);
         }
     }
+    let mut lights = world.query::<(&Light, &Transform, Option<&PreviousTransform>)>();
+    for (light, transform, previous) in lights.iter() {
+        let position = matrix(transform, previous).w_axis.truncate();
+        scene.add_light(light.0, position);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lights_shine_from_where_their_entity_is_drawn() {
+        let mut world = World::new();
+        world.spawn((
+            Light::default(),
+            Transform {
+                translation: Vec3::X * 2.0,
+                scale: Vec3::splat(0.1),
+                ..Default::default()
+            },
+            PreviousTransform::default(),
+        ));
+        let mut scene = Scene::default();
+        draw_entities(&world, 0.25, &mut scene);
+        assert_eq!(scene.lights.len(), 1);
+        assert_eq!(scene.lights[0].position, Vec3::X * 0.5);
+    }
 
     #[test]
     fn previous_transform_trails_by_one_step() {

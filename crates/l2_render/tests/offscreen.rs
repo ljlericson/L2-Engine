@@ -1,10 +1,11 @@
 //! Renders to a texture and checks the resulting pixels. Needs a GPU or a
 //! software Vulkan driver such as llvmpipe.
 
-use glam::{Mat4, Quat, Vec2, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use l2_render::{
-    Atmosphere, Camera, Clouds, ColorSpace, GpuContext, Material, MaterialHandle, MeshData,
-    Renderer, Sampling, Scene, Sky, Sun, TextureData, TextureHandle, ToneMapping, wgpu,
+    Atmosphere, Camera, Canvas, CanvasVertex, Clouds, ColorSpace, GpuContext, Material,
+    MaterialHandle, MeshData, Paint, PointLight, Rect, Renderer, Sampling, Scene, Sky, Sun,
+    TextureData, TextureHandle, ToneMapping, wgpu,
 };
 
 const SIZE: u32 = 64; // 64 * 4 bytes is exactly the required 256-byte row alignment.
@@ -362,6 +363,203 @@ fn shadows_soften_with_distance_from_the_caster() {
     assert!(far > near + 1, "{near} and {far} pixels");
 }
 
+/// Undoes the sRGB encoding of a pixel.
+fn linear(value: u8) -> f32 {
+    let value = f32::from(value) / 255.0;
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// A floor in darkness, seen from above.
+fn dark_floor_scene(harness: &mut Harness) -> Scene {
+    let mut scene = floor_scene(harness);
+    scene.sun.color = Vec3::ZERO;
+    scene
+}
+
+#[test]
+fn point_lights_fade_with_the_square_of_the_distance_and_end_at_their_range() {
+    let mut harness = Harness::new();
+    let scene = dark_floor_scene(&mut harness);
+    let mut lit = |height: f32, range: f32| {
+        let mut scene = scene.clone();
+        let light = PointLight {
+            color: Vec3::new(1.5, 0.75, 0.0),
+            range,
+            ..Default::default()
+        };
+        scene.add_light(light, Vec3::Y * height);
+        harness.render(&scene)
+    };
+    let near = lit(1.0, 1000.0)(CENTER, CENTER);
+    let far = lit(2.0, 1000.0)(CENTER, CENTER);
+    let ratio = linear(near[0]) / linear(far[0]);
+    assert!((ratio - 4.0).abs() < 0.15, "{near:?} and {far:?}");
+    assert!((linear(near[0]) / linear(near[1]) - 2.0).abs() < 0.1);
+    assert_eq!(near[2], 0);
+
+    // A pixel is 0.18 meters wide here.
+    let short = lit(1.0, 3.0);
+    assert!(short(CENTER + 8, CENTER)[0] > 0);
+    assert_eq!(short(CENTER + 18, CENTER), [0; 3]);
+}
+
+#[test]
+fn point_lights_cast_shadows_in_all_directions() {
+    let mut harness = Harness::new();
+    let cube = harness.renderer.add_mesh(&MeshData::cube(1.0));
+    let white = harness.renderer.add_material(&Material::default());
+    // The sides, an edge and a corner of the cube map.
+    for toward in [
+        Vec3::X,
+        Vec3::NEG_X,
+        Vec3::Y,
+        Vec3::NEG_Y,
+        Vec3::Z,
+        Vec3::NEG_Z,
+        Vec3::new(1.0, 1.0, 0.0),
+        Vec3::new(-1.0, 1.0, -1.0),
+    ] {
+        // The light shines past a small cube onto a wall, all seen from the side.
+        let rotation = Quat::from_rotation_arc(Vec3::NEG_Z, toward.normalize());
+        let place = |position: Vec3, scale: Vec3| {
+            Mat4::from_translation(Vec3::ONE)
+                * Mat4::from_quat(rotation)
+                * Mat4::from_translation(position)
+                * Mat4::from_scale(scale)
+        };
+        let mut scene = scene();
+        let camera = Mat4::from_rotation_y(0.4636) * Mat4::from_scale(Vec3::ONE);
+        scene.camera.position = place(Vec3::X * 2.0, Vec3::ONE).w_axis.truncate();
+        scene.camera.rotation = rotation * Quat::from_mat4(&camera);
+        let wall = place(Vec3::NEG_Z * 5.0, Vec3::new(20.0, 20.0, 2.0));
+        let blocker = place(Vec3::NEG_Z * 2.5, Vec3::splat(0.5));
+        scene.draw(cube, white, wall);
+        scene.draw(cube, white, blocker);
+
+        let mut center_and_side = |shadows| {
+            let light = PointLight {
+                color: Vec3::splat(20.0),
+                shadows,
+                ..Default::default()
+            };
+            scene.lights.clear();
+            scene.add_light(light, Vec3::ONE);
+            let pixel = harness.render(&scene);
+            [pixel(CENTER, CENTER)[0], pixel(CENTER, 6)[0]]
+        };
+        let [shadow, beside] = center_and_side(true);
+        let [center, unblocked] = center_and_side(false);
+        assert_eq!(shadow, 0, "{toward}");
+        assert!(center > 100, "{toward}: {center}");
+        // Lit surfaces do not shadow themselves.
+        assert!(beside.abs_diff(unblocked) <= 1, "{toward}: {beside}");
+    }
+}
+
+#[test]
+fn point_light_shadows_are_clean_and_ignore_the_bulb() {
+    let mut harness = Harness::new();
+    let mut scene = dark_floor_scene(&mut harness);
+    let light = |shadows| PointLight {
+        color: Vec3::splat(6.0),
+        range: 100.0,
+        radius: 0.1,
+        shadows,
+    };
+    let position = Vec3::new(1.0, 1.5, 0.5);
+    let bulb = harness.renderer.add_mesh(&MeshData::sphere(0.1));
+    let black = harness.color(Vec3::ZERO);
+    scene.draw(bulb, black, Mat4::from_translation(position));
+
+    scene.add_light(light(false), position);
+    let expected = harness.render(&scene);
+    scene.lights.clear();
+    scene.add_light(light(true), position);
+    let actual = harness.render(&scene);
+    for (x, y) in (0..SIZE * SIZE).map(|i| (i % SIZE, i / SIZE)) {
+        let (actual, expected) = (actual(x, y)[0], expected(x, y)[0]);
+        let difference = actual.abs_diff(expected);
+        assert!(difference <= 2, "{actual} at {x}, {y}, not {expected}");
+    }
+}
+
+#[test]
+fn more_lights_than_supported_leave_out_the_least_important() {
+    let mut harness = Harness::new();
+    let mut scene = dark_floor_scene(&mut harness);
+    for i in 0..400 {
+        let light = PointLight {
+            color: Vec3::Y * 1e-4,
+            ..Default::default()
+        };
+        scene.add_light(light, Vec3::new(i as f32 * 0.01, 1.0, 0.0));
+    }
+    scene.add_light(PointLight::default(), Vec3::Y);
+    let pixel = harness.render(&scene)(CENTER, CENTER);
+    assert!(pixel[0] > 200, "{pixel:?}");
+}
+
+#[test]
+fn clouds_cast_shadows_where_they_block_the_sun() {
+    let mut harness = Harness::new();
+    let mut scene = floor_scene(&mut harness);
+    // Also away from the origin, late, and with the sun from different sides.
+    for (sun, spot, time) in [
+        (Vec3::new(0.4, -1.0, 0.3), Vec3::ZERO, 0.0),
+        (
+            Vec3::new(-1.0, -0.9, 0.2),
+            Vec3::new(900.0, 0.0, -4000.0),
+            500.0,
+        ),
+    ] {
+        scene.sun.direction = sun;
+        scene.time = time;
+        let mut spots = Vec::new();
+        for i in 0..24 {
+            let position = spot + Vec3::X * 250.0 * i as f32;
+            scene.instances[0].transform = Mat4::from_translation(position);
+            scene.camera.position = position + Vec3::Y * 10.0;
+            let look_down = Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+            scene.camera.rotation = look_down;
+            scene.sun.color = Vec3::splat(2.0);
+            scene.exposure = 1.0;
+            scene.clouds = None;
+            let full = linear(harness.render(&scene)(CENTER, CENTER)[0]);
+            scene.clouds = Some(Clouds::default());
+            let floor = linear(harness.render(&scene)(CENTER, CENTER)[0]) / full;
+
+            // Now look at the sun from there, too dark to see anything else.
+            scene.clouds = None;
+            scene.camera.rotation = Quat::from_rotation_arc(Vec3::NEG_Z, -sun.normalize());
+            scene.sun.angular_radius = 0.02;
+            scene.exposure = 1.0 / 2000.0;
+            let full = linear(harness.render(&scene)(CENTER, CENTER)[0]);
+            scene.clouds = Some(Clouds::default());
+            let sun_disk = linear(harness.render(&scene)(CENTER, CENTER)[0]) / full;
+            scene.sun.angular_radius = Sun::default().angular_radius;
+            spots.push((sun_disk, floor));
+        }
+        // The clouds also light the floor from above, equally everywhere.
+        let fill = spots.iter().map(|spot| spot.1).fold(f32::MAX, f32::min);
+        for &(sun_disk, floor) in &spots {
+            let sunlight = floor - fill;
+            // The shadow is blurry where the edge of a cloud covers the sun.
+            let is_edge = (0.05..0.95).contains(&sun_disk);
+            assert!(
+                (sunlight - sun_disk).abs() < if is_edge { 0.3 } else { 0.1 },
+                "{sunlight} arrives of {sun_disk}: {spots:.2?}"
+            );
+        }
+        let lit = spots.iter().filter(|spot| spot.0 > 0.8).count();
+        let shaded = spots.iter().filter(|spot| spot.0 < 0.2).count();
+        assert!(lit >= 4 && shaded >= 4, "{lit} lit, {shaded} shaded");
+    }
+}
+
 #[test]
 fn nearby_surfaces_block_skylight() {
     let mut harness = Harness::new();
@@ -483,6 +681,199 @@ fn clouds_cover_the_sky_according_to_their_coverage() {
     // Clouds are gray or white rather than blue.
     assert!(overcast.z < 1.25 * overcast.x, "overcast: {overcast}");
     assert!(overcast.min_element() > 20.0, "overcast: {overcast}");
+}
+
+fn rect(x: f32, y: f32, width: f32, height: f32) -> Rect {
+    Rect::new(Vec2::new(x, y), Vec2::new(width, height))
+}
+
+#[test]
+fn canvas_shapes_cover_exact_pixels_with_exact_colors() {
+    let mut harness = Harness::new();
+    let mut scene = scene();
+    // None of these may affect the canvas.
+    scene.exposure = 0.1;
+    scene.tone_mapping = ToneMapping::Filmic;
+    scene.bloom = 1.0;
+    scene
+        .canvas
+        .rect(rect(10.0, 20.0, 5.0, 3.0), Vec4::new(1.0, 0.5, 0.0, 1.0));
+    scene
+        .canvas
+        .rect(rect(12.0, 21.0, 1.0, 1.0), Vec4::new(0.0, 0.0, 1.0, 1.0));
+    let pixel = harness.render(&scene);
+    for (x, y) in (0..SIZE * SIZE).map(|i| (i % SIZE, i / SIZE)) {
+        let expected = match (x, y) {
+            (12, 21) => [0, 0, 255],
+            (10..15, 20..23) => [255, 188, 0],
+            _ => [0; 3],
+        };
+        assert_eq!(pixel(x, y), expected, "at {x}, {y}");
+    }
+}
+
+#[test]
+fn canvas_blends_in_linear_light() {
+    let mut harness = Harness::new();
+    let half = texture(1, &[[255, 255, 255, 128]]);
+    let half = harness.renderer.add_texture(&half);
+    let half_premultiplied = texture(1, &[[188, 188, 188, 128]]);
+    let half_premultiplied = harness.renderer.add_texture(&half_premultiplied);
+
+    let mut scene = scene();
+    let canvas = &mut scene.canvas;
+    canvas.rect(rect(0.0, 0.0, 64.0, 32.0), Vec4::new(1.0, 0.0, 0.0, 1.0));
+    // Three ways to draw white at half opacity.
+    canvas.rect(rect(0.0, 0.0, 10.0, 64.0), Vec4::new(1.0, 1.0, 1.0, 0.5));
+    canvas.image(rect(10.0, 0.0, 10.0, 64.0), half, Vec4::ONE);
+    let paint = Paint {
+        texture: Some(half_premultiplied),
+        premultiplied: true,
+        clip: None,
+    };
+    let corners = [(20.0, 0.0), (30.0, 0.0), (30.0, 64.0), (20.0, 64.0)];
+    let corners = corners.map(|(x, y)| CanvasVertex {
+        position: Vec2::new(x, y),
+        uv: Vec2::ZERO,
+        color: [255; 4],
+    });
+    canvas.triangles(corners, &[0, 1, 2, 0, 2, 3], paint);
+    let pixel = harness.render(&scene);
+    for x in [5, 15, 25] {
+        for (y, expected) in [(10, [255, 188, 188]), (50, [188; 3])] {
+            let pixel = pixel(x, y);
+            let close = (0..3).all(|i| pixel[i].abs_diff(expected[i]) <= 1);
+            assert!(close, "{pixel:?} instead of {expected:?} at {x}, {y}");
+        }
+    }
+    assert_eq!(pixel(40, 10), [255, 0, 0]);
+}
+
+#[test]
+fn canvas_clips_and_shows_images_upright() {
+    let mut harness = Harness::new();
+    let image = harness
+        .renderer
+        .add_texture(&texture(2, &[RED, GREEN, BLUE, [255; 4]]));
+    let mut canvas = Canvas::default();
+    canvas.image(rect(0.0, 0.0, 64.0, 64.0), image, Vec4::ONE);
+    let mut scene = scene();
+    scene.canvas = canvas;
+    let pixel = harness.render(&scene);
+    assert_eq!(pixel(3, 3), [255, 0, 0]);
+    assert_eq!(pixel(60, 3), [0, 255, 0]);
+    assert_eq!(pixel(3, 60), [0, 0, 255]);
+
+    scene.canvas.clear();
+    let everywhere = [(0.0, 0.0), (999.0, 0.0), (0.0, 999.0)].map(|(x, y)| CanvasVertex {
+        position: Vec2::new(x, y),
+        uv: Vec2::ZERO,
+        color: [255; 4],
+    });
+    let paint = Paint {
+        clip: Some(rect(10.0, 5.0, 4.0, 2.0)),
+        ..Default::default()
+    };
+    // Also in the reverse order, which faces the other way.
+    scene.canvas.triangles(everywhere, &[0, 2, 1], paint);
+    let pixel = harness.render(&scene);
+    for (x, y) in (0..SIZE * SIZE).map(|i| (i % SIZE, i / SIZE)) {
+        let inside = (10..14).contains(&x) && (5..7).contains(&y);
+        assert_eq!(pixel(x, y), [if inside { 255 } else { 0 }; 3]);
+    }
+}
+
+#[test]
+fn rounded_shapes_have_smooth_corners_and_sharp_sides() {
+    let mut harness = Harness::new();
+    let mut scene = scene();
+    let shape = rect(8.0, 8.0, 48.0, 48.0);
+    // White on white: any seam or dark edge would show.
+    scene.canvas.rect(rect(0.0, 0.0, 64.0, 64.0), Vec4::ONE);
+    scene.canvas.rounded_rect(shape, 16.0, Vec4::ONE);
+    let pixel = harness.render(&scene);
+    for (x, y) in (0..SIZE * SIZE).map(|i| (i % SIZE, i / SIZE)) {
+        let pixel = pixel(x, y);
+        assert!(pixel[0] >= 253, "{pixel:?} at {x}, {y}");
+    }
+
+    let mut drawn = |canvas: Canvas| {
+        scene.canvas = canvas;
+        let pixel = harness.render(&scene);
+        move |x, y| linear(pixel(x, y)[0])
+    };
+    let mut canvas = Canvas::default();
+    canvas.rounded_rect(shape, 16.0, Vec4::ONE);
+    let filled = drawn(canvas);
+    let mut canvas = Canvas::default();
+    canvas.rounded_border(shape, 16.0, 3.0, Vec4::ONE);
+    let border = drawn(canvas);
+    for i in 0..SIZE {
+        // Straight across the middle, all pixels are either in or out.
+        let inside = (8..56).contains(&i);
+        assert_eq!(filled(i, 32), f32::from(inside), "at {i}");
+        let in_border = inside && !(11..53).contains(&i);
+        assert_eq!(border(32, i), f32::from(in_border), "at {i}");
+    }
+    let sum = |pixel: &dyn Fn(u32, u32) -> f32| -> f32 {
+        (0..SIZE * SIZE).map(|i| pixel(i % SIZE, i / SIZE)).sum()
+    };
+    let area =
+        |size: f32, radius: f32| size * size - (4.0 - std::f32::consts::PI) * radius * radius;
+    let (outer, inner) = (area(48.0, 16.0), area(42.0, 13.0));
+    let (filled, border) = (sum(&filled), sum(&border));
+    assert!((filled - outer).abs() < 5.0, "{filled} instead of {outer}");
+    let expected = outer - inner;
+    assert!(
+        (border - expected).abs() < 5.0,
+        "{border} instead of {expected}"
+    );
+}
+
+#[test]
+fn textures_can_be_updated_in_place_and_removed() {
+    let mut harness = Harness::new();
+    let mut data = texture(4, &[RED; 16]);
+    data.sampling.mipmaps = false;
+    let plain = harness.renderer.add_texture(&data);
+    data.sampling.mipmaps = true;
+    let with_mipmaps = harness.renderer.add_texture(&data);
+    let patch = texture(2, &[GREEN; 4]);
+    let mut scene = scene();
+    for (i, image) in [plain, with_mipmaps].into_iter().enumerate() {
+        harness.renderer.update_texture(image, (2, 0), &patch);
+        let y = i as f32 * 32.0;
+        scene
+            .canvas
+            .image(rect(0.0, y, 32.0, 32.0), image, Vec4::ONE);
+    }
+    // A single pixel shows the average: a quarter is green.
+    let tiny = rect(50.0, 50.0, 1.0, 1.0);
+    scene.canvas.image(tiny, with_mipmaps, Vec4::ONE);
+    let pixel = harness.render(&scene);
+    for y in [0, 32] {
+        assert_eq!(pixel(4, y + 4), [255, 0, 0]);
+        assert_eq!(pixel(28, y + 4), [0, 255, 0]);
+        assert_eq!(pixel(28, y + 28), [255, 0, 0]);
+    }
+    let average = pixel(50, 50);
+    assert!(average[1].abs_diff(137) <= 2, "{average:?}");
+
+    // Materials keep the textures they were made with.
+    let material = harness
+        .renderer
+        .add_material(&glowing(Vec3::ONE, Some(plain)));
+    let cube = harness.renderer.add_mesh(&MeshData::cube(100.0));
+    harness.renderer.remove_texture(plain);
+    let next = harness.renderer.add_texture(&patch);
+    assert_ne!(next, plain);
+    scene.canvas.clear();
+    scene.draw(cube, material, Mat4::from_translation(Vec3::Z * -60.0));
+    assert_ne!(harness.render(&scene)(CENTER, CENTER), [0; 3]);
+    harness
+        .renderer
+        .update_material(material, &glowing(Vec3::Z, None));
+    assert_eq!(harness.render(&scene)(CENTER, CENTER), [0, 0, 255]);
 }
 
 #[test]

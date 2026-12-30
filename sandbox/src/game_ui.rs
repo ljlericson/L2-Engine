@@ -1,0 +1,176 @@
+//! The menu and the information on top of the scene.
+
+use l2_engine::{
+    Engine,
+    math::Vec4,
+    ui::{Align, Anchor, Edges, Justify, Length, Style, TextStyle, Ui, srgb},
+};
+
+use crate::{Sandbox, debug_panel::clock};
+
+const HINTS: [(&str, &str); 5] = [
+    ("WASD", "move"),
+    ("Right mouse", "look"),
+    ("Left mouse", "shove"),
+    ("Space", "throw crate"),
+    ("Esc", "menu"),
+];
+
+impl Sandbox {
+    pub fn set_menu_open(&mut self, engine: &mut Engine, open: bool) {
+        self.menu_open = open;
+        engine.time.set_paused(open);
+        if open {
+            engine.set_cursor_captured(false);
+        }
+    }
+
+    pub fn show_hud(&self, ui: &mut Ui) {
+        self.show_clock(ui);
+        let bar = Style {
+            anchor: Some(Anchor::BOTTOM),
+            margin: Edges::all(16.0),
+            padding: Edges::symmetric(16.0, 8.0),
+            wrap: true,
+            justify: Justify::Center,
+            background: ui.theme.panel.background,
+            corner_radius: ui.theme.panel.corner_radius,
+            ..Style::row(18.0)
+        };
+        ui.container(bar, |ui| {
+            for (key, action) in HINTS {
+                hint(ui, |ui| ui.text(key, key_style(ui)), action);
+            }
+            // The next ball has this color.
+            let color = self.balls[self.next_ball].1.0.color;
+            let dot = Style {
+                width: 12.0.into(),
+                height: 12.0.into(),
+                background: (color / color.max_element()).extend(1.0),
+                corner_radius: 6.0,
+                ..Default::default()
+            };
+            let key = |ui: &mut Ui| {
+                ui.text("F", key_style(ui));
+                ui.container(dot, |_| {});
+            };
+            hint(ui, key, "throw ball");
+        });
+    }
+
+    fn show_clock(&self, ui: &mut Ui) {
+        let hours = self.settings.time_of_day;
+        let panel = Style {
+            anchor: Some(Anchor::TOP_RIGHT),
+            margin: Edges::all(16.0),
+            width: 150.0.into(),
+            gap: 6.0,
+            blocks_clicks: false,
+            ..ui.theme.panel
+        };
+        let time = TextStyle {
+            size: 30.0,
+            weight: 600,
+            ..ui.theme.text
+        };
+        ui.container(panel, |ui| {
+            ui.text(clock(hours.into()), time);
+            ui.progress((hours - 6.0) / 12.0, ui.theme.accent);
+            let note = match hours {
+                ..6.0 => "before sunrise",
+                18.0.. => "after sunset",
+                _ => "daylight",
+            };
+            ui.text(note, muted(ui));
+        });
+    }
+
+    pub fn show_menu(&mut self, engine: &mut Engine, ui: &mut Ui) {
+        let shade = Style {
+            align: Align::Center,
+            justify: Justify::Center,
+            background: Vec4::new(0.0, 0.0, 0.0, 0.5),
+            ..Default::default()
+        };
+        let panel = Style {
+            width: 340.0.into(),
+            max_width: Length::Fraction(0.9),
+            padding: Edges::all(24.0),
+            align: Align::Stretch,
+            border_color: srgb(0x3b4658),
+            border_width: 1.0,
+            ..ui.theme.panel
+        };
+        let title = TextStyle {
+            size: 28.0,
+            weight: 600,
+            align: Align::Center,
+            ..ui.theme.text
+        };
+        ui.modal(shade, |ui| {
+            ui.container(panel, |ui| {
+                ui.text("Paused", title);
+                let settings = &mut self.settings;
+                setting(ui, "Time of day", clock(settings.time_of_day.into()));
+                ui.slider("time", &mut settings.time_of_day, 5.5..=18.5);
+                let coverage = format!("{:.0} %", settings.clouds.coverage * 100.0);
+                setting(ui, "Clouds", coverage);
+                ui.slider("clouds", &mut settings.clouds.coverage, 0.0..=1.0);
+                setting(ui, "Interface size", format!("{:.1}", engine.ui_scale));
+                size_buttons(ui, &mut engine.ui_scale);
+                ui.checkbox("Debug window (F1)", &mut settings.panel_open);
+                if ui.button("Resume") {
+                    self.set_menu_open(engine, false);
+                }
+                if ui.button("Quit") {
+                    engine.exit();
+                }
+            });
+        });
+    }
+}
+
+/// The name of a setting on the left and its value on the right.
+fn setting(ui: &mut Ui, name: &str, value: String) {
+    let row = Style {
+        justify: Justify::SpaceBetween,
+        ..Style::row(8.0)
+    };
+    ui.container(row, |ui| {
+        ui.label(name);
+        ui.text(value, muted(ui));
+    });
+}
+
+fn size_buttons(ui: &mut Ui, scale: &mut f32) {
+    ui.container(Style::row(8.0), |ui| {
+        for (label, size) in [("Small", 0.8), ("Normal", 1.0), ("Large", 1.4)] {
+            if ui.button(label) {
+                *scale = size;
+            }
+        }
+    });
+}
+
+fn hint(ui: &mut Ui, key: impl FnOnce(&mut Ui), action: &str) {
+    ui.container(Style::row(6.0), |ui| {
+        key(ui);
+        ui.text(action, muted(ui));
+    });
+}
+
+fn key_style(ui: &Ui) -> TextStyle {
+    TextStyle {
+        size: 14.0,
+        weight: 600,
+        ..ui.theme.text
+    }
+}
+
+fn muted(ui: &Ui) -> TextStyle {
+    TextStyle {
+        size: 14.0,
+        color: srgb(0xaab4c3),
+        ..ui.theme.text
+    }
+}

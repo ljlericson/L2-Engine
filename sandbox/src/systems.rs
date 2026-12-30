@@ -4,6 +4,7 @@ use l2_engine::{
     BoxError, Engine, Transform,
     animation::Animator,
     audio::{Place, Playback, Sound},
+    character::CharacterController,
     ecs::{Commands, Component, Entity, World},
     hierarchy::{lineage, world_transform},
     math::{Quat, Vec3},
@@ -132,8 +133,17 @@ pub fn stroll(world: &World, visitor: Vec3, dt: f32) {
     const TURN: f32 = 6.0;
 
     let flat = |v: Vec3| Vec3::new(v.x, 0.0, v.z);
-    let mut query = world.query::<(&mut Transform, &mut Animator, &mut Stroll, Option<&Ragdoll>)>();
-    for (transform, animator, stroll, ragdoll) in query.iter() {
+    let mut query = world.query::<(
+        &mut Transform,
+        &mut Animator,
+        &mut Stroll,
+        Option<&Ragdoll>,
+        Option<&mut CharacterController>,
+    )>();
+    for (transform, animator, stroll, ragdoll, mut character) in query.iter() {
+        if let Some(character) = &mut character {
+            character.movement = Vec3::ZERO;
+        }
         if ragdoll.is_some_and(Ragdoll::in_control) {
             // Busy with something else.
             animator.speed = 1.0;
@@ -159,7 +169,11 @@ pub fn stroll(world: &World, visitor: Vec3, dt: f32) {
             // Along the circle, and back to it if necessary.
             let direction = Vec3::Y.cross(outward) + outward * (stroll.radius - distance);
             let direction = direction.normalize_or(Vec3::Z);
-            transform.translation += direction * stroll.speed * dt;
+            match character {
+                // Does not walk through walls.
+                Some(character) => character.movement = direction * stroll.speed,
+                None => transform.translation += direction * stroll.speed * dt,
+            }
             let (clip, usual) = match stroll.speed > 2.0 {
                 true => ("run", RUN),
                 false => ("walk", WALK),

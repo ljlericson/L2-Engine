@@ -5,6 +5,7 @@ use std::{array, collections::BTreeMap};
 
 use glam::{Affine3A, EulerRot, Mat3, Quat, Vec3};
 use l2_animation::{Rig, Skeleton};
+use l2_render::SolidShape;
 use serde::{Deserialize, Serialize};
 
 /// The parts of the body that a [`Ragdoll`](super::Ragdoll) simulates.
@@ -134,6 +135,30 @@ pub(super) enum Flesh {
         center: Vec3,
         size: Vec3,
     },
+}
+
+impl Flesh {
+    /// The shape for effects, its center, and how it is turned.
+    pub fn solid(&self, scale: f32) -> (SolidShape, Vec3, Quat) {
+        match *self {
+            Self::Capsule {
+                ends: [a, b],
+                radius,
+            } => {
+                let shape = SolidShape::Capsule {
+                    radius: radius * scale,
+                    length: a.distance(b) * scale,
+                };
+                let along = (b - a).try_normalize().unwrap_or(Vec3::Y);
+                let turn = Quat::from_rotation_arc(Vec3::Y, along);
+                (shape, (a + b) / 2.0 * scale, turn)
+            }
+            Self::Block { center, size } => {
+                let size = size * scale;
+                (SolidShape::Cuboid { size }, center * scale, Quat::IDENTITY)
+            }
+        }
+    }
 }
 
 /// The body in a model that stands still. Every part has its own axes. In someone who

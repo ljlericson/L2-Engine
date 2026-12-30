@@ -1,14 +1,15 @@
-use std::ops::Mul;
+use std::{collections::HashMap, ops::Mul};
 
 use glam::{Affine3A, Mat4, Quat, Vec3};
 use l2_ecs::{Component, Entity, World};
-use l2_render::{MaterialHandle, MeshHandle, PointLight, Scene};
+use l2_render::{Camera, MaterialHandle, MeshHandle, PointLight, Scene};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     Model,
     animation::{drawn_bone, drawn_bones},
-    hierarchy::{Parent, combine, local_transform},
+    effects::DecalRenderer,
+    hierarchy::{Parent, combine, lineage, local_transform},
 };
 
 /// An entity's position, orientation and size in the world, or relative to its
@@ -127,55 +128,144 @@ pub(crate) fn store_previous_transforms(world: &World) {
     }
 }
 
-/// Adds every entity with a [`MeshRenderer`], [`ModelRenderer`] or [`Light`] to
-/// the scene.
-pub(crate) fn draw_entities(world: &World, alpha: f32, scene: &mut Scene) {
-    let bones = drawn_bones(world, alpha);
-    // The place between the latest two fixed updates.
-    let drawn = |entity, transform: &Transform, previous: Option<&PreviousTransform>, parent| {
-        let parent: Option<&Parent> = parent;
-        if parent.is_some() {
-            return combine(world, entity, &|entity| {
-                let transform = local_transform(world, entity);
-                let transform = match world.get::<PreviousTransform>(entity) {
-                    Some(previous) => previous.0.interpolate(&transform, alpha),
-                    None => transform,
-                };
-                match drawn_bone(world, &bones, entity) {
-                    Some(bone) => bone * transform,
-                    None => transform,
-                }
-            });
-        }
-        Some(match previous {
-            Some(previous) => previous.0.interpolate(transform, alpha),
-            None => *transform,
-        })
-    };
-    type Place<'a> = (
-        Entity,
-        &'a Transform,
-        Option<&'a PreviousTransform>,
-        Option<&'a Parent>,
-    );
+/// Makes an entity stay in front of the camera, such as the arms and the weapon in a game
+/// that is seen through the eyes of a person. Its [`Transform`] is relative to the camera,
+/// which looks along -Z with Y as up. Everything that belongs to it moves along.
+///
+/// Such things never disappear into a wall, and cast no shadows. Physics ignore where the
+/// camera is, so they should not have a [`Collider`](crate::physics::Collider).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewModel;
 
-    let mut meshes = world.query::<(&MeshRenderer, Place)>();
-    for (renderer, (entity, transform, previous, parent)) in meshes.iter() {
-        if let Some(place) = drawn(entity, transform, previous, parent) {
-            scene.draw(renderer.mesh, renderer.material, place.matrix());
+impl Component for ViewModel {}
+
+/// View models are drawn smaller and nearer by this factor. That looks exactly the same, but
+/// there is hardly ever a wall in between.
+const VIEW_MODEL_SCALE: f32 = 0.3;
+
+/// Finds where entities are between the latest two fixed updates.
+pub(crate) struct Drawn<'a> {
+    world: &'a World,
+    alpha: f32,
+    bones: HashMap<Entity, Vec<Affine3A>>,
+    view_models: bool,
+    /// Where view models are. Until this is known, they are nowhere.
+    camera: Option<Transform>,
+}
+
+impl<'a> Drawn<'a> {
+    /// `alpha` goes from the previous fixed update (0) to the latest one (1).
+    pub fn new(world: &'a World, alpha: f32) -> Self {
+        Self {
+            world,
+            alpha,
+            bones: drawn_bones(world, alpha),
+            view_models: world.query::<&ViewModel>().iter().next().is_some(),
+            camera: None,
         }
     }
-    let mut models = world.query::<(&ModelRenderer, Place)>();
-    for (model, (entity, transform, previous, parent)) in models.iter() {
-        if let Some(place) = drawn(entity, transform, previous, parent) {
-            let bones = bones.get(&entity);
-            draw_model(&model.0, bones.map(Vec::as_slice), place.matrix(), scene);
+
+    pub fn set_camera(&mut self, camera: &Camera) {
+        self.camera = Some(Transform {
+            translation: camera.position,
+            rotation: camera.rotation,
+            scale: Vec3::ONE,
+        });
+    }
+
+    /// Whether the entity is, or belongs to, a [`ViewModel`].
+    fn is_near(&self, entity: Entity) -> bool {
+        let mut line = lineage(self.world, entity);
+        self.view_models && line.any(|entity| self.world.get::<ViewModel>(entity).is_some())
+    }
+
+    /// `None` if the entity is not in the world, or not yet.
+    pub fn place(&self, entity: Entity) -> Option<Transform> {
+        let place = combine(self.world, entity, &|entity| {
+            let transform = local_transform(self.world, entity);
+            let transform = match self.world.get::<PreviousTransform>(entity) {
+                Some(previous) => previous.0.interpolate(&transform, self.alpha),
+                None => transform,
+            };
+            match drawn_bone(self.world, &self.bones, entity) {
+                Some(bone) => bone * transform,
+                None => transform,
+            }
+        })?;
+        match self.is_near(entity) {
+            true => Some(self.camera? * place),
+            false => Some(place),
         }
     }
-    let mut lights = world.query::<(&Light, Place)>();
-    for (light, (entity, transform, previous, parent)) in lights.iter() {
-        if let Some(place) = drawn(entity, transform, previous, parent) {
-            scene.add_light(light.0, place.translation);
+
+    /// Adds every entity with a [`MeshRenderer`], [`ModelRenderer`], [`Light`] or
+    /// [`DecalRenderer`] to the scene. Without a camera, this leaves out the view models,
+    /// and with a camera everything else.
+    pub fn draw(&self, scene: &mut Scene) {
+        if self.camera.is_some() && !self.view_models {
+            return;
+        }
+        let world = self.world;
+        type Place<'a> = (
+            Entity,
+            &'a Transform,
+            Option<&'a PreviousTransform>,
+            Option<&'a Parent>,
+        );
+        let find = |(entity, transform, previous, parent): Place| {
+            if self.is_near(entity) != self.camera.is_some() {
+                return None;
+            }
+            // Most are independent, and this is much faster.
+            if parent.is_none() && self.camera.is_none() {
+                return Some(match previous {
+                    Some(previous) => previous.0.interpolate(transform, self.alpha),
+                    None => *transform,
+                });
+            }
+            self.place(entity)
+        };
+        // For what has a surface.
+        let find_visible = |place| {
+            let mut place = find(place)?;
+            if let Some(camera) = self.camera {
+                let offset = place.translation - camera.translation;
+                place.translation = camera.translation + VIEW_MODEL_SCALE * offset;
+                place.scale *= VIEW_MODEL_SCALE;
+            }
+            Some(place)
+        };
+
+        let first = scene.instances.len();
+        let mut meshes = world.query::<(&MeshRenderer, Place)>();
+        for (renderer, place) in meshes.iter() {
+            if let Some(place) = find_visible(place) {
+                scene.draw(renderer.mesh, renderer.material, place.matrix());
+            }
+        }
+        let mut models = world.query::<(&ModelRenderer, Place)>();
+        for (model, place) in models.iter() {
+            let bones = self.bones.get(&place.0);
+            if let Some(place) = find_visible(place) {
+                draw_model(&model.0, bones.map(Vec::as_slice), place.matrix(), scene);
+            }
+        }
+        if self.camera.is_some() {
+            for instance in &mut scene.instances[first..] {
+                instance.casts_shadow = false;
+            }
+        }
+        let mut decals = world.query::<(&DecalRenderer, Place)>();
+        for (decal, place) in decals.iter() {
+            if let Some(place) = find_visible(place) {
+                scene.add_decal(decal.0, place.matrix());
+            }
+        }
+        let mut lights = world.query::<(&Light, Place)>();
+        for (light, place) in lights.iter() {
+            if let Some(place) = find(place) {
+                scene.add_light(light.0, place.translation);
+            }
         }
     }
 }
@@ -215,7 +305,7 @@ mod tests {
             PreviousTransform::default(),
         ));
         let mut scene = Scene::default();
-        draw_entities(&world, 0.25, &mut scene);
+        Drawn::new(&world, 0.25).draw(&mut scene);
         assert_eq!(scene.lights.len(), 1);
         assert_eq!(scene.lights[0].position, Vec3::X * 0.5);
     }
@@ -235,15 +325,46 @@ mod tests {
         world.despawn(lost).unwrap();
 
         let mut scene = Scene::default();
-        draw_entities(&world, 0.25, &mut scene);
+        Drawn::new(&world, 0.25).draw(&mut scene);
         assert_eq!(scene.lights.len(), 1);
         assert_eq!(scene.lights[0].position, Vec3::new(0.5, 1.0, 0.0));
 
         let moved = PreviousTransform(Transform::from_translation(Vec3::Y * 3.0));
         world.insert(lamp, moved).unwrap();
         scene.lights.clear();
-        draw_entities(&world, 0.5, &mut scene);
+        Drawn::new(&world, 0.5).draw(&mut scene);
         assert_eq!(scene.lights[0].position, Vec3::new(1.0, 2.0, 0.0));
+    }
+
+    #[test]
+    fn view_models_stay_in_front_of_the_camera() {
+        let mut world = World::new();
+        let gun = Transform::from_translation(Vec3::NEG_Z);
+        let gun = world.spawn((gun, ViewModel, Light::default()));
+        let muzzle = Transform::from_translation(Vec3::NEG_Z);
+        world.spawn((muzzle, Parent(gun), DecalRenderer::default()));
+        world.spawn((Transform::default(), Light::default()));
+
+        let mut scene = Scene::default();
+        let mut drawn = Drawn::new(&world, 1.0);
+        drawn.draw(&mut scene);
+        assert_eq!((scene.lights.len(), scene.decals.len()), (1, 0));
+        assert_eq!(drawn.place(gun), None);
+
+        drawn.set_camera(&Camera {
+            position: Vec3::X * 5.0,
+            // Looks along -X.
+            rotation: Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            ..Default::default()
+        });
+        drawn.draw(&mut scene);
+        assert_eq!((scene.lights.len(), scene.decals.len()), (2, 1));
+        let light = scene.lights[1].position;
+        assert!(light.abs_diff_eq(Vec3::X * 4.0, 1e-5), "{light}");
+        // What has a surface is nearer, but in the same direction.
+        let decal = scene.decals[0].transform.w_axis.truncate();
+        let nearer = Vec3::X * (5.0 - 2.0 * VIEW_MODEL_SCALE);
+        assert!(decal.abs_diff_eq(nearer, 1e-5), "{decal}");
     }
 
     #[test]

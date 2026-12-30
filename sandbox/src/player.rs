@@ -1,0 +1,344 @@
+//! What the visitor sees and where they go: on foot, or flying through everything.
+
+use std::f32::consts::{FRAC_PI_2, TAU};
+
+use l2_engine::{
+    Engine, KeyCode, PreviousTransform, Transform,
+    audio::{Playback, Sound},
+    character::CharacterController,
+    ecs::Entity,
+    math::{EulerRot, Quat, Vec2, Vec3},
+    render::Camera,
+};
+
+/// Radians per unit of mouse motion.
+const LOOK_SPEED: f32 = 0.0022;
+/// Vertical, in radians.
+const FIELD_OF_VIEW: f32 = 1.08;
+
+// In m/s.
+const WALK_SPEED: f32 = 3.0;
+const RUN_SPEED: f32 = 5.6;
+const CROUCH_SPEED: f32 = 1.5;
+const FLY_SPEED: f32 = 5.0;
+const FAST_FLY_SPEED: f32 = 20.0;
+
+pub struct Player {
+    /// The entity in the scene, if there is one.
+    pub entity: Option<Entity>,
+    pub flying: bool,
+    yaw: f32,
+    pitch: f32,
+    /// Where the camera is, without the movements of the head.
+    eyes: Vec3,
+    camera: Camera,
+    /// How much the pistol is raised to the eye, from 0 to 1.
+    pub aim: f32,
+    /// From standing still (0) to running (1).
+    pub running: f32,
+    /// How far the mouse has moved in this frame, in radians.
+    pub look: Vec2,
+    kick: Kick,
+    /// How many steps were taken, which the head follows.
+    strides: f32,
+    /// How strongly the head moves.
+    bob: f32,
+    /// How far the knees gave way after a jump, in meters, and how fast that changes.
+    dip: Vec2,
+    steps: [Sound; 3],
+}
+
+/// The recoil: a spring that pulls the view back to where it was.
+#[derive(Default)]
+struct Kick {
+    /// Yaw and pitch in radians.
+    angle: Vec2,
+    speed: Vec2,
+}
+
+impl Player {
+    pub fn new(steps: [Sound; 3]) -> Self {
+        Self {
+            entity: None,
+            flying: false,
+            yaw: 0.0,
+            pitch: 0.0,
+            eyes: Vec3::Y * 1.7,
+            camera: Camera::default(),
+            aim: 0.0,
+            running: 0.0,
+            look: Vec2::ZERO,
+            kick: Kick::default(),
+            strides: 0.0,
+            bob: 0.0,
+            dip: Vec2::ZERO,
+            steps,
+        }
+    }
+
+    /// Continues as an entity of a scene that was just loaded, and looks where it faces.
+    /// Without one, the player flies.
+    pub fn enter(&mut self, engine: &Engine, entity: Option<Entity>) {
+        if entity.is_some() && entity == self.entity {
+            return;
+        }
+        self.entity = entity;
+        self.flying = entity.is_none();
+        if let Some(transform) = entity.and_then(|e| engine.world.get::<Transform>(e)) {
+            let forward = transform.rotation * Vec3::NEG_Z;
+            self.yaw = (-forward.x).atan2(-forward.z);
+            self.pitch = 0.0;
+        }
+    }
+
+    /// Runs in every fixed update.
+    pub fn fixed_update(&mut self, engine: &mut Engine) {
+        let Some(entity) = self.entity.filter(|_| !self.flying) else {
+            return;
+        };
+        let Some(character) = engine.world.get::<CharacterController>(entity) else {
+            return;
+        };
+        let landing = character.landing_speed();
+        let speed = character.velocity().with_y(0.0).length();
+        let grounded = character.is_grounded();
+        drop(character);
+
+        let dt = engine.time.fixed_delta();
+        let wanted = if grounded {
+            (speed / WALK_SPEED).min(1.4)
+        } else {
+            0.0
+        };
+        self.bob += (wanted - self.bob) * (1.0 - (-8.0 * dt).exp());
+        let fast = ((speed - WALK_SPEED) / (RUN_SPEED - WALK_SPEED)).clamp(0.0, 1.0);
+        self.running += (fast - self.running) * (1.0 - (-10.0 * dt).exp());
+        // Those who are faster also take longer steps.
+        let before = self.strides;
+        if grounded && speed > 0.3 {
+            self.strides += speed * dt / (0.45 + 0.13 * speed);
+        }
+        if landing > 1.5 {
+            self.dip.y -= 0.35 * landing.min(9.0);
+        }
+        if before.floor() != self.strides.floor() || landing > 1.5 {
+            let index = self.strides as usize % self.steps.len();
+            let loudness = 0.10 + 0.05 * speed + 0.04 * landing;
+            engine.audio.play_with(
+                &self.steps[index],
+                Playback {
+                    volume: loudness.min(0.7),
+                    speed: 0.94 + 0.13 * (self.strides * 3.7).sin().abs(),
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    /// Reads the input and moves the camera. Runs once per frame.
+    pub fn update(&mut self, engine: &mut Engine, aiming: bool) {
+        let dt = engine.time.delta().min(0.1);
+        let zoom = self.camera.fov_y / FIELD_OF_VIEW;
+        self.look = match engine.input.mouse_motion() {
+            motion if engine.cursor_captured() => motion * LOOK_SPEED * zoom,
+            _ => Vec2::ZERO,
+        };
+        self.yaw = (self.yaw - self.look.x).rem_euclid(TAU);
+        // Stop just short of straight up and down.
+        let limit = FRAC_PI_2 - 0.01;
+        self.pitch = (self.pitch - self.look.y).clamp(-limit, limit);
+
+        if engine.input.key_just_pressed(KeyCode::KeyV) {
+            self.toggle_flying(engine);
+        }
+        if self.flying {
+            self.fly(engine, dt);
+        } else {
+            self.walk(engine, aiming);
+        }
+
+        let aim = f32::from(aiming && !self.flying);
+        self.aim += (aim - self.aim) * (1.0 - (-14.0 * dt).exp());
+        self.kick.advance(dt);
+        // Critically damped springs.
+        let pull = -220.0 * self.dip.x - 2.0 * 220_f32.sqrt() * self.dip.y;
+        self.dip.y += pull * dt;
+        self.dip.x += self.dip.y * dt;
+        self.place_camera();
+    }
+
+    fn toggle_flying(&mut self, engine: &mut Engine) {
+        let Some(entity) = self.entity else {
+            return;
+        };
+        self.flying = !self.flying;
+        self.kick = Kick::default();
+        let Some(mut character) = engine.world.get_mut::<CharacterController>(entity) else {
+            return;
+        };
+        character.movement = Vec3::ZERO;
+        character.crouch = false;
+        if !self.flying {
+            // Continues here on foot, after a fall.
+            character.set_velocity(Vec3::ZERO);
+            let feet = self.eyes - Vec3::Y * character.eye_height(1.0);
+            drop(character);
+            if let Some(mut transform) = engine.world.get_mut::<Transform>(entity) {
+                transform.translation = feet.with_y(feet.y.max(0.02));
+                if let Some(mut previous) = engine.world.get_mut::<PreviousTransform>(entity) {
+                    previous.0 = *transform;
+                }
+            }
+        }
+    }
+
+    fn walk(&mut self, engine: &mut Engine, aiming: bool) {
+        let Some(entity) = self.entity else {
+            return;
+        };
+        let alpha = engine.time.alpha();
+        let place = match (
+            engine.world.get::<Transform>(entity),
+            engine.world.get::<PreviousTransform>(entity),
+        ) {
+            (Some(now), Some(before)) => before.0.interpolate(&now, alpha),
+            (Some(now), None) => *now,
+            // Not there anymore.
+            (None, _) => {
+                self.entity = None;
+                self.flying = true;
+                return;
+            }
+        };
+        let input = &engine.input;
+        let Some(mut character) = engine.world.get_mut::<CharacterController>(entity) else {
+            return;
+        };
+        let keys = Vec3::new(
+            input.axis(KeyCode::KeyA, KeyCode::KeyD),
+            0.0,
+            input.axis(KeyCode::KeyW, KeyCode::KeyS),
+        );
+        character.crouch = input.key_down(KeyCode::ControlLeft) || input.key_down(KeyCode::KeyC);
+        let forward = keys.z < 0.0;
+        let speed = if character.is_crouched() {
+            CROUCH_SPEED
+        } else if input.key_down(KeyCode::ShiftLeft) && forward && !aiming {
+            RUN_SPEED
+        } else {
+            WALK_SPEED * if aiming { 0.6 } else { 1.0 }
+        };
+        character.movement = Quat::from_rotation_y(self.yaw) * keys.normalize_or_zero() * speed;
+        if input.key_just_pressed(KeyCode::Space) {
+            character.jump();
+        }
+        self.eyes = place.translation + Vec3::Y * character.eye_height(alpha);
+        drop(character);
+        // This is where it will look after the scene was saved.
+        if let Some(mut transform) = engine.world.get_mut::<Transform>(entity) {
+            transform.rotation = Quat::from_rotation_y(self.yaw);
+        }
+    }
+
+    fn fly(&mut self, engine: &Engine, dt: f32) {
+        let input = &engine.input;
+        let direction = self.rotation()
+            * Vec3::new(
+                input.axis(KeyCode::KeyA, KeyCode::KeyD),
+                0.0,
+                input.axis(KeyCode::KeyW, KeyCode::KeyS),
+            )
+            + Vec3::Y * input.axis(KeyCode::KeyC, KeyCode::Space);
+        let speed = match input.key_down(KeyCode::ShiftLeft) {
+            true => FAST_FLY_SPEED,
+            false => FLY_SPEED,
+        };
+        self.eyes += direction.normalize_or_zero() * speed * dt;
+        self.bob = 0.0;
+        self.running = 0.0;
+    }
+
+    fn place_camera(&mut self) {
+        let rotation = self.rotation();
+        let mut position = self.eyes;
+        let sway = self.sway();
+        let bob = Vec3::new(sway.x * 0.012, sway.y * 0.016, 0.0) * (1.0 - 0.7 * self.aim);
+        position += Quat::from_rotation_y(self.yaw) * bob + Vec3::Y * self.dip.x;
+        self.camera = Camera {
+            position,
+            rotation: rotation * Quat::from_rotation_z(-sway.x * 0.002),
+            fov_y: FIELD_OF_VIEW * (1.0 - 0.22 * self.aim + 0.04 * self.running),
+            // The pistol is close to it.
+            near: 0.02,
+        };
+    }
+
+    /// How the head moves to the side and up while walking, from -1 to 1.
+    pub fn sway(&self) -> Vec2 {
+        // To each side once in two steps, and down with every step.
+        let phase = self.strides * std::f32::consts::PI;
+        Vec2::new(phase.sin(), -(2.0 * phase).cos()) * self.bob
+    }
+
+    /// Turns the view by some radians to the left and up, as a shot does. Most of that goes
+    /// away by itself.
+    pub fn kick(&mut self, angle: Vec2) {
+        const STAYS: f32 = 0.25;
+        self.yaw += angle.x * STAYS;
+        self.pitch = (self.pitch + angle.y * STAYS).min(FRAC_PI_2 - 0.01);
+        self.kick.speed += angle * (1.0 - STAYS) * 45.0;
+    }
+
+    pub fn camera(&self) -> Camera {
+        self.camera
+    }
+
+    pub fn position(&self) -> Vec3 {
+        self.camera.position
+    }
+
+    pub fn forward(&self) -> Vec3 {
+        self.camera.rotation * Vec3::NEG_Z
+    }
+
+    fn rotation(&self) -> Quat {
+        let limit = FRAC_PI_2 - 0.005;
+        let pitch = (self.pitch + self.kick.angle.y).clamp(-limit, limit);
+        Quat::from_euler(EulerRot::YXZ, self.yaw + self.kick.angle.x, pitch, 0.0)
+    }
+}
+
+impl Kick {
+    fn advance(&mut self, dt: f32) {
+        const STIFFNESS: f32 = 260.0;
+        // Small steps keep the spring stable at low frame rates.
+        for _ in 0..4 {
+            let dt = dt / 4.0;
+            let pull = -STIFFNESS * self.angle - 2.0 * STIFFNESS.sqrt() * self.speed;
+            self.speed += pull * dt;
+            self.angle += self.speed * dt;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recoil_goes_away_at_any_frame_rate() {
+        for rate in [20.0, 60.0, 240.0] {
+            let mut kick = Kick {
+                speed: Vec2::new(0.2, 1.0),
+                ..Default::default()
+            };
+            let mut highest: f32 = 0.0;
+            for _ in 0..(rate as u32) {
+                kick.advance(1.0 / rate);
+                highest = highest.max(kick.angle.y);
+            }
+            assert!(highest > 0.01 && highest < 0.03, "{highest} at {rate}");
+            assert!(kick.angle.length() < 1e-3, "{:?} at {rate}", kick.angle);
+        }
+    }
+}

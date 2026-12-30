@@ -12,32 +12,42 @@ mod ambient_occlusion;
 mod camera;
 mod canvas;
 mod clouds;
+mod details;
 mod environment;
 mod frame;
 mod gpu;
 mod gpu_util;
 mod lights;
+mod liquid;
+mod liquid_surface;
 mod material;
 mod mesh;
+mod particles;
 mod pipelines;
 mod post;
+mod random;
 mod renderer;
 mod scene;
 mod shadows;
 mod skinning;
+mod solids;
 mod surface;
 mod texture;
 
 pub use camera::Camera;
 pub use canvas::{Canvas, CanvasVertex, Paint, Rect};
+pub use details::{Decal, DecalInstance};
 pub use gpu::{GpuContext, GpuError};
+pub use liquid::{Liquid, LiquidBurst};
 pub use material::Material;
 pub use mesh::{Bounds, MeshData, Vertex, VertexSkin};
+pub use particles::{ParticleBurst, ParticleLook};
 pub use renderer::{MaterialHandle, MeshHandle, Renderer, TextureHandle};
 pub use scene::{
     Atmosphere, Clouds, LightInstance, MeshInstance, PointLight, Scene, SkinInstance, Sky, Sun,
     ToneMapping,
 };
+pub use solids::{Solid, SolidShape};
 pub use surface::{Acquired, WindowSurface};
 pub use texture::{ColorSpace, Sampling, TextureData, Wrap};
 pub use wgpu;

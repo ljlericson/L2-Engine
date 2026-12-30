@@ -58,6 +58,7 @@ impl Pipelines {
                 common,
                 include_str!("shaders/mesh.wgsl"),
                 include_str!("shaders/shadows.wgsl"),
+                include_str!("shaders/lighting.wgsl"),
                 include_str!("shaders/forward.wgsl"),
             ],
         );
@@ -303,7 +304,8 @@ fn create_lighting_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     layout(
         device,
         "lighting",
-        wgpu::ShaderStages::FRAGMENT,
+        // Particles are lit once each, not in every pixel.
+        wgpu::ShaderStages::VERTEX_FRAGMENT,
         [
             texture_binding(wgpu::TextureSampleType::Depth, D2Array),
             wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
@@ -315,6 +317,8 @@ fn create_lighting_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             uniform_binding(false),
             texture_binding(wgpu::TextureSampleType::Depth, CubeArray),
             wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+            texture_binding(FILTERABLE, D2),
+            texture_binding(FILTERABLE, D2),
         ],
     )
 }

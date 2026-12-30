@@ -8,7 +8,7 @@ use l2_engine::{
     render::Clouds,
 };
 
-use crate::{Level, Sandbox, systems};
+use crate::{Level, Sandbox, bullets, systems};
 
 pub struct Settings {
     pub panel_open: bool,
@@ -45,7 +45,7 @@ pub struct PeopleSettings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            panel_open: true,
+            panel_open: false,
             time_of_day: 9.5,
             show_clouds: true,
             clouds: Clouds::default(),
@@ -160,6 +160,10 @@ impl Sandbox {
             // At 0, they cannot even stand.
             ui.add(Slider::new(&mut people.strength, 0.0..=2.0).text("Strength"));
             ui.checkbox(&mut people.unconscious, "Unconscious");
+            if ui.button("Heal everyone").clicked() {
+                people.unconscious = false;
+                bullets::heal(&mut engine.world, people.strength);
+            }
         });
         show_exhibit_clips(engine, ui);
         section(ui, "Scene", |ui| {
@@ -180,7 +184,10 @@ impl Sandbox {
         ui.separator();
         ui.horizontal(|ui| {
             if ui.button("Reset").clicked() {
-                self.settings = Settings::default();
+                self.settings = Settings {
+                    panel_open: true,
+                    ..Default::default()
+                };
             }
             ui.weak("F1 hides this window");
         });

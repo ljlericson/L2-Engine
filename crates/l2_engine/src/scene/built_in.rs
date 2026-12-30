@@ -2,14 +2,16 @@
 
 use std::fmt;
 
-use glam::{DQuat, DVec3, EulerRot, Quat, Vec2, Vec3};
-use l2_render::MeshData;
+use glam::{DQuat, DVec3, EulerRot, Quat, Vec2, Vec3, Vec4};
+use l2_render::{ColorSpace, Decal, MeshData};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use super::{LoadContext, Name, SaveContext, SceneComponent, component::ComponentType};
 use crate::{
-    BoxError, Light, MeshRenderer, ModelRenderer, SoundSource, Transform,
+    BoxError, Light, MeshRenderer, ModelRenderer, SoundSource, Transform, ViewModel,
     animation::{Animator, BoneAttachment},
+    character::CharacterController,
+    effects::{DecalRenderer, LiquidEmitter, ParticleEmitter},
     physics::{Collider, Geometry, RigidBody, Shape, Velocity},
     ragdoll::Ragdoll,
 };
@@ -24,7 +26,12 @@ pub(super) fn component_types() -> Vec<ComponentType> {
         ComponentType::new::<ModelRenderer>("model"),
         ComponentType::new::<Animator>("animation"),
         ComponentType::new::<Ragdoll>("ragdoll"),
+        ComponentType::new::<CharacterController>("character"),
+        ComponentType::new::<ViewModel>("view_model"),
         ComponentType::new::<Light>("light"),
+        ComponentType::new::<DecalRenderer>("decal"),
+        ComponentType::new::<ParticleEmitter>("particles"),
+        ComponentType::new::<LiquidEmitter>("liquid"),
         ComponentType::new::<Collider>("collider"),
         ComponentType::new::<RigidBody>("rigid_body"),
         ComponentType::new::<Velocity>("velocity"),
@@ -206,6 +213,58 @@ impl SceneComponent for ModelRenderer {
 
     fn save(&self, context: &SaveContext) -> Option<String> {
         context.model_path(&self.0)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename = "Decal", default, deny_unknown_fields)]
+pub struct DecalData {
+    texture: Option<String>,
+    color: Vec4,
+    roughness: f32,
+}
+
+impl Default for DecalData {
+    fn default() -> Self {
+        let Decal {
+            color, roughness, ..
+        } = Decal::default();
+        Self {
+            texture: None,
+            color,
+            roughness,
+        }
+    }
+}
+
+impl SceneComponent for DecalRenderer {
+    type Data = DecalData;
+
+    fn load(data: DecalData, context: &mut LoadContext) -> Result<Self, BoxError> {
+        let texture = data.texture;
+        let texture = texture.map(|path| context.texture(&path, ColorSpace::Srgb));
+        Ok(Self(Decal {
+            texture: texture.transpose()?,
+            color: data.color,
+            roughness: data.roughness,
+        }))
+    }
+
+    fn save(&self, context: &SaveContext) -> Option<DecalData> {
+        let Decal {
+            texture,
+            color,
+            roughness,
+        } = self.0;
+        let texture = match texture {
+            Some(texture) => Some(context.texture_path(texture)?),
+            None => None,
+        };
+        Some(DecalData {
+            texture,
+            color,
+            roughness,
+        })
     }
 }
 

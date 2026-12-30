@@ -55,14 +55,15 @@ use std::{
 use glam::{Quat, Vec3};
 use l2_animation::{Pose, Rig};
 use l2_ecs::{Commands, Component, Entity, World};
+use l2_render::Solid;
 use rapier3d::prelude as rapier;
 use serde::{Deserialize, Serialize};
 
 pub use anatomy::BodyPart;
 use anatomy::{Anatomy, CHEST, PARTS, PELVIS};
-pub(crate) use body::Hooks;
 use body::{Body, Motion, Threat};
-use figure::{Figure, flat, heading, smooth};
+pub(crate) use body::{Hooks, lies_on_ground};
+use figure::{Figure, flat, heading, rotation_vector, smooth};
 use mind::{Decision, Mind, Phase, Situation};
 use rise::Rise;
 
@@ -235,6 +236,49 @@ impl Ragdolls {
         Some(self.dolls.get(&entity)?.origin.mass)
     }
 
+    /// Which part of a body a collider is.
+    pub fn part(&self, collider: &rapier::Collider) -> Option<BodyPart> {
+        body::part(collider).map(|part| BodyPart::ALL[part])
+    }
+
+    /// The name of the bone that moves a part of a body.
+    pub fn bone(&self, entity: Entity, part: BodyPart) -> Option<&str> {
+        let doll = self.dolls.get(&entity)?;
+        let bone = doll.anatomy.bones[part as usize];
+        Some(&doll.origin.rig.skeleton.bones()[bone].name)
+    }
+
+    /// Adds all parts of the bodies at the time that is drawn. `id` makes a number from an
+    /// entity and one of its parts.
+    pub fn add_solids(
+        &self,
+        alpha: f32,
+        dt: f32,
+        id: impl Fn(Entity, usize) -> u64,
+        solids: &mut Vec<Solid>,
+    ) {
+        for (entity, doll) in &self.dolls {
+            let figure = doll.previous.blend(&doll.figure, alpha);
+            let joints = figure.joints();
+            let (before, after) = (doll.previous.joints(), doll.figure.joints());
+            for part in 0..PARTS {
+                let (shape, center, turn) = doll.anatomy.flesh[part].solid(doll.origin.scale);
+                let rotation = figure.turns[part];
+                let turns = [doll.previous.turns[part], doll.figure.turns[part]];
+                let way = after[part] + turns[1] * center - before[part] - turns[0] * center;
+                solids.push(Solid {
+                    id: id(*entity, part + 1),
+                    shape,
+                    position: joints[part] + rotation * center,
+                    rotation: (rotation * turn).normalize(),
+                    // Those who are put somewhere else do not fly there.
+                    velocity: (way / dt).clamp_length_max(20.0),
+                    spin: rotation_vector(turns[1] * turns[0].inverse()) / dt,
+                });
+            }
+        }
+    }
+
     /// Changes the speed of a body in the next step.
     pub fn push(&mut self, entity: Entity, impulse: Vec3, point: Option<Vec3>) {
         self.pushes.push((entity, impulse, point));
@@ -382,6 +426,11 @@ impl Ragdolls {
                 doll.push(*impulse, *point, dt, simulation);
             }
             doll.act(&settings, &threats, simulation, dt);
+            let lying = matches!(
+                doll.state.describe(),
+                RagdollState::Down | RagdollState::GettingUp
+            );
+            doll.body.set_lying(lying, simulation);
         }
     }
 

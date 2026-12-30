@@ -7,33 +7,52 @@ use l2_engine::{
     ui::{Align, Anchor, Edges, Justify, Length, Style, TextStyle, Ui, srgb},
 };
 
-use crate::{BALLS, Sandbox, debug_panel::clock};
+use crate::{BALLS, Sandbox, debug_panel::clock, pistol::MAGAZINE};
 
-const HINTS: [(&str, &str); 6] = [
-    ("WASD", "move"),
-    ("Right mouse", "look"),
-    ("Left mouse", "shove"),
-    ("Space", "throw crate"),
+const HINTS: [(&str, &str); 11] = [
+    ("WASD", "walk"),
+    ("Shift", "run"),
+    ("Space", "jump"),
+    ("C", "crouch"),
+    ("Mouse", "aim, fire"),
+    ("R", "reload"),
+    ("E", "shove"),
     ("G", "blast"),
-    ("Esc", "menu"),
+    ("H", "water"),
+    ("T", "throw crate"),
+    ("V", "fly"),
 ];
 
 impl Sandbox {
     pub fn set_menu_open(&mut self, engine: &mut Engine, open: bool) {
         self.menu_open = open;
         engine.time.set_paused(open);
-        if open {
-            engine.set_cursor_captured(false);
-        }
+        engine.set_cursor_captured(!open && !self.settings.panel_open);
     }
 
-    pub fn show_hud(&self, ui: &mut Ui) {
+    pub fn show_hud(&self, engine: &Engine, ui: &mut Ui) {
         self.show_clock(ui);
+        if !self.player.flying {
+            self.show_ammunition(ui);
+        }
+        if !engine.cursor_captured() {
+            let note = Style {
+                anchor: Some(Anchor::CENTER),
+                margin: Edges {
+                    top: 120.0,
+                    ..Default::default()
+                },
+                blocks_clicks: false,
+                ..ui.theme.panel
+            };
+            ui.container(note, |ui| ui.text("Click to look around", ui.theme.text));
+        }
         let bar = Style {
             anchor: Some(Anchor::BOTTOM),
             margin: Edges::all(16.0),
             padding: Edges::symmetric(16.0, 8.0),
             wrap: true,
+            max_width: Length::Fraction(0.7),
             justify: Justify::Center,
             background: ui.theme.panel.background,
             corner_radius: ui.theme.panel.corner_radius,
@@ -56,6 +75,7 @@ impl Sandbox {
                 ui.container(dot, |_| {});
             };
             hint(ui, key, "throw ball");
+            hint(ui, |ui| ui.text("Esc", key_style(ui)), "menu");
         });
     }
 
@@ -86,6 +106,36 @@ impl Sandbox {
             {
                 ui.text(&*notice.text, ui.theme.text);
             }
+        });
+    }
+
+    fn show_ammunition(&self, ui: &mut Ui) {
+        let rounds = self.pistol.rounds();
+        let panel = Style {
+            anchor: Some(Anchor::BOTTOM_RIGHT),
+            margin: Edges::all(16.0),
+            align: Align::Center,
+            gap: 2.0,
+            blocks_clicks: false,
+            ..ui.theme.panel
+        };
+        let count = TextStyle {
+            size: 34.0,
+            weight: 600,
+            color: match rounds {
+                0 => srgb(0xff9d8a),
+                _ => ui.theme.text.color,
+            },
+            ..ui.theme.text
+        };
+        ui.container(panel, |ui| {
+            ui.text(rounds.to_string(), count);
+            let note = match rounds {
+                _ if self.pistol.is_reloading() => "reloading".to_owned(),
+                0 => "R to reload".to_owned(),
+                _ => format!("of {MAGAZINE}"),
+            };
+            ui.text(note, muted(ui));
         });
     }
 

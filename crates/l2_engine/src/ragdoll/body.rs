@@ -6,7 +6,10 @@ use glam::{Quat, Vec3};
 use rapier3d::{parry::bounding_volume::BoundingVolume, prelude as rapier};
 
 use super::{anatomy::*, figure::*};
-use crate::physics::{from_vector, vector};
+use crate::{
+    character::is_character,
+    physics::{from_vector, vector},
+};
 
 /// Bodies do not get faster than this, in m/s and rad/s.
 const FASTEST: f32 = 30.0;
@@ -300,6 +303,17 @@ impl Body {
             .fold(0.0, |a, b| if b > a || b.is_nan() { b } else { a })
     }
 
+    /// Whether characters can step over it.
+    pub fn set_lying(&self, lying: bool, simulation: &mut rapier::PhysicsWorld) {
+        // It is the same for all of them.
+        let marked = simulation.colliders[self.colliders[PELVIS]].user_data & LYING != 0;
+        if marked != lying {
+            for collider in self.colliders {
+                simulation.colliders[collider].user_data ^= LYING;
+            }
+        }
+    }
+
     pub fn is_asleep(&self, simulation: &rapier::PhysicsWorld) -> bool {
         simulation.bodies[self.parts[PELVIS]].is_sleeping()
     }
@@ -514,10 +528,24 @@ fn from_rotation(rotation: &rapier::Rotation) -> Quat {
     Quat::from_array(rotation.to_array())
 }
 
+/// Marks the colliders of those who lie on the ground.
+const LYING: u128 = 0x80;
+
 /// Which body a collider belongs to, if it is part of one.
 fn owner(collider: &rapier::Collider) -> Option<u64> {
     let id = (collider.user_data >> 8) as u64;
-    (id != 0).then_some(id)
+    (id != 0 && !is_character(collider)).then_some(id)
+}
+
+/// Which part of a body a collider is.
+pub(super) fn part(collider: &rapier::Collider) -> Option<usize> {
+    owner(collider).map(|_| (collider.user_data & 0x7f) as usize)
+}
+
+/// Whether a collider belongs to someone who lies on the ground, where others can step over
+/// them.
+pub(crate) fn lies_on_ground(collider: &rapier::Collider) -> bool {
+    owner(collider).is_some() && collider.user_data & LYING != 0
 }
 
 /// Decides which parts of a body can touch each other.
@@ -530,9 +558,12 @@ impl rapier::PhysicsHooks for Hooks {
     ) -> Option<rapier::SolverFlags> {
         let first = &context.colliders[context.collider1];
         let second = &context.colliders[context.collider2];
-        let part = |collider: &rapier::Collider| (collider.user_data & 0xff) as usize;
-        let same = owner(first).is_some() && owner(first) == owner(second);
-        let touch = !same || can_touch(part(first), part(second));
+        let touch = match (part(first), part(second)) {
+            (Some(a), Some(b)) => owner(first) != owner(second) || can_touch(a, b),
+            (Some(_), None) => !(is_character(second) && lies_on_ground(first)),
+            (None, Some(_)) => !(is_character(first) && lies_on_ground(second)),
+            (None, None) => true,
+        };
         touch.then_some(rapier::SolverFlags::COMPUTE_RIGID_IMPULSES)
     }
 }

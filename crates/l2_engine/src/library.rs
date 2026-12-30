@@ -134,6 +134,12 @@ impl Library {
         Some(path)
     }
 
+    pub fn texture_path(&self, texture: TextureHandle) -> Option<&Path> {
+        let mut textures = self.textures.iter();
+        let ((path, ..), _) = textures.find(|(_, known)| **known == texture)?;
+        Some(path)
+    }
+
     pub fn mesh_shape(&self, mesh: MeshHandle) -> Option<MeshShape> {
         let (shape, _) = self.meshes.iter().find(|(_, known)| *known == mesh)?;
         Some(*shape)

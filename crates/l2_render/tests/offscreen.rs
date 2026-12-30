@@ -3,9 +3,10 @@
 
 use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use l2_render::{
-    Atmosphere, Camera, Canvas, CanvasVertex, Clouds, ColorSpace, GpuContext, Material,
-    MaterialHandle, MeshData, Paint, PointLight, Rect, Renderer, Sampling, Scene, Sky, Sun,
-    TextureData, TextureHandle, ToneMapping, VertexSkin, wgpu,
+    Atmosphere, Camera, Canvas, CanvasVertex, Clouds, ColorSpace, Decal, GpuContext, Liquid,
+    LiquidBurst, Material, MaterialHandle, MeshData, Paint, ParticleBurst, ParticleLook,
+    PointLight, Rect, Renderer, Sampling, Scene, Sky, Solid, SolidShape, Sun, TextureData,
+    TextureHandle, ToneMapping, VertexSkin, wgpu,
 };
 
 const SIZE: u32 = 64; // 64 * 4 bytes is exactly the required 256-byte row alignment.
@@ -1034,4 +1035,329 @@ fn characters_share_a_mesh_but_not_their_bones() {
     // The next frame has none of this.
     scene.clear();
     assert_eq!(harness.render(&scene)(column(1.5), CENTER), [0, 0, 0]);
+}
+
+/// Renders what follows after `scene` at 60 frames per second, for some seconds. What appeared
+/// in it does not appear again.
+fn pass_time(
+    harness: &mut Harness,
+    scene: &mut Scene,
+    seconds: f32,
+) -> impl Fn(u32, u32) -> [u8; 3] + use<> {
+    let mut pixel = harness.render(scene);
+    scene.particles.clear();
+    scene.liquids.clear();
+    for _ in 0..(seconds * 60.0).round() as u32 {
+        scene.time += 1.0 / 60.0;
+        pixel = harness.render(scene);
+    }
+    pixel
+}
+
+/// Without movement, and all the same.
+fn still(look: ParticleLook, count: u32) -> ParticleBurst {
+    ParticleBurst {
+        look,
+        count,
+        spread: 0.0,
+        variation: 0.0,
+        size: (1.0, 1.0),
+        drag: 0.0,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn sparks_glow_until_their_time_is_over() {
+    let mut harness = Harness::new();
+    let mut scene = scene();
+    scene.particles.push(ParticleBurst {
+        glow: Vec3::splat(4.0),
+        lifetime: 1.0,
+        ..still(ParticleLook::Spark, 1)
+    });
+    let pixel = pass_time(&mut harness, &mut scene, 0.1);
+    assert_eq!(pixel(CENTER, CENTER)[0], 255);
+    assert_eq!(pixel(0, 0), [0; 3]);
+    let pixel = pass_time(&mut harness, &mut scene, 1.0);
+    assert_eq!(pixel(CENTER, CENTER), [0; 3]);
+}
+
+#[test]
+fn particles_fall_and_hide_behind_objects() {
+    let mut harness = Harness::new();
+    let cube = harness.renderer.add_mesh(&MeshData::cube(1.0));
+    let mut scene = scene();
+    scene.draw(cube, harness.color(Vec3::X), Mat4::IDENTITY);
+    scene.gravity = Vec3::NEG_Y * 4.0;
+    scene.particles.push(ParticleBurst {
+        glow: Vec3::Y * 4.0,
+        size: (0.3, 0.3),
+        position: Vec3::new(0.0, 2.0, -1.5),
+        gravity: 1.0,
+        lifetime: 5.0,
+        ..still(ParticleLook::Spark, 1)
+    });
+    // The row in the middle of what is green, or 0 if nothing is.
+    let green = |pixel: &dyn Fn(u32, u32) -> [u8; 3]| {
+        let rows = (0..SIZE).filter(|&y| (0..SIZE).any(|x| pixel(x, y)[1] > 60));
+        let rows: Vec<_> = rows.collect();
+        rows.iter().sum::<u32>() / rows.len().max(1) as u32
+    };
+    let above = green(&pass_time(&mut harness, &mut scene, 0.1));
+    assert!(above > 0 && above < CENTER - 8, "at {above}");
+    // After a second, it has fallen by 2 meters.
+    let hidden = pass_time(&mut harness, &mut scene, 0.9);
+    assert_eq!(green(&hidden), 0);
+    assert_eq!(hidden(CENTER, CENTER), [255, 0, 0]);
+    let below = green(&pass_time(&mut harness, &mut scene, 0.4));
+    assert!(below > CENTER + 8, "at {below}");
+}
+
+#[test]
+fn smoke_covers_what_is_behind_it_and_has_the_color_of_the_sky() {
+    let mut harness = Harness::new();
+    let mut scene = scene();
+    scene.sky = Sky::Uniform(Vec3::new(0.0, 0.0, 1.0));
+    let wall = harness.renderer.add_mesh(&MeshData::cube(1.0));
+    let red = harness.color(Vec3::X);
+    let wide = Mat4::from_translation(Vec3::NEG_Z * 6.0) * Mat4::from_scale(Vec3::splat(9.0));
+    scene.draw(wall, red, wide);
+    scene.particles.push(ParticleBurst {
+        color: Vec4::ONE,
+        lifetime: 100.0,
+        ..still(ParticleLook::Puff, 20)
+    });
+    let clear = harness.render(&Scene {
+        particles: Vec::new(),
+        ..scene.clone()
+    });
+    let pixel = pass_time(&mut harness, &mut scene, 8.0);
+    let [r, g, b] = pixel(CENTER, CENTER);
+    assert!(r < 40 && g < 40 && b > 200, "{:?}", [r, g, b]);
+    assert_eq!(pixel(2, 2), clear(2, 2));
+}
+
+#[test]
+fn splinters_come_to_rest_on_solids() {
+    let mut harness = Harness::new();
+    assert!(!harness.renderer.uses_solids());
+    let mut scene = scene();
+    scene.sky = Sky::Uniform(Vec3::ONE * 1e-3);
+    scene.solids.push(Solid {
+        id: 1,
+        shape: SolidShape::HalfSpace,
+        position: Vec3::NEG_Y,
+        rotation: Quat::IDENTITY,
+        velocity: Vec3::ZERO,
+        spin: Vec3::ZERO,
+    });
+    scene.particles.push(ParticleBurst {
+        color: Vec4::ONE,
+        glow: Vec3::Y,
+        size: (0.1, 0.1),
+        gravity: 1.0,
+        lifetime: 20.0,
+        bounce: Some(0.3),
+        ..still(ParticleLook::Chunk, 5)
+    });
+    let pixel = pass_time(&mut harness, &mut scene, 3.0);
+    assert!(harness.renderer.uses_solids());
+    let rows: Vec<_> = (0..SIZE)
+        .filter(|&y| (0..SIZE).any(|x| pixel(x, y)[1] > 200))
+        .collect();
+    let (first, last) = (rows[0], rows[rows.len() - 1]);
+    // One meter is about 11 pixels here.
+    assert!(
+        first >= CENTER + 8 && last <= CENTER + 14,
+        "from {first} to {last}"
+    );
+}
+
+/// Looks at a white floor from half a meter above, with something that liquids land on.
+fn liquid_scene(harness: &mut Harness) -> Scene {
+    let mut scene = floor_scene(harness);
+    scene.camera.position = Vec3::Y * 0.5;
+    // Liquids do not mirror it into the camera.
+    scene.sun.direction = Vec3::new(1.0, -1.0, 0.0);
+    scene.sky = Sky::Uniform(Vec3::splat(0.2));
+    scene.solids.push(Solid {
+        id: 1,
+        shape: SolidShape::Cuboid {
+            size: Vec3::new(4.0, 1.0, 4.0),
+        },
+        position: Vec3::NEG_Y * 0.5,
+        rotation: Quat::IDENTITY,
+        velocity: Vec3::ZERO,
+        spin: Vec3::ZERO,
+    });
+    scene
+}
+
+fn is_red([r, g, b]: [u8; 3]) -> bool {
+    r > 15 && r / 2 > g.max(b)
+}
+
+#[test]
+fn blood_forms_a_red_pool_and_water_a_clear_one() {
+    let mut harness = Harness::new();
+    let mut scene = liquid_scene(&mut harness);
+    let dry = harness.render(&scene)(CENTER, CENTER);
+    let burst = |liquid| LiquidBurst {
+        liquid,
+        amount: 0.15,
+        position: Vec3::Y * 0.1,
+        ..Default::default()
+    };
+    scene.liquids.push(burst(Liquid::blood()));
+    let pixel = pass_time(&mut harness, &mut scene, 1.0);
+    assert!(is_red(pixel(CENTER, CENTER)), "{:?}", pixel(CENTER, CENTER));
+    assert!(pixel(1, 1)[1].abs_diff(dry[1]) < 6, "{:?}", pixel(1, 1));
+
+    let mut harness = Harness::new();
+    let mut scene = liquid_scene(&mut harness);
+    scene.liquids.push(burst(Liquid::water()));
+    let pixel = pass_time(&mut harness, &mut scene, 1.0);
+    let wet = pixel(CENTER, CENTER);
+    assert!(wet[0] > 60 && wet[0].abs_diff(wet[2]) < 30, "{wet:?}");
+    let changed = (0..SIZE).filter(|&x| pixel(x, CENTER)[0].abs_diff(dry[0]) > 5);
+    assert!(changed.count() > 10);
+}
+
+#[test]
+fn stains_stay_on_what_was_hit_and_vanish_with_it() {
+    let mut harness = Harness::new();
+    let mut scene = liquid_scene(&mut harness);
+    let drying = Liquid {
+        lifetime: 1.0,
+        ..Liquid::blood()
+    };
+    scene.liquids.push(LiquidBurst {
+        liquid: drying,
+        amount: 0.03,
+        position: Vec3::Y * 0.1,
+        velocity: Vec3::NEG_Y,
+        ..Default::default()
+    });
+    let red = |pixel: &dyn Fn(u32, u32) -> [u8; 3]| -> Vec<u32> {
+        (0..SIZE).filter(|&x| is_red(pixel(x, CENTER))).collect()
+    };
+    let center = |red: &[u32]| red.iter().sum::<u32>() as f32 / red.len() as f32;
+    let before = red(&pass_time(&mut harness, &mut scene, 3.0));
+    assert!(before.len() > 3, "{before:?}");
+
+    // One centimeter is about 1.1 pixels.
+    scene.solids[0].position.x += 0.1;
+    let after = red(&pass_time(&mut harness, &mut scene, 0.1));
+    let moved = center(&after) - center(&before);
+    assert!((moved - 11.0).abs() < 2.0, "moved by {moved} pixels");
+
+    scene.solids[0].id = 2;
+    let gone = red(&pass_time(&mut harness, &mut scene, 0.1));
+    assert_eq!(gone, []);
+}
+
+#[test]
+fn many_stains_that_fade_do_not_replace_those_that_stay() {
+    let mut harness = Harness::new();
+    let mut scene = liquid_scene(&mut harness);
+    let burst = |liquid, amount, position| LiquidBurst {
+        liquid: Liquid {
+            lifetime: 0.3,
+            ..liquid
+        },
+        amount,
+        position,
+        velocity: Vec3::NEG_Y * 5.0,
+        ..Default::default()
+    };
+    scene
+        .liquids
+        .push(burst(Liquid::blood(), 0.03, Vec3::Y * 0.1));
+    let red = |pixel: &dyn Fn(u32, u32) -> [u8; 3]| -> Vec<u32> {
+        (0..SIZE).filter(|&x| is_red(pixel(x, CENTER))).collect()
+    };
+    let before = red(&pass_time(&mut harness, &mut scene, 0.5));
+    assert!(before.len() > 3, "{before:?}");
+
+    // On another floor, out of sight. Each drop leaves several.
+    scene.solids.push(Solid {
+        id: 2,
+        position: Vec3::new(40.0, -0.5, 0.0),
+        ..scene.solids[0]
+    });
+    let paint = Liquid {
+        stain_lifetime: 60.0,
+        ..Liquid::blood()
+    };
+    for _ in 0..6 {
+        let place = Vec3::new(40.0, 0.4, 0.0);
+        scene.liquids.push(LiquidBurst {
+            spread: 3.0,
+            ..burst(paint, 3.9, place)
+        });
+        let _ = pass_time(&mut harness, &mut scene, 0.4);
+    }
+    let after = red(&pass_time(&mut harness, &mut scene, 0.1));
+    assert_eq!(after, before);
+}
+
+#[test]
+fn decals_cover_only_surfaces_inside_that_face_the_same_way() {
+    let mut harness = Harness::new();
+    let mut scene = floor_scene(&mut harness);
+    scene.sky = Sky::Uniform(Vec3::ONE);
+    let picture = harness
+        .renderer
+        .add_texture(&texture(2, &[RED, GREEN, BLUE, CLEAR]));
+    let decal = Decal {
+        texture: Some(picture),
+        ..Default::default()
+    };
+    // Four meters wide, which is about 22 pixels.
+    let size = Mat4::from_scale(Vec3::new(4.0, 0.5, 4.0));
+    scene.add_decal(decal, size);
+    let pixel = harness.render(&scene);
+    let strongest = |[r, g, b]: [u8; 3]| match r.max(g).max(b) {
+        most if r.min(g).min(b) > most / 2 => "white",
+        most if most == r => "red",
+        most if most == g => "green",
+        _ => "blue",
+    };
+    let looks = |pixel: &dyn Fn(u32, u32) -> [u8; 3]| {
+        let (near, far) = (CENTER - 5, CENTER + 5);
+        [
+            (near, near),
+            (far, near),
+            (near, far),
+            (far, far),
+            (CENTER, 5),
+        ]
+        .map(|(x, y)| strongest(pixel(x, y)))
+    };
+    assert_eq!(looks(&pixel), ["red", "green", "blue", "white", "white"]);
+
+    let white = ["white"; 5];
+    scene.decals.clear();
+    scene.add_decal(decal, Mat4::from_translation(Vec3::Y) * size);
+    assert_eq!(looks(&harness.render(&scene)), white, "above the floor");
+    scene.decals.clear();
+    let sideways = Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2);
+    scene.add_decal(decal, sideways * Mat4::from_scale(Vec3::splat(4.0)));
+    assert_eq!(looks(&harness.render(&scene)), white, "sideways");
+}
+
+#[test]
+fn some_objects_cast_no_shadow() {
+    let mut harness = Harness::new();
+    let mut scene = floor_scene(&mut harness);
+    let cube = harness.renderer.add_mesh(&MeshData::cube(1.0));
+    let white = harness.renderer.add_material(&Material::default());
+    scene.sun.direction = Vec3::new(1.0, -0.8, 0.0);
+    scene.draw(cube, white, Mat4::from_translation(Vec3::Y * 2.0));
+    assert_eq!(harness.render(&scene)(CENTER + 14, CENTER), [0; 3]);
+    scene.instances.last_mut().unwrap().casts_shadow = false;
+    let pixel = harness.render(&scene);
+    assert!(pixel(CENTER + 14, CENTER)[0] > 100);
+    assert_ne!(pixel(CENTER, CENTER), [0; 3]);
 }

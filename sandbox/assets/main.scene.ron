@@ -11,6 +11,8 @@
 
         "wood": (base_color: (0.3, 0.15, 0.06), roughness: 0.6),
         "metal": (base_color: (0.56, 0.57, 0.58), metallic: 1, roughness: 0.35),
+        "plaster": (base_color: (0.62, 0.6, 0.55), roughness: 0.9),
+        "concrete": (base_color: (0.32, 0.31, 0.3), roughness: 0.95),
 
         // From polished to matte.
         "plastic 1": (base_color: (0.7, 0.06, 0.04), metallic: 0, roughness: 0),
@@ -41,24 +43,83 @@
         "wood": (
             mesh: (shape: Cube(size: 1), material: "wood"),
             collider: (density: 600),
+            surface: Wood,
         ),
         "metal": (
             mesh: (shape: Cube(size: 1), material: "metal"),
+            collider: (),
+            surface: Metal,
+        ),
+        "plaster": (
+            mesh: (shape: Cube(size: 1), material: "plaster"),
+            collider: (),
+        ),
+        "concrete": (
+            mesh: (shape: Cube(size: 1), material: "concrete"),
             collider: (),
         ),
         "crate": (
             model: "crate.glb",
             collider: (),
             rigid_body: (),
+            surface: Wood,
             impact_sound: (sound: "sounds/hit_wood.wav"),
         ),
-        // Space throws one. It is heavy enough to knock over the pyramid.
+        // T throws one. It is heavy enough to knock over the pyramid.
         "thrown crate": (
             model: "crate.glb",
             collider: (density: 3000),
             rigid_body: (),
+            surface: Wood,
             impact_sound: (sound: "sounds/hit_wood.wav", speed: 1.2),
             lifetime: 30,
+        ),
+        // What the pistol leaves behind. Things this small need to be watched more closely,
+        // or they would fall through the ground.
+        "casing": (
+            model: "casing.glb",
+            collider: (shape: Capsule(radius: 0.005, height: 0.019), density: 3000, bounciness: 0.45),
+            rigid_body: (angular_damping: 0.6, continuous: true),
+            surface: Metal,
+            impact_sound: (sound: "sounds/casing.wav", volume: 0.5),
+            lifetime: 60,
+        ),
+        "empty magazine": (
+            model: "magazine.glb",
+            collider: (shape: Cuboid(size: (0.022, 0.095, 0.05)), density: 1200, bounciness: 0.1),
+            rigid_body: (angular_damping: 0.6, continuous: true),
+            impact_sound: (sound: "sounds/hit_ball.wav", volume: 0.35, speed: 0.8),
+            lifetime: 60,
+        ),
+        // Three emitters make a fire: flames, smoke and glowing ashes.
+        "fire": (
+            light: (color: (9, 4, 1.2), radius: 0.12, range: 9),
+            children: [
+                (
+                    transform: (),
+                    particles: (rate: 26, burst: (
+                        count: 2, radius: 0.11, velocity: (0, 0.9, 0), spread: 0.2, lifetime: 0.65,
+                        variation: 0.4, size: (0.13, 0.03), color: (0.1, 0.05, 0.02, 0.35),
+                        glow: (9, 3.2, 0.6), gravity: -0.1, drag: 0.6, turbulence: 1.6, spin: 2,
+                    )),
+                ),
+                (
+                    transform: (translation: (0, 0.35, 0)),
+                    particles: (rate: 7, burst: (
+                        count: 1, radius: 0.08, velocity: (0, 0.8, 0), spread: 0.15, lifetime: 3.2,
+                        variation: 0.3, size: (0.1, 0.55), color: (0.2, 0.19, 0.18, 0.2),
+                        gravity: -0.06, drag: 0.7, turbulence: 0.5,
+                    )),
+                ),
+                (
+                    transform: (translation: (0, 0.1, 0)),
+                    particles: (rate: 9, burst: (
+                        look: Spark, count: 1, radius: 0.1, velocity: (0, 1.4, 0), spread: 0.5,
+                        lifetime: 1.4, variation: 0.6, size: (0.004, 0.002), glow: (40, 15, 3),
+                        gravity: -0.05, drag: 0.8, turbulence: 4,
+                    )),
+                ),
+            ],
         ),
         // The spheres that show materials. They roll away when something hits them.
         "sample": (
@@ -119,6 +180,8 @@
             model: "character.glb",
             animation: (clip: "idle"),
             ragdoll: (),
+            // Walks around things rather than through them.
+            character: (),
             impact_sound: (sound: "sounds/hit_ball.wav", volume: 0.6, speed: 0.4),
             children: [
                 // The transform is relative to the bone.
@@ -147,6 +210,8 @@
             mesh: (shape: Plane(size: (400, 400)), material: "ground"),
             collider: (shape: HalfSpace),
         ),
+        // This is you. The game looks for the name.
+        (name: "player", transform: (translation: (2.3, 0, 10.4)), character: ()),
         // Shows the model named on the command line, if there is one.
         (
             name: "exhibit",
@@ -205,6 +270,8 @@
             transform: (translation: (0.1, 0, 7)),
             stroll: (center: (-1.1, 0, 7), radius: 1.2, speed: 1.1),
         ),
+        // Something to see the blood on.
+        (prefab: "plaster", transform: (translation: (2.5, 1.25, 4.3), scale: (2.4, 2.5, 0.15))),
         // They stand so close that one can knock over the others.
         (name: "bystander 1", prefab: "bystander", transform: (translation: (1.5, 0, 6.2), rotation: (0, 25, 0))),
         (name: "bystander 2", prefab: "bystander", transform: (translation: (2.4, 0, 6), rotation: (0, -40, 0)), animation: (clip: "idle", time: 1.3)),
@@ -214,6 +281,19 @@
 
         (prefab: "table", transform: (translation: (4.2, 0, 5.8), rotation: (0, 20, 0))),
         (prefab: "crate", transform: (translation: (4.2, 0.95, 5.8), scale: 0.3)),
+
+        // A fire in a metal box.
+        (prefab: "metal", transform: (translation: (6.6, 0.25, 7.6), scale: (0.5, 0.5, 0.5))),
+        (name: "fire", prefab: "fire", transform: (translation: (6.6, 0.6, 7.6))),
+
+        // Stairs, a platform and a ramp to walk on.
+        (prefab: "concrete", transform: (translation: (-6.2, 0.1, 8.9), scale: (1.6, 0.2, 0.3))),
+        (prefab: "concrete", transform: (translation: (-6.2, 0.2, 8.6), scale: (1.6, 0.4, 0.3))),
+        (prefab: "concrete", transform: (translation: (-6.2, 0.3, 8.3), scale: (1.6, 0.6, 0.3))),
+        (prefab: "concrete", transform: (translation: (-6.2, 0.4, 8), scale: (1.6, 0.8, 0.3))),
+        (prefab: "concrete", transform: (translation: (-6.2, 0.5, 7.7), scale: (1.6, 1, 0.3))),
+        (prefab: "concrete", transform: (translation: (-6.2, 0.6, 6.3), scale: (1.6, 1.2, 2.5))),
+        (prefab: "concrete", transform: (translation: (-8.55, 0.522, 6.3), rotation: (0, 0, 21.8), scale: (3.4, 0.15, 2.5))),
 
         // A pyramid to knock over.
         (prefab: "crate", transform: (translation: (6.125, 0.25, 1), scale: 0.5)),

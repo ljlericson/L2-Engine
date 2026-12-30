@@ -1,11 +1,17 @@
 use std::sync::{Arc, OnceLock};
 
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use l2_assets::ModelData;
-use l2_render::MeshData;
-use rapier3d::parry::shape::{ConvexPolyhedron, SharedShape, TriMesh, TriMeshFlags};
+use l2_render::{MeshData, SolidShape};
+use rapier3d::{
+    parry::{
+        self,
+        shape::{ConvexPolyhedron, SharedShape, TriMesh, TriMeshFlags, TypedShape},
+    },
+    prelude::{Pose, Rotation, Vector},
+};
 
-use super::vector;
+use super::{from_vector, vector};
 use crate::shared::Shared;
 
 /// The outline of a [`Collider`](super::Collider), in the entity's local space.
@@ -179,4 +185,45 @@ impl Shape {
             Self::HalfSpace => Ok(SharedShape::halfspace(vector(Vec3::Y))),
         }
     }
+}
+
+/// The shape that effects use instead of this one, and its pose relative to it.
+pub(super) fn simplify(shape: &dyn parry::shape::Shape) -> Option<(SolidShape, Pose)> {
+    let cuboid = |half: Vector| SolidShape::Cuboid {
+        size: 2.0 * from_vector(half),
+    };
+    let same = |shape| Some((shape, Pose::IDENTITY));
+    match shape.as_typed_shape() {
+        TypedShape::Ball(ball) => same(SolidShape::Sphere {
+            radius: ball.radius,
+        }),
+        TypedShape::Cuboid(shape) => same(cuboid(shape.half_extents)),
+        TypedShape::RoundCuboid(shape) => {
+            let edge = Vector::splat(shape.border_radius);
+            same(cuboid(shape.inner_shape.half_extents + edge))
+        }
+        TypedShape::Capsule(capsule) => {
+            let [a, b] = [capsule.segment.a, capsule.segment.b].map(from_vector);
+            let shape = SolidShape::Capsule {
+                radius: capsule.radius,
+                length: a.distance(b),
+            };
+            let turn = Quat::from_rotation_arc(Vec3::Y, (b - a).try_normalize().unwrap_or(Vec3::Y));
+            Some((shape, pose((a + b) / 2.0, turn)))
+        }
+        TypedShape::HalfSpace(plane) => {
+            let turn = Quat::from_rotation_arc(Vec3::Y, from_vector(plane.normal));
+            Some((SolidShape::HalfSpace, pose(Vec3::ZERO, turn)))
+        }
+        TypedShape::TriMesh(_) => None,
+        _ => {
+            let bounds = shape.compute_local_aabb();
+            let center = from_vector(bounds.center());
+            Some((cuboid(bounds.half_extents()), pose(center, Quat::IDENTITY)))
+        }
+    }
+}
+
+fn pose(center: Vec3, turn: Quat) -> Pose {
+    Pose::from_parts(vector(center), Rotation::from_array(turn.to_array()))
 }

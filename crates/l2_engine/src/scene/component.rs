@@ -133,6 +133,10 @@ impl SaveContext<'_> {
         Some(self.relative(self.library.geometry_path(geometry)?))
     }
 
+    pub fn texture_path(&self, texture: TextureHandle) -> Option<String> {
+        Some(self.relative(self.library.texture_path(texture)?))
+    }
+
     pub fn mesh_shape(&self, mesh: MeshHandle) -> Option<MeshShape> {
         self.library.mesh_shape(mesh)
     }

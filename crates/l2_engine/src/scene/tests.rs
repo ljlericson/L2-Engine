@@ -3,12 +3,13 @@
 use std::sync::OnceLock;
 
 use glam::{Quat, Vec3};
-use l2_render::{GpuContext, wgpu};
+use l2_render::{GpuContext, ParticleLook, wgpu};
 
 use super::*;
 use crate::{
-    Light, MeshRenderer, ModelRenderer, PreviousTransform, SoundSource,
+    Light, MeshRenderer, ModelRenderer, PreviousTransform, SoundSource, ViewModel,
     animation::{Animator, BoneAttachment},
+    effects::{DecalRenderer, LiquidEmitter, ParticleEmitter},
     hierarchy::{children, detach},
     physics::{BodyKind, Collider, RigidBody, Shape, Velocity},
     ragdoll::{BodyPart, Ragdoll},
@@ -793,4 +794,45 @@ fn characters_keep_their_animation_and_what_they_hold() {
     assert!(!animator.looping());
     assert_eq!(test.get::<BoneAttachment>("sword").0, "hand");
     assert_eq!(height(&test, "sword"), 6.0);
+}
+
+#[test]
+fn effects_can_be_saved_and_loaded_again() {
+    let mut test = Test::new("effects");
+    // One red pixel.
+    let png = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2,
+        0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0, 0,
+        3, 1, 1, 0, 201, 254, 146, 239, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    test.directory.write("poster.png", png);
+    let text = r#"(entities: [
+        (name: "tap", transform: (), liquid: (flow: 0.5, liquid: (stain_lifetime: inf))),
+        (name: "chimney", transform: (), particles: (rate: 20, burst: (count: 2, bounce: 0.5))),
+        (name: "fire", transform: (), particles: (burst: (look: Flame))),
+        (name: "wall", transform: (), decal: (texture: "poster.png", roughness: 0.25)),
+        (name: "gun", transform: (), view_model: ()),
+    ])"#;
+    let id = test.load(text).unwrap();
+    let check = |test: &Test| {
+        let tap = test.get::<LiquidEmitter>("tap");
+        assert_eq!((tap.flow, tap.enabled), (0.5, true));
+        assert_eq!(tap.liquid.stain_lifetime, f32::INFINITY);
+        let chimney = test.get::<ParticleEmitter>("chimney");
+        assert_eq!((chimney.rate, chimney.burst.count), (20.0, 2));
+        assert_eq!(chimney.burst.bounce, Some(0.5));
+        let fire = test.get::<ParticleEmitter>("fire");
+        assert_eq!(fire.burst.look, ParticleLook::Flame);
+        let decal = test.get::<DecalRenderer>("wall").0;
+        assert!(decal.texture.is_some());
+        assert_eq!(decal.roughness, 0.25);
+        test.get::<ViewModel>("gun");
+    };
+    check(&test);
+    let saved = test.save(id, "saved.ron");
+    assert!(saved.contains("poster.png"), "{saved}");
+    let mut again = Test::new("effects_again");
+    again.directory.write("poster.png", png);
+    again.load(&saved).unwrap();
+    check(&again);
 }

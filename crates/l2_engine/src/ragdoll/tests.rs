@@ -7,6 +7,7 @@ use super::*;
 use crate::{
     Model,
     animation::{Animations, Animator, bone_transform},
+    character::CharacterController,
     physics::{Collider, Physics, RigidBody, Shape, Velocity},
 };
 
@@ -615,4 +616,100 @@ fn people_get_up_even_from_something_that_moves() {
     states.dedup();
     assert!(states.contains(&RagdollState::Down), "{states:?}");
     assert!(states.contains(&RagdollState::GettingUp), "{states:?}");
+}
+
+#[test]
+fn people_who_walk_themselves_stop_at_walls_until_they_are_hit() {
+    let mut sim = Simulation::new();
+    let wall = Transform::from_translation(Vec3::new(0.0, 1.0, 2.0));
+    let shape = Collider::cuboid(Vec3::new(4.0, 2.0, 0.2));
+    sim.world.spawn((wall, shape));
+    let mut walker = CharacterController::default();
+    walker.movement = Vec3::Z;
+    sim.world.insert(sim.person, walker).unwrap();
+    sim.run(3.0);
+    let place = |sim: &Simulation| sim.world.get::<Transform>(sim.person).unwrap().translation;
+    let (z, y) = (place(&sim).z, place(&sim).y);
+    assert!((z - 1.6).abs() < 0.03 && y.abs() < 0.01, "{y} {z}");
+    let state = |sim: &Simulation| sim.world.get::<Ragdoll>(sim.person).unwrap().state();
+    assert_eq!(state(&sim), RagdollState::Animated);
+
+    // Someone who falls does not walk on.
+    sim.physics.apply_impulse(sim.person, Vec3::NEG_Z * 400.0);
+    sim.run(1.0);
+    assert_ne!(state(&sim), RagdollState::Animated);
+    assert!(place(&sim).z < 1.2, "{}", place(&sim));
+}
+
+#[test]
+fn others_step_over_people_on_the_ground_but_not_through_those_who_stand() {
+    for unconscious in [false, true] {
+        let mut sim = Simulation::new();
+        if unconscious {
+            let mut person = sim.world.get_mut::<Ragdoll>(sim.person).unwrap();
+            person.knock_out(f32::INFINITY);
+        }
+        sim.run(3.0);
+        let mut walker = CharacterController::default();
+        walker.movement = Vec3::X * 1.2;
+        let start = Transform::from_translation(Vec3::X * -2.0);
+        let walker = sim.world.spawn((start, walker));
+        sim.run(4.0);
+        let place = sim.world.get::<Transform>(walker).unwrap().translation;
+        if unconscious {
+            assert!(place.x > 1.5, "{place}");
+        } else {
+            assert!(place.x < 0.0, "{place}");
+        }
+    }
+}
+
+#[test]
+fn effects_see_every_part_of_a_body() {
+    let mut sim = Simulation::new();
+    let stranger = sim.world.spawn(());
+    assert_eq!(sim.physics.bone(sim.person, BodyPart::Chest), Some("Chest"));
+    assert_eq!(
+        sim.physics.bone(sim.person, BodyPart::LeftShin),
+        Some("LeftLeg")
+    );
+    assert_eq!(sim.physics.bone(stranger, BodyPart::Chest), None);
+
+    let solids = |sim: &Simulation| {
+        let mut solids = Vec::new();
+        let drawn = crate::components::Drawn::new(&sim.world, 1.0);
+        sim.physics.add_solids(&drawn, 1.0, DT, &mut solids);
+        // Without the floor.
+        solids.split_off(1)
+    };
+    let standing = solids(&sim);
+    assert_eq!(standing.len(), PARTS);
+    let ids: BTreeSet<_> = standing.iter().map(|solid| solid.id).collect();
+    assert_eq!(ids.len(), PARTS);
+    let chest = standing[CHEST];
+    assert!(
+        chest.position.distance(sim.bone("Chest")) < 0.2,
+        "{chest:?}"
+    );
+    assert!(chest.velocity.length() < 0.1, "{chest:?}");
+
+    sim.shove(Vec3::NEG_Z * 3.0);
+    let mut before = solids(&sim);
+    let mut fastest: f32 = 0.0;
+    for _ in 0..60 {
+        sim.step();
+        let after = solids(&sim);
+        for (before, after) in before.iter().zip(&after) {
+            assert_eq!(before.id, after.id);
+            let moved = after.position - before.position;
+            let difference = (moved / DT - after.velocity).length();
+            assert!(
+                difference < 0.05 + 0.1 * moved.length() / DT,
+                "{difference}"
+            );
+            fastest = fastest.max(after.velocity.length());
+        }
+        before = after;
+    }
+    assert!(fastest > 1.0, "{fastest}");
 }

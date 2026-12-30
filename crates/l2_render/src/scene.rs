@@ -1,7 +1,10 @@
 use glam::{Mat4, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::{Camera, Canvas, MaterialHandle, MeshHandle};
+use crate::{
+    Camera, Canvas, Decal, DecalInstance, LiquidBurst, MaterialHandle, MeshHandle, ParticleBurst,
+    Solid,
+};
 
 /// The sun: a light so far away that its rays are parallel.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -151,6 +154,8 @@ pub struct MeshInstance {
     pub transform: Mat4,
     /// For meshes that follow bones.
     pub skin: Option<SkinInstance>,
+    /// Whether it blocks light.
+    pub casts_shadow: bool,
 }
 
 /// Refers to bones added with [`Scene::add_skin`]. Only valid for that scene, until its
@@ -176,13 +181,25 @@ pub struct Scene {
     pub tone_mapping: ToneMapping,
     /// How strongly bright areas glow, from 0 to 1.
     pub bloom: f32,
-    /// Seconds since the start, for things that move by themselves.
+    /// Seconds since the start, for things that move by themselves, such as clouds,
+    /// particles and liquids.
     pub time: f32,
+    /// In m/s², for particles and liquids.
+    pub gravity: Vec3,
     pub instances: Vec<MeshInstance>,
     /// See [`add_skin`](Self::add_skin).
     pub bones: Vec<Mat4>,
     /// Up to 256 of those in view are drawn, starting with the most important.
     pub lights: Vec<LightInstance>,
+    pub decals: Vec<DecalInstance>,
+    /// Those that appear in this frame. The renderer remembers them until they are gone.
+    pub particles: Vec<ParticleBurst>,
+    /// What appears in this frame, like the particles.
+    pub liquids: Vec<LiquidBurst>,
+    /// What liquids and particles cannot enter. See [`Renderer::uses_solids`].
+    ///
+    /// [`Renderer::uses_solids`]: crate::Renderer::uses_solids
+    pub solids: Vec<Solid>,
     /// Drawn on top of everything else.
     pub canvas: Canvas,
 }
@@ -199,9 +216,14 @@ impl Default for Scene {
             tone_mapping: ToneMapping::default(),
             bloom: 0.04,
             time: 0.0,
+            gravity: Vec3::new(0.0, -9.81, 0.0),
             instances: Vec::new(),
             bones: Vec::new(),
             lights: Vec::new(),
+            decals: Vec::new(),
+            particles: Vec::new(),
+            liquids: Vec::new(),
+            solids: Vec::new(),
             canvas: Canvas::default(),
         }
     }
@@ -214,6 +236,7 @@ impl Scene {
             material,
             transform,
             skin: None,
+            casts_shadow: true,
         });
     }
 
@@ -243,6 +266,7 @@ impl Scene {
             material,
             transform,
             skin: Some(skin),
+            casts_shadow: true,
         });
     }
 
@@ -252,7 +276,16 @@ impl Scene {
         self.instances.clear();
         self.bones.clear();
         self.lights.clear();
+        self.decals.clear();
+        self.particles.clear();
+        self.liquids.clear();
+        self.solids.clear();
         self.canvas.clear();
+    }
+
+    /// See [`DecalInstance::transform`].
+    pub fn add_decal(&mut self, decal: Decal, transform: Mat4) {
+        self.decals.push(DecalInstance { decal, transform });
     }
 
     pub fn add_light(&mut self, light: PointLight, position: Vec3) {

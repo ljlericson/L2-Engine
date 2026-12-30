@@ -45,6 +45,7 @@ use std::{
 
 use glam::{Quat, Vec3};
 use l2_ecs::{Commands, Component, Entity, With, Without, World};
+use l2_render::Solid;
 use rapier3d::prelude as rapier;
 use serde::{Deserialize, Serialize};
 
@@ -52,8 +53,10 @@ pub use shape::{Geometry, Shape};
 
 use crate::{
     PreviousTransform, Transform,
+    character::{CharacterController, Characters},
+    components::Drawn,
     hierarchy::{Parent, lineage, local_transform, origin, place_in_parent, world_transform},
-    ragdoll::{Hooks, Ragdoll, Ragdolls},
+    ragdoll::{BodyPart, Hooks, Ragdoll, Ragdolls},
 };
 
 /// Makes an entity solid. Without a [`RigidBody`] it stands still, like a wall.
@@ -209,6 +212,8 @@ pub struct RayHit {
     /// Points away from the surface.
     pub normal: Vec3,
     pub distance: f32,
+    /// What was hit, if the entity is a [`Ragdoll`].
+    pub body_part: Option<BodyPart>,
 }
 
 /// The simulated copy of every [`Collider`] and [`RigidBody`].
@@ -221,6 +226,7 @@ pub struct Physics {
     parts: BTreeMap<Entity, Part>,
     entities: HashMap<rapier::ColliderHandle, Entity>,
     ragdolls: Ragdolls,
+    characters: Characters,
     impulses: Vec<Impulse>,
     collisions: Vec<Collision>,
     steps: u64,
@@ -288,6 +294,7 @@ impl Physics {
             parts: BTreeMap::new(),
             entities: HashMap::new(),
             ragdolls: Ragdolls::default(),
+            characters: Characters::default(),
             impulses: Vec::new(),
             collisions: Vec::new(),
             steps: 0,
@@ -383,7 +390,51 @@ impl Physics {
             point: origin + direction * hit.time_of_impact,
             normal: from_vector(hit.normal),
             distance: hit.time_of_impact,
+            body_part: self.ragdolls.part(&self.simulation.colliders[handle]),
         })
+    }
+
+    /// The name of the bone in the model of a [`Ragdoll`] that moves a part of its body. Use
+    /// it to [attach](crate::hierarchy::attach_to_bone) something to that part. `None` before
+    /// the first step, and for other entities.
+    pub fn bone(&self, entity: Entity, part: BodyPart) -> Option<&str> {
+        self.ragdolls.bone(entity, part)
+    }
+
+    /// Adds a simple version of everything solid, for effects. `dt` is the length of a step.
+    pub(crate) fn add_solids(&self, drawn: &Drawn, alpha: f32, dt: f32, solids: &mut Vec<Solid>) {
+        // The upper bits of an entity count how often its place was used again. Nobody will
+        // miss the last few of them.
+        let id = |entity: Entity, part: usize| entity.to_bits() << 5 | part as u64;
+        for (entity, part) in &self.parts {
+            let collider = &self.simulation.colliders[part.handle];
+            let body = self.bodies.get(&part.body).filter(|body| body.usable);
+            let (Some(body), true, false) = (body, part.usable, collider.is_sensor()) else {
+                continue;
+            };
+            let Some((shape, center)) = shape::simplify(collider.shape()) else {
+                continue;
+            };
+            let Some(place) = drawn.place(part.body) else {
+                continue;
+            };
+            let place = rapier::Pose::from_parts(vector(place.translation), rotation(&place));
+            let local = collider.position_wrt_parent().copied().unwrap_or_default();
+            let pose = place * local * center;
+            let body = &self.simulation.bodies[body.handle];
+            let position = from_vector(pose.translation);
+            let arm = position - from_vector(body.center_of_mass());
+            let spin = from_vector(body.angvel());
+            solids.push(Solid {
+                id: id(*entity, 0),
+                shape,
+                position,
+                rotation: Quat::from_array(pose.rotation.to_array()),
+                velocity: from_vector(body.linvel()) + spin.cross(arm),
+                spin,
+            });
+        }
+        self.ragdolls.add_solids(alpha, dt, id, solids);
     }
 
     /// Advances the simulation by `dt` seconds. The engine does this after every
@@ -404,6 +455,13 @@ impl Physics {
             self.simulation.wake_up_all(true);
         }
         self.simulation.integration_parameters.dt = dt;
+        let gravity = self.gravity.y;
+        let bumps =
+            self.characters
+                .step(world, &mut self.simulation, &mut self.entities, gravity, dt);
+        for (entity, impulse, point) in bumps {
+            self.ragdolls.push(entity, impulse, Some(point));
+        }
         self.ragdolls.act(world, &mut self.simulation, dt);
         self.simulation.step_with_events(&Hooks, &events);
 
@@ -424,7 +482,8 @@ impl Physics {
             Option<&'a Velocity>,
             Option<&'a PreviousTransform>,
         );
-        let mut query = world.query_filtered::<Solid, Without<Ragdoll>>();
+        type Rigid = (Without<Ragdoll>, Without<CharacterController>);
+        let mut query = world.query_filtered::<Solid, Rigid>();
         let mut statics_changed = false;
         for (entity, collider, transform, parent, rigid_body, velocity, previous) in query.iter() {
             let (components, placement) = if parent.is_some() {
@@ -899,9 +958,9 @@ pub(crate) fn from_vector(v: rapier::Vector) -> Vec3 {
 }
 
 fn pose(transform: &Transform) -> rapier::Pose {
-    let rotation = transform.rotation.normalize().to_array();
-    rapier::Pose::from_parts(
-        vector(transform.translation),
-        rapier::Rotation::from_array(rotation),
-    )
+    rapier::Pose::from_parts(vector(transform.translation), rotation(transform))
+}
+
+fn rotation(transform: &Transform) -> rapier::Rotation {
+    rapier::Rotation::from_array(transform.rotation.normalize().to_array())
 }

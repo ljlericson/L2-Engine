@@ -1,4 +1,4 @@
-use l2_render::MeshData;
+use l2_render::{MeshData, SolidShape};
 
 use super::*;
 
@@ -687,4 +687,68 @@ fn bodies_with_a_parent_move_freely_and_come_to_rest() {
     sim.world.get_mut::<Transform>(room).unwrap().translation.x += 3.0;
     sim.run(1.0);
     assert_near(place(&sim, crates[0]).translation.x, before.x + 3.0, 0.05);
+}
+
+#[test]
+fn effects_see_solid_things_where_they_are_drawn() {
+    let (mut sim, floor) = Simulation::new();
+    let falling = Transform {
+        translation: Vec3::Y * 10.0,
+        scale: Vec3::new(1.0, 2.0, 1.0),
+        ..Default::default()
+    };
+    let spin = Velocity {
+        angular: Vec3::Z * 2.0,
+        ..Default::default()
+    };
+    let falling = sim
+        .world
+        .spawn((falling, cube(1.0), RigidBody::dynamic(), spin));
+    // A part of it that is one meter to the side.
+    let handle = Collider::new(Shape::Capsule {
+        radius: 0.1,
+        height: 0.5,
+    });
+    let place = Transform::from_translation(Vec3::X);
+    sim.world.spawn((place, handle, Parent(falling)));
+    let sensor = Collider {
+        sensor: true,
+        ..cube(1.0)
+    };
+    sim.world.spawn((Transform::default(), sensor));
+    let mesh = Collider::new(Shape::Mesh(Geometry::from(&MeshData::cube(1.0))));
+    sim.world.spawn((Transform::default(), mesh));
+    for _ in 0..30 {
+        crate::components::store_previous_transforms(&sim.world);
+        sim.step();
+    }
+
+    let mut solids = Vec::new();
+    let drawn = Drawn::new(&sim.world, 0.5);
+    sim.physics.add_solids(&drawn, 0.5, DT, &mut solids);
+    assert_eq!(solids.len(), 3);
+    assert_eq!(solids[0].id, floor.to_bits() << 5);
+    assert_eq!(solids[0].shape, SolidShape::HalfSpace);
+    let size = Vec3::new(1.0, 2.0, 1.0);
+    assert_eq!(solids[1].shape, SolidShape::Cuboid { size });
+    let place = drawn.place(falling).unwrap();
+    assert!(solids[1].position.abs_diff_eq(place.translation, 1e-4));
+    assert!(place.translation.y > sim.position(falling).y + 0.02);
+
+    let SolidShape::Capsule { radius, length } = solids[2].shape else {
+        panic!("{:?}", solids[2]);
+    };
+    assert_near(radius, 0.1, 1e-5);
+    // Capsules do not stretch evenly, but this one is twice as long.
+    assert!(length > 0.3, "{length}");
+    let handle = place * Transform::from_translation(Vec3::X);
+    assert!(solids[2].position.abs_diff_eq(handle.translation, 1e-3));
+    // It goes around the center.
+    let difference = solids[2].velocity - solids[1].velocity;
+    let spin = sim.velocity(falling).angular;
+    let arm = solids[2].position - solids[1].position;
+    assert!(
+        difference.abs_diff_eq(spin.cross(arm), 0.02),
+        "{difference}"
+    );
 }

@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     error::Error,
+    mem,
     path::{Path, PathBuf},
     sync::Arc,
     thread,
@@ -27,7 +28,8 @@ use winit::{
 use crate::{
     Input, KeyCode, Model, Time,
     animation::Animations,
-    components,
+    components::{self, Drawn},
+    effects::Effects,
     gui::Gui,
     hierarchy,
     library::{Library, read_file},
@@ -101,7 +103,8 @@ pub trait Game: Sized {
     /// Sets up the camera and lighting, which otherwise keep their values from
     /// the previous frame. Entities with a [`MeshRenderer`](crate::MeshRenderer),
     /// [`ModelRenderer`](crate::ModelRenderer) or [`Light`](crate::Light) are
-    /// already in the scene; anything else can be added, such as flat shapes on
+    /// already in the scene, and those with a [`ViewModel`](crate::ViewModel) follow
+    /// once the camera is known. Anything else can be added, such as flat shapes on
     /// the [`Canvas`](l2_render::Canvas).
     ///
     /// Sounds are heard from where the camera is.
@@ -116,6 +119,7 @@ pub struct Engine {
     pub time: Time,
     pub renderer: Renderer,
     pub audio: Audio,
+    pub effects: Effects,
     /// Makes the user interface larger, in addition to the
     /// [`scale_factor`](Self::scale_factor).
     pub ui_scale: f32,
@@ -318,6 +322,11 @@ impl Engine {
         self.window.scale_factor() as f32
     }
 
+    /// Whether [`set_cursor_captured`](Self::set_cursor_captured) is in effect.
+    pub fn cursor_captured(&self) -> bool {
+        self.cursor_captured
+    }
+
     /// Hides the cursor and keeps it in the window, for mouse look.
     pub fn set_cursor_captured(&mut self, captured: bool) {
         self.cursor_captured = captured;
@@ -458,6 +467,7 @@ impl<G: Game> Running<G> {
             time: Time::new(),
             renderer: Renderer::new(&gpu, surface.format()),
             audio: Audio::new(),
+            effects: Effects::default(),
             ui_scale: 1.0,
             library: Library::default(),
             scenes: Scenes::default(),
@@ -547,8 +557,22 @@ impl<G: Game> Running<G> {
                 self.scene.clear();
                 self.scene.time = self.engine.time.elapsed().as_secs_f32();
                 let alpha = self.engine.time.alpha();
-                components::draw_entities(&self.engine.world, alpha, &mut self.scene);
+                let mut effects = mem::take(&mut self.engine.effects);
+                let Engine { world, physics, .. } = &self.engine;
+                self.scene.gravity = physics.gravity;
+                let mut drawn = Drawn::new(world, alpha);
+                drawn.draw(&mut self.scene);
                 self.game.render(&self.engine, &mut self.scene);
+                drawn.set_camera(&self.scene.camera);
+                drawn.draw(&mut self.scene);
+                effects.draw(world, &drawn, &mut self.scene);
+                let scene = &mut self.scene;
+                let any = !(scene.particles.is_empty() && scene.liquids.is_empty());
+                if any || self.engine.renderer.uses_solids() {
+                    let dt = self.engine.time.fixed_delta();
+                    physics.add_solids(&drawn, alpha, dt, &mut scene.solids);
+                }
+                self.engine.effects = effects;
                 self.engine.interface.paint(&mut self.scene.canvas);
                 self.gui.paint(&mut self.scene.canvas);
                 self.engine

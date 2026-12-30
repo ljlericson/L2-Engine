@@ -6,7 +6,7 @@ use l2_render::Scene;
 use super::*;
 use crate::{
     Light, PreviousTransform,
-    components::draw_entities,
+    components::Drawn,
     hierarchy::{AttachError, attach, attach_to_bone, detach},
     physics::{Collider, Physics, RigidBody},
 };
@@ -146,7 +146,7 @@ fn entities_follow_bones() {
 
     // Drawn between the latest two updates.
     let mut scene = Scene::default();
-    draw_entities(&world, 0.25, &mut scene);
+    Drawn::new(&world, 0.25).draw(&mut scene);
     assert_eq!(scene.lights[0].position, Vec3::new(11.0, 0.25, 1.0));
 
     // Without the animator, the model goes back to its usual pose.

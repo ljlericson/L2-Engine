@@ -8,6 +8,13 @@ pub struct Entity {
     generation: u32,
 }
 
+impl Entity {
+    /// A number that no other entity of the same world has, not even later.
+    pub fn to_bits(self) -> u64 {
+        u64::from(self.generation) << 32 | u64::from(self.index)
+    }
+}
+
 impl fmt::Debug for Entity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}v{}", self.index, self.generation)

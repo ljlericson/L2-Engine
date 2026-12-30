@@ -1,8 +1,11 @@
 //! A small scene for trying out engine features.
 
+mod bullets;
 mod debug_panel;
-mod fly_camera;
 mod game_ui;
+mod pistol;
+mod player;
+mod random;
 mod systems;
 
 use std::{
@@ -12,7 +15,6 @@ use std::{
 };
 
 use debug_panel::{FrameTime, LampSettings, PeopleSettings, Settings};
-use fly_camera::FlyCamera;
 use l2_engine::{
     BoxError, Engine, Game, KeyCode, Light, MeshRenderer, Model, ModelRenderer, MouseButton,
     SoundSource, Transform, WindowConfig,
@@ -21,13 +23,17 @@ use l2_engine::{
     audio::{Group, Place, Playback, Sound},
     ecs::{Commands, Entity},
     egui,
-    math::{Mat4, Vec2, Vec3, Vec4},
+    math::{Mat4, Vec2, Vec2Swizzles, Vec3, Vec4},
     physics::{Collider, Geometry, Shape, Velocity},
     ragdoll::Ragdoll,
-    render::{Atmosphere, Canvas, Material, PointLight, Rect, Scene, Sky},
+    render::{
+        Atmosphere, Camera, Canvas, Liquid, LiquidBurst, Material, PointLight, Rect, Scene, Sky,
+    },
     scene::SceneId,
     ui::Ui,
 };
+use pistol::Pistol;
+use player::Player;
 use systems::Lamp;
 
 /// Meters per second.
@@ -77,7 +83,9 @@ struct Sandbox {
     exhibit: Option<Exhibit>,
     throw_sound: Sound,
     click_sound: Sound,
-    camera: FlyCamera,
+    splash_sound: Sound,
+    player: Player,
+    pistol: Pistol,
     /// An index into [`BALLS`].
     next_ball: usize,
     settings: Settings,
@@ -99,6 +107,8 @@ struct Notice {
 impl Game for Sandbox {
     fn new(engine: &mut Engine) -> Result<Self, BoxError> {
         systems::register(engine);
+        engine.renderer.prepare_liquids();
+        engine.register_component::<bullets::Surface>("surface");
         let exhibit = match std::env::args_os().nth(1) {
             Some(path) => Some(load_exhibit(engine, path.as_ref())?),
             None => None,
@@ -110,13 +120,17 @@ impl Game for Sandbox {
         engine.audio.set_group_volume(Group::Music, 0.36);
         engine.audio.play_music(&music, 3.0);
 
+        let mut step = |i| engine.load_sound(format!("{ASSETS}/sounds/step_{i}.wav"));
+        let steps = [step(1)?, step(2)?, step(3)?];
         let mut sandbox = Self {
             level,
             scene,
             exhibit,
             throw_sound: engine.load_sound(format!("{ASSETS}/sounds/throw.wav"))?,
             click_sound: engine.load_sound(format!("{ASSETS}/sounds/click.wav"))?,
-            camera: FlyCamera::looking_at(Vec3::new(2.0, 2.2, 10.0), Vec3::new(1.0, 1.6, 0.0)),
+            splash_sound: engine.load_sound(format!("{ASSETS}/sounds/splash.wav"))?,
+            player: Player::new(steps),
+            pistol: Pistol::new(engine)?,
             next_ball: 0,
             settings: Settings::default(),
             frame_time: FrameTime::default(),
@@ -130,7 +144,9 @@ impl Game for Sandbox {
     fn fixed_update(&mut self, engine: &mut Engine) {
         let dt = engine.time.fixed_delta();
         systems::spin(&engine.world, dt);
-        systems::stroll(&engine.world, self.camera.position(), dt);
+        systems::stroll(&engine.world, self.player.position(), dt);
+        bullets::bleed(&engine.world, dt);
+        self.player.fixed_update(engine);
         systems::expire(&mut engine.world, dt);
         systems::play_impacts(engine);
     }
@@ -141,6 +157,9 @@ impl Game for Sandbox {
         }
         if engine.input.key_just_pressed(KeyCode::F1) {
             self.settings.panel_open = !self.settings.panel_open;
+            if !self.menu_open {
+                engine.set_cursor_captured(!self.settings.panel_open);
+            }
         }
         self.frame_time.add(engine.time.delta());
         self.update_notice(engine);
@@ -154,19 +173,28 @@ impl Game for Sandbox {
             return;
         }
 
-        self.camera.update(engine);
-        if engine.input.key_just_pressed(KeyCode::Space) {
+        let captured = engine.cursor_captured();
+        let aiming = engine.input.mouse_down(MouseButton::Right);
+        let aiming = aiming && captured && !self.pistol.is_reloading();
+        self.player.update(engine, aiming);
+        self.pistol.update(engine, self.scene, &mut self.player);
+        // This click does not fire the pistol yet.
+        if !captured && engine.input.mouse_just_pressed(MouseButton::Left) {
+            engine.set_cursor_captured(true);
+        }
+        if engine.input.key_just_pressed(KeyCode::KeyT) {
             self.throw_crate(engine);
         }
         if engine.input.key_just_pressed(KeyCode::KeyF) {
             self.throw_ball(engine);
         }
-        if engine.input.mouse_just_pressed(MouseButton::Left) {
+        if engine.input.key_just_pressed(KeyCode::KeyE) {
             self.shove(engine);
         }
         if engine.input.key_just_pressed(KeyCode::KeyG) {
             self.blast(engine);
         }
+        self.splash(engine);
 
         let dt = engine.time.delta();
         let settings = &mut self.settings;
@@ -180,7 +208,7 @@ impl Game for Sandbox {
         if self.menu_open {
             self.show_menu(engine, ui);
         } else {
-            self.show_hud(ui);
+            self.show_hud(engine, ui);
         }
         self.show_messages(engine, ui);
     }
@@ -200,7 +228,7 @@ impl Game for Sandbox {
 
     fn render(&self, engine: &Engine, scene: &mut Scene) {
         let settings = &self.settings;
-        scene.camera = self.camera.camera();
+        scene.camera = self.player.camera();
         // The sun rises in the east (+X) and passes through the south (+Z).
         let (height, east) = ((settings.time_of_day - 6.0) / 12.0 * PI).sin_cos();
         scene.sun.direction = -Vec3::new(east, height * 0.8, height * 0.6);
@@ -212,27 +240,36 @@ impl Game for Sandbox {
         scene.exposure = settings.exposure;
         scene.bloom = settings.bloom;
         if !self.menu_open {
-            draw_crosshair(engine, &mut scene.canvas);
+            draw_crosshair(engine, 1.0 - self.player.aim, &mut scene.canvas);
         }
     }
 }
 
-/// Marks what a click shoves.
-fn draw_crosshair(engine: &Engine, canvas: &mut Canvas) {
+/// Four lines around the center, so that it stays visible. They disappear while aiming.
+fn draw_crosshair(engine: &Engine, visible: f32, canvas: &mut Canvas) {
+    if visible < 0.05 {
+        return;
+    }
     let scale = engine.scale_factor();
     // On whole pixels, so that it looks sharp.
     let center = (engine.window_size() / 2.0).floor();
-    let length = (12.0 * scale).round();
+    let length = (7.0 * scale).round();
     let width = (2.0 * scale).round();
-    let outline = Vec2::splat(2.0 * scale.round());
-    let bars = [Vec2::new(length, width), Vec2::new(width, length)];
+    let away = (6.0 * scale + length / 2.0).round();
+    let bars = [Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y].map(|side| {
+        let across = side.yx().abs();
+        (center + side * away, side.abs() * length + across * width)
+    });
     // The dark outline keeps it visible in front of bright clouds.
-    for bar in bars {
-        let bar = Rect::centered(center, bar + outline);
-        canvas.rect(bar, Vec4::new(0.0, 0.0, 0.0, 0.4));
+    for (place, size) in bars {
+        let outline = Rect::centered(place, size + 2.0 * scale.round());
+        canvas.rect(outline, Vec4::new(0.0, 0.0, 0.0, 0.35 * visible));
     }
-    for bar in bars {
-        canvas.rect(Rect::centered(center, bar), Vec4::ONE);
+    for (place, size) in bars {
+        canvas.rect(
+            Rect::centered(place, size),
+            Vec4::new(1.0, 1.0, 1.0, visible),
+        );
     }
 }
 
@@ -322,6 +359,8 @@ impl Sandbox {
                 let _ = engine.world.insert(entity, exhibit.clone());
             }
         }
+        let player = systems::find(&engine.world, "player");
+        self.player.enter(engine, player);
         update_lamps(engine, &self.settings.lamps);
         if self.settings.people != Settings::default().people {
             update_people(engine, &self.settings.people);
@@ -371,9 +410,9 @@ impl Sandbox {
     }
 
     fn throw_crate(&self, engine: &mut Engine) {
-        let forward = self.camera.forward();
+        let forward = self.player.forward();
         let transform = Transform {
-            translation: self.camera.position() + forward,
+            translation: self.player.position() + forward,
             scale: Vec3::splat(0.4),
             ..Default::default()
         };
@@ -388,8 +427,8 @@ impl Sandbox {
     fn throw_ball(&mut self, engine: &mut Engine) {
         let (prefab, _) = BALLS[self.next_ball];
         self.next_ball = (self.next_ball + 1) % BALLS.len();
-        let forward = self.camera.forward();
-        let transform = Transform::from_translation(self.camera.position() + forward);
+        let forward = self.player.forward();
+        let transform = Transform::from_translation(self.player.position() + forward);
         let velocity = Velocity {
             linear: forward * THROW_SPEED,
             ..Default::default()
@@ -406,11 +445,40 @@ impl Sandbox {
         engine.audio.play_with(&self.throw_sound, playback);
     }
 
+    /// Empties a bucket of water for as long as the key is held.
+    fn splash(&self, engine: &mut Engine) {
+        /// In liters per second.
+        const FLOW: f32 = 2.5;
+        if !engine.input.key_down(KeyCode::KeyH) {
+            return;
+        }
+        let Camera {
+            position, rotation, ..
+        } = self.player.camera();
+        engine.effects.liquid(LiquidBurst {
+            liquid: Liquid::water(),
+            amount: FLOW * engine.time.delta().min(0.05),
+            position: position + rotation * Vec3::new(-0.15, -0.2, -0.55),
+            radius: 0.014,
+            velocity: rotation * Vec3::new(0.12, 0.7, -4.6),
+            spread: 0.08,
+        });
+        if engine.input.key_just_pressed(KeyCode::KeyH) {
+            let playback = Playback {
+                volume: 0.5,
+                ..Default::default()
+            };
+            engine.audio.play_with(&self.splash_sound, playback);
+        }
+    }
+
     /// Pushes whatever is in the center of the view.
     fn shove(&self, engine: &mut Engine) {
-        let forward = self.camera.forward();
+        let forward = self.player.forward();
         let physics = &mut engine.physics;
-        if let Some(hit) = physics.raycast(self.camera.position(), forward, 50.0)
+        let player = self.player.entity;
+        let others = |entity| Some(entity) != player;
+        if let Some(hit) = physics.raycast_where(self.player.position(), forward, 50.0, others)
             && let Some(mass) = physics.mass(hit.entity)
         {
             let speed = match engine.world.get::<Ragdoll>(hit.entity) {
@@ -423,8 +491,11 @@ impl Sandbox {
 
     /// Lets something invisible explode in the center of the view.
     fn blast(&self, engine: &mut Engine) {
-        let (from, forward) = (self.camera.position(), self.camera.forward());
-        let Some(hit) = engine.physics.raycast(from, forward, 50.0) else {
+        let (from, forward) = (self.player.position(), self.player.forward());
+        let player = self.player.entity;
+        let others = |entity| Some(entity) != player;
+        let hit = engine.physics.raycast_where(from, forward, 50.0, others);
+        let Some(hit) = hit else {
             return;
         };
         systems::blast(engine, hit.point);

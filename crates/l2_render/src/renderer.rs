@@ -8,15 +8,20 @@ use crate::{
     camera::ViewVolume,
     canvas::CanvasRenderer,
     clouds::{self, CloudRenderer, CloudShadow},
+    details::{DetailTargets, Details},
     environment::{Environment, sunlight},
     frame::{FrameInputs, FrameRaw},
-    gpu_util::{HDR_FORMAT, bind_group, constant_buffer, extent, render_target, uniform_buffer},
+    gpu_util::{HDR_FORMAT, bind_group, constant_buffer, extent, texture, uniform_buffer},
     lights::{self, FACES, LightRaw, LightShadowMaps, MAX_LIGHTS, MAX_SHADOWED},
+    liquid::LiquidSimulation,
+    liquid_surface::LiquidSurface,
+    particles::Particles,
     pipelines::{InstanceRaw, Pipelines, SAMPLES},
     post::{PostProcessing, PostTargets},
     scene::SkinInstance,
     shadows::{CASCADES, Cascades, ShadowMaps, bounding_sphere},
     skinning::{GpuSkin, Skinning},
+    solids::Solids,
     texture::{GpuTexture, TextureUploader},
 };
 
@@ -94,6 +99,7 @@ struct MaterialRaw {
 /// the most to the least expensive to switch between.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct BatchKey {
+    casts_shadow: bool,
     cutout: bool,
     /// The transform mirrors the mesh, which reverses its winding.
     mirrored: bool,
@@ -134,7 +140,9 @@ struct Targets {
     size: (u32, u32),
     depth: wgpu::TextureView,
     multisampled: wgpu::TextureView,
-    scene: wgpu::TextureView,
+    scene: wgpu::Texture,
+    scene_view: wgpu::TextureView,
+    details: DetailTargets,
     ambient_occlusion: AmbientOcclusionTargets,
     lighting: wgpu::BindGroup,
     post: PostTargets,
@@ -142,9 +150,10 @@ struct Targets {
 
 /// Draws scenes.
 ///
-/// Each frame goes through these passes: moving what follows bones, shadow maps, depth, ambient occlusion,
-/// clouds and their shadows, colors with the sky behind them, bloom and tone
-/// mapping, and the canvas.
+/// Each frame goes through these passes: moving what follows bones, as well as liquids and
+/// particles, shadow maps, depth, ambient occlusion, stains and decals, clouds and their
+/// shadows, colors with the sky behind them, liquids, particles, bloom and tone mapping,
+/// and the canvas.
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -179,9 +188,17 @@ pub struct Renderer {
     post: PostProcessing,
     canvas: CanvasRenderer,
 
+    details: Details,
+    solids: Solids,
+    particles: Particles,
+    /// Created when a scene first has any.
+    liquid: Option<(LiquidSimulation, LiquidSurface)>,
+
     targets: Option<Targets>,
     previous_view_projection: Mat4,
     frame_number: u32,
+    /// Of the previous frame.
+    time: Option<f32>,
 }
 
 impl Renderer {
@@ -234,6 +251,13 @@ impl Renderer {
             )
             .create_view(&Default::default());
 
+        let solids = Solids::new(&device);
+        let particles = Particles::new(
+            &device,
+            &pipelines.frame_layout,
+            &pipelines.lighting_layout,
+            &solids,
+        );
         Self {
             queue: gpu.queue.clone(),
             texture_uploader,
@@ -261,9 +285,14 @@ impl Renderer {
             no_clouds,
             post: PostProcessing::new(&device, target_format),
             canvas: CanvasRenderer::new(&device, target_format),
+            details: Details::new(&device),
+            solids,
+            particles,
+            liquid: None,
             targets: None,
             previous_view_projection: Mat4::IDENTITY,
             frame_number: 0,
+            time: None,
             pipelines,
             device,
         }
@@ -443,6 +472,58 @@ impl Renderer {
         }
     }
 
+    /// Whether [`Scene::solids`] matter, because there is something that could touch them, or
+    /// that sticks to them. Until then, there is no need to fill in the list.
+    pub fn uses_solids(&self) -> bool {
+        let liquid = self.liquid.as_ref().map(|(liquid, _)| liquid);
+        let liquid = liquid.is_some_and(|liquid| liquid.is_active() || liquid.has_stains());
+        liquid || self.particles.region().is_some()
+    }
+
+    /// Gets everything ready that liquids need. Otherwise, this happens when the first one
+    /// appears, and the game stands still for a moment: some 20 ms, but several hundred if
+    /// the graphics driver has never seen the shaders before. Call it while loading.
+    pub fn prepare_liquids(&mut self) {
+        if self.liquid.is_none() {
+            let pipelines = &self.pipelines;
+            let (frame, lighting) = (&pipelines.frame_layout, &pipelines.lighting_layout);
+            self.liquid = Some((
+                LiquidSimulation::new(&self.device, &self.solids),
+                LiquidSurface::new(&self.device, frame, lighting),
+            ));
+        }
+    }
+
+    /// Moves liquids and particles.
+    fn simulate(&mut self, encoder: &mut wgpu::CommandEncoder, scene: &Scene) {
+        let time = scene.time;
+        // After a pause, nothing should have moved far.
+        let dt = (time - self.time.replace(time).unwrap_or(time)).clamp(0.0, 0.05);
+        if !scene.liquids.is_empty() {
+            self.prepare_liquids();
+        }
+        let queue = &self.queue;
+        self.particles
+            .update(queue, &scene.particles, scene.gravity, time, dt);
+        let work = self
+            .liquid
+            .as_mut()
+            .map(|(liquid, _)| liquid.update(queue, &scene.liquids, scene.gravity, time, dt));
+        if self.uses_solids() {
+            let liquid = self.liquid.as_ref().and_then(|(liquid, _)| liquid.region());
+            let regions = [liquid, self.particles.region()];
+            let region = regions
+                .into_iter()
+                .flatten()
+                .reduce(|[a, b], [c, d]| [a.min(c), b.max(d)]);
+            self.solids.update(queue, &scene.solids, region);
+        }
+        if let (Some((liquid, _)), Some(work)) = (&self.liquid, work) {
+            liquid.run(encoder, work);
+        }
+        self.particles.run(encoder, time, dt);
+    }
+
     /// Draws `scene` into `target`, whose size in pixels must be `size`.
     pub fn render(&mut self, target: &wgpu::TextureView, size: (u32, u32), scene: &Scene) {
         let list = self.upload_instances(scene);
@@ -453,7 +534,8 @@ impl Renderer {
         let targets = match self.targets.take() {
             Some(mut targets) if targets.size == size => {
                 if maps_replaced {
-                    targets.lighting = self.create_lighting(&targets.ambient_occlusion.result);
+                    targets.lighting =
+                        self.create_lighting(&targets.ambient_occlusion.result, &targets.details);
                 }
                 targets
             }
@@ -478,6 +560,7 @@ impl Renderer {
         self.skinning.run(&mut encoder, |mesh| {
             self.meshes[mesh.0 as usize].skin.as_ref()
         });
+        self.simulate(&mut encoder, scene);
         self.environment.update(
             &self.queue,
             &mut encoder,
@@ -529,6 +612,24 @@ impl Renderer {
         self.ambient_occlusion
             .draw(&mut encoder, &targets.ambient_occlusion);
 
+        let liquid = self.liquid.as_ref().map(|(liquid, _)| liquid);
+        let stains = liquid.filter(|liquid| liquid.has_stains());
+        self.details.draw(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &targets.details,
+            &self.frame,
+            &targets.depth,
+            &scene.decals,
+            stains.map(|liquid| (liquid, &self.solids)),
+            |handle| {
+                let texture = handle.map(|handle| get_texture(&self.textures, handle));
+                let texture = texture.unwrap_or(&self.white);
+                (&texture.view, &texture.sampler)
+            },
+        );
+
         let cloud_view = match &scene.clouds {
             Some(clouds) => {
                 let renderer = self
@@ -574,7 +675,7 @@ impl Renderer {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &targets.multisampled,
                     depth_slice: None,
-                    resolve_target: Some(&targets.scene),
+                    resolve_target: Some(&targets.scene_view),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         store: wgpu::StoreOp::Discard,
@@ -583,7 +684,8 @@ impl Renderer {
                 depth_stencil_attachment: Some(depth_attachment(
                     &targets.depth,
                     wgpu::LoadOp::Load,
-                    wgpu::StoreOp::Discard,
+                    // Liquids and particles compare with it.
+                    wgpu::StoreOp::Store,
                 )),
                 ..Default::default()
             });
@@ -593,6 +695,29 @@ impl Renderer {
             pass.set_bind_group(0, &sky_bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
+        if let Some((liquid, surface)) = &mut self.liquid
+            && liquid.is_active()
+        {
+            surface.draw(
+                &self.device,
+                &mut encoder,
+                liquid,
+                &self.frame,
+                &targets.depth,
+                (&targets.scene, &targets.scene_view),
+                &self.frame_bind_group,
+                &targets.lighting,
+            );
+        }
+        self.particles.draw(
+            &self.device,
+            &mut encoder,
+            &targets.depth,
+            &targets.scene_view,
+            &self.frame_bind_group,
+            &targets.lighting,
+            scene.time,
+        );
         self.post.draw(&mut encoder, &targets.post, target);
         self.canvas.draw(
             &self.device,
@@ -683,6 +808,7 @@ impl Renderer {
             .map(|instance| {
                 let material = &self.materials[instance.material.0 as usize];
                 let key = BatchKey {
+                    casts_shadow: instance.casts_shadow,
                     cutout: material.cutout,
                     mirrored: instance.transform.determinant() < 0.0,
                     double_sided: material.double_sided,
@@ -768,6 +894,9 @@ impl Renderer {
                 instances,
             } = batch;
             let mesh = &self.meshes[key.mesh.0 as usize];
+            if kind == MeshPass::Shadow && !key.casts_shadow {
+                continue;
+            }
             let is_visible = |i: &u32| visible(list.bounds[*i as usize]);
             if mesh.index_count == 0 || !instances.clone().any(|i| is_visible(&i)) {
                 continue;
@@ -818,8 +947,20 @@ impl Renderer {
             crate::pipelines::DEPTH_FORMAT,
             wgpu::TextureUsages::TEXTURE_BINDING,
         );
-        let scene =
-            render_target(device, "scene", size, 1, HDR_FORMAT).create_view(&Default::default());
+        let scene = texture(
+            device,
+            "scene",
+            extent(size.0, size.1, 1),
+            1,
+            HDR_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+        );
+        let scene_view = scene.create_view(&Default::default());
+        let details = self
+            .details
+            .create_targets(device, size, &self.frame, &depth);
         let ambient_occlusion =
             self.ambient_occlusion
                 .create_targets(device, size, &self.frame, &depth);
@@ -831,15 +972,23 @@ impl Renderer {
                 HDR_FORMAT,
                 wgpu::TextureUsages::empty(),
             ),
-            lighting: self.create_lighting(&ambient_occlusion.result),
-            post: self.post.create_targets(device, size, &self.frame, &scene),
+            lighting: self.create_lighting(&ambient_occlusion.result, &details),
+            post: self
+                .post
+                .create_targets(device, size, &self.frame, &scene_view),
             depth,
             scene,
+            scene_view,
+            details,
             ambient_occlusion,
         }
     }
 
-    fn create_lighting(&self, ambient_occlusion: &wgpu::TextureView) -> wgpu::BindGroup {
+    fn create_lighting(
+        &self,
+        ambient_occlusion: &wgpu::TextureView,
+        details: &DetailTargets,
+    ) -> wgpu::BindGroup {
         use wgpu::BindingResource::{Sampler, TextureView};
         bind_group(
             &self.device,
@@ -856,6 +1005,8 @@ impl Renderer {
                 (7, self.lights.as_entire_binding()),
                 (8, TextureView(&self.light_shadow_maps.all)),
                 (9, Sampler(&self.light_shadow_maps.sampler)),
+                (10, TextureView(&details.color)),
+                (11, TextureView(&details.finish)),
             ],
         )
     }

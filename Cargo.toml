@@ -9,6 +9,7 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+l2_assets = { path = "crates/l2_assets" }
 l2_ecs = { path = "crates/l2_ecs" }
 l2_engine = { path = "crates/l2_engine" }
 l2_render = { path = "crates/l2_render" }
@@ -16,6 +17,13 @@ l2_render = { path = "crates/l2_render" }
 bytemuck = { version = "1.25", features = ["derive"] }
 env_logger = "0.11"
 glam = { version = "0.34", features = ["bytemuck"] }
+gltf = { version = "1.4", default-features = false, features = [
+    "guess_mime_type",
+    "import",
+    "names",
+    "utils",
+] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 log = "0.4"
 pollster = "1.0"
 thiserror = "2.0"

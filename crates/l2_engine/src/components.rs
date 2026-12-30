@@ -1,6 +1,10 @@
+use std::sync::Arc;
+
 use glam::{Mat4, Quat, Vec3};
 use l2_ecs::{Component, World};
-use l2_render::{MeshHandle, Scene};
+use l2_render::{MaterialHandle, MeshHandle, Scene};
+
+use crate::Model;
 
 /// An entity's position, orientation and size in the world.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,10 +62,16 @@ impl Component for PreviousTransform {}
 #[derive(Clone, Copy, Debug)]
 pub struct MeshRenderer {
     pub mesh: MeshHandle,
-    pub color: Vec3,
+    pub material: MaterialHandle,
 }
 
 impl Component for MeshRenderer {}
+
+/// Draws a whole model at the entity's [`Transform`]. Entities can share one.
+#[derive(Clone, Debug)]
+pub struct ModelRenderer(pub Arc<Model>);
+
+impl Component for ModelRenderer {}
 
 /// Runs before every fixed update.
 pub(crate) fn store_previous_transforms(world: &World) {
@@ -71,15 +81,24 @@ pub(crate) fn store_previous_transforms(world: &World) {
     }
 }
 
-/// Adds every entity with a [`MeshRenderer`] to the scene.
-pub(crate) fn draw_meshes(world: &World, alpha: f32, scene: &mut Scene) {
-    let mut query = world.query::<(&MeshRenderer, &Transform, Option<&PreviousTransform>)>();
-    for (renderer, transform, previous) in query.iter() {
-        let transform = match previous {
-            Some(previous) => previous.0.interpolate(transform, alpha),
-            None => *transform,
-        };
-        scene.draw(renderer.mesh, transform.matrix(), renderer.color);
+/// Adds every entity with a [`MeshRenderer`] or [`ModelRenderer`] to the scene.
+pub(crate) fn draw_entities(world: &World, alpha: f32, scene: &mut Scene) {
+    let matrix = |transform: &Transform, previous: Option<&PreviousTransform>| match previous {
+        Some(previous) => previous.0.interpolate(transform, alpha).matrix(),
+        None => transform.matrix(),
+    };
+
+    let mut meshes = world.query::<(&MeshRenderer, &Transform, Option<&PreviousTransform>)>();
+    for (renderer, transform, previous) in meshes.iter() {
+        let matrix = matrix(transform, previous);
+        scene.draw(renderer.mesh, renderer.material, matrix);
+    }
+    let mut models = world.query::<(&ModelRenderer, &Transform, Option<&PreviousTransform>)>();
+    for (model, transform, previous) in models.iter() {
+        let matrix = matrix(transform, previous);
+        for part in &model.0.parts {
+            scene.draw(part.mesh, part.material, matrix * part.transform);
+        }
     }
 }
 

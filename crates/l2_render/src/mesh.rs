@@ -6,11 +6,43 @@ use glam::{Vec2, Vec3};
 pub struct Vertex {
     pub position: Vec3,
     pub normal: Vec3,
+    pub uv: Vec2,
 }
 
 impl Vertex {
-    pub(crate) const ATTRIBUTES: [wgpu::VertexAttribute; 2] =
-        wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
+    pub(crate) const ATTRIBUTES: [wgpu::VertexAttribute; 3] =
+        wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
+}
+
+/// An axis-aligned box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bounds {
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
+impl Bounds {
+    /// The smallest box around some points, or `None` if there are none.
+    pub fn around(points: impl IntoIterator<Item = Vec3>) -> Option<Self> {
+        points
+            .into_iter()
+            .map(|point| Self {
+                min: point,
+                max: point,
+            })
+            .reduce(|a, b| Self {
+                min: a.min.min(b.min),
+                max: a.max.max(b.max),
+            })
+    }
+
+    pub fn center(&self) -> Vec3 {
+        (self.min + self.max) / 2.0
+    }
+
+    pub fn size(&self) -> Vec3 {
+        self.max - self.min
+    }
 }
 
 /// Triangle mesh data on the CPU, ready to be uploaded to a renderer.
@@ -21,7 +53,7 @@ pub struct MeshData {
 }
 
 impl MeshData {
-    /// A cube centered on the origin.
+    /// A cube centered on the origin. Every face shows the whole texture.
     pub fn cube(size: f32) -> Self {
         let half = size / 2.0;
         let mut mesh = Self::default();
@@ -33,28 +65,36 @@ impl MeshData {
             Vec3::Z,
             Vec3::NEG_Z,
         ] {
-            mesh.push_quad(normal * half, normal, Vec2::splat(half));
+            mesh.push_quad(normal * half, normal, Vec2::splat(half), Vec2::ONE);
         }
         mesh
     }
 
-    /// A flat rectangle on the XZ plane, facing +Y.
+    /// A flat rectangle on the XZ plane, facing +Y. The texture covers one unit
+    /// and repeats.
     pub fn plane(size: Vec2) -> Self {
         let mut mesh = Self::default();
-        mesh.push_quad(Vec3::ZERO, Vec3::Y, size / 2.0);
+        mesh.push_quad(Vec3::ZERO, Vec3::Y, size / 2.0, size);
         mesh
     }
 
-    /// Adds a quad facing `normal`, which must be an axis.
-    fn push_quad(&mut self, center: Vec3, normal: Vec3, half: Vec2) {
-        // Choose u and v so that u × v = normal, giving counter-clockwise winding.
-        let u = if normal.x == 0.0 { Vec3::X } else { Vec3::Y };
-        let v = normal.cross(u);
+    /// Adds a quad facing `normal`, which must be an axis, with texture
+    /// coordinates from zero to `uv_size`.
+    fn push_quad(&mut self, center: Vec3, normal: Vec3, half: Vec2, uv_size: Vec2) {
+        // The quad's own right and up. Sides stay upright, and the top continues
+        // from the front. right × up = normal gives counter-clockwise winding.
+        let up = if normal.y == 0.0 {
+            Vec3::Y
+        } else {
+            Vec3::NEG_Z * normal.y
+        };
+        let right = up.cross(normal);
         let first = self.vertices.len() as u32;
-        for (su, sv) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
             self.vertices.push(Vertex {
-                position: center + u * su * half.x + v * sv * half.y,
+                position: center + right * x * half.x + up * y * half.y,
                 normal,
+                uv: Vec2::new(1.0 + x, 1.0 - y) / 2.0 * uv_size,
             });
         }
         self.indices

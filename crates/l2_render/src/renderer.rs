@@ -1,8 +1,11 @@
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat3, Mat4, Vec3};
+use glam::{Mat3, Mat4, Vec3, Vec4};
 use wgpu::util::DeviceExt;
 
-use crate::{GpuContext, MeshData, Scene, Vertex};
+use crate::{
+    GpuContext, Material, MeshData, Sampling, Scene, TextureData, Vertex,
+    texture::{GpuTexture, TextureUploader},
+};
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -10,6 +13,21 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// renderer that returned it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MeshHandle(u32);
+
+/// Refers to a texture uploaded with [`Renderer::add_texture`]. Only valid for
+/// the renderer that returned it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TextureHandle(u32);
+
+/// Refers to a material created with [`Renderer::add_material`]. Only valid for
+/// the renderer that returned it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MaterialHandle(u32);
+
+struct GpuMaterial {
+    bind_group: wgpu::BindGroup,
+    double_sided: bool,
+}
 
 struct GpuMesh {
     vertices: wgpu::Buffer,
@@ -30,29 +48,55 @@ struct Globals {
     _pad2: f32,
 }
 
+/// Mirrors `Material` in `forward.wgsl`.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MaterialRaw {
+    base_color: Vec4,
+    alpha_cutoff: f32,
+    _pad: [f32; 3],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct InstanceRaw {
-    model: Mat4,
+    // Not a `Mat4`, whose 16-byte alignment would leave a gap at the end.
+    model: [[f32; 4]; 4],
     normal: Mat3,
-    color: Vec3,
 }
 
 impl InstanceRaw {
-    const ATTRIBUTES: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
-        2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4,
-        6 => Float32x3, 7 => Float32x3, 8 => Float32x3,
-        9 => Float32x3,
+    const ATTRIBUTES: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
+        3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4,
+        7 => Float32x3, 8 => Float32x3, 9 => Float32x3,
     ];
+}
+
+/// Instances with equal keys are drawn together. The fields are ordered from
+/// the most to the least expensive to switch between.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct BatchKey {
+    /// The transform mirrors the mesh, which reverses its winding.
+    mirrored: bool,
+    double_sided: bool,
+    material: MaterialHandle,
+    mesh: MeshHandle,
 }
 
 /// Draws scenes with a single forward pass.
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipeline: wgpu::RenderPipeline,
+    /// Indexed by [`BatchKey::mirrored`], then [`BatchKey::double_sided`].
+    pipelines: [[wgpu::RenderPipeline; 2]; 2],
     globals: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
+    material_layout: wgpu::BindGroupLayout,
+    texture_uploader: TextureUploader,
+    /// Used by materials without a texture.
+    white: GpuTexture,
+    textures: Vec<GpuTexture>,
+    materials: Vec<GpuMaterial>,
     meshes: Vec<GpuMesh>,
     instances: wgpu::Buffer,
     depth: Option<wgpu::Texture>,
@@ -91,15 +135,36 @@ impl Renderer {
             }],
         });
 
-        let pipeline = create_pipeline(&device, &globals_layout, target_format);
+        let material_layout = create_material_layout(&device);
+        let pipelines = create_pipelines(
+            &device,
+            &[Some(&globals_layout), Some(&material_layout)],
+            target_format,
+        );
+        let texture_uploader = TextureUploader::new(&device);
+        let white = texture_uploader.upload(
+            &device,
+            &gpu.queue,
+            &TextureData {
+                width: 1,
+                height: 1,
+                pixels: vec![255; 4],
+                sampling: Sampling::default(),
+            },
+        );
         let instances = create_instance_buffer(&device, 64);
 
         Self {
             device,
             queue: gpu.queue.clone(),
-            pipeline,
+            pipelines,
             globals,
             globals_bind_group,
+            material_layout,
+            texture_uploader,
+            white,
+            textures: Vec::new(),
+            materials: Vec::new(),
             meshes: Vec::new(),
             instances,
             depth: None,
@@ -132,6 +197,63 @@ impl Renderer {
         MeshHandle(self.meshes.len() as u32 - 1)
     }
 
+    /// Uploads a texture and generates its mipmaps.
+    ///
+    /// # Panics
+    ///
+    /// If the pixel data does not match the size, or if the texture is empty or
+    /// larger than the GPU supports.
+    pub fn add_texture(&mut self, texture: &TextureData) -> TextureHandle {
+        self.textures.push(
+            self.texture_uploader
+                .upload(&self.device, &self.queue, texture),
+        );
+        TextureHandle(self.textures.len() as u32 - 1)
+    }
+
+    pub fn add_material(&mut self, material: &Material) -> MaterialHandle {
+        let raw = MaterialRaw {
+            base_color: material.base_color,
+            // No alpha is below zero, so this keeps every pixel.
+            alpha_cutoff: material.alpha_cutoff.unwrap_or(0.0),
+            _pad: [0.0; 3],
+        };
+        let uniform = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("material"),
+                contents: bytemuck::bytes_of(&raw),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let texture = match material.texture {
+            Some(handle) => &self.textures[handle.0 as usize],
+            None => &self.white,
+        };
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("material"),
+            layout: &self.material_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&texture.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&texture.sampler),
+                },
+            ],
+        });
+        self.materials.push(GpuMaterial {
+            bind_group,
+            double_sided: material.double_sided,
+        });
+        MaterialHandle(self.materials.len() as u32 - 1)
+    }
+
     /// Draws `scene` into `target`, whose size in pixels must be `size`.
     pub fn render(&mut self, target: &wgpu::TextureView, size: (u32, u32), scene: &Scene) {
         let aspect = size.0 as f32 / size.1 as f32;
@@ -145,16 +267,27 @@ impl Renderer {
         self.queue
             .write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
 
-        // Group instances by mesh so each mesh needs only one draw call.
-        let mut sorted: Vec<_> = scene.instances.iter().collect();
-        sorted.sort_by_key(|instance| instance.mesh);
+        // Group instances that can share a draw call.
+        let mut sorted: Vec<_> = scene
+            .instances
+            .iter()
+            .map(|instance| {
+                let key = BatchKey {
+                    mirrored: instance.transform.determinant() < 0.0,
+                    double_sided: self.materials[instance.material.0 as usize].double_sided,
+                    material: instance.material,
+                    mesh: instance.mesh,
+                };
+                (key, instance.transform)
+            })
+            .collect();
+        sorted.sort_by_key(|(key, _)| *key);
         self.upload_instances(
             &sorted
                 .iter()
-                .map(|instance| InstanceRaw {
-                    model: instance.transform,
-                    normal: normal_matrix(instance.transform),
-                    color: instance.color,
+                .map(|&(_, transform)| InstanceRaw {
+                    model: transform.to_cols_array_2d(),
+                    normal: normal_matrix(transform),
                 })
                 .collect::<Vec<_>>(),
         );
@@ -189,15 +322,20 @@ impl Renderer {
                 ..Default::default()
             });
 
-            pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.globals_bind_group, &[]);
             pass.set_vertex_buffer(1, self.instances.slice(..));
 
             let mut first = 0;
-            for batch in sorted.chunk_by(|a, b| a.mesh == b.mesh) {
-                let mesh = &self.meshes[batch[0].mesh.0 as usize];
+            for batch in sorted.chunk_by(|(a, _), (b, _)| a == b) {
+                let key = batch[0].0;
+                let mesh = &self.meshes[key.mesh.0 as usize];
+                let material = &self.materials[key.material.0 as usize];
                 let end = first + batch.len() as u32;
                 if mesh.index_count > 0 {
+                    let [mirrored, double_sided] =
+                        [key.mirrored, key.double_sided].map(usize::from);
+                    pass.set_pipeline(&self.pipelines[mirrored][double_sided]);
+                    pass.set_bind_group(1, &material.bind_group, &[]);
                     pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                     pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..mesh.index_count, 0, first..end);
@@ -254,59 +392,100 @@ fn create_instance_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffe
     })
 }
 
-fn create_pipeline(
+fn create_material_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty,
+        count: None,
+    };
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("material"),
+        entries: &[
+            entry(
+                0,
+                wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+            ),
+            entry(
+                1,
+                wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+            ),
+            entry(
+                2,
+                wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            ),
+        ],
+    })
+}
+
+/// Creates a pipeline for each way of treating front and back faces. See
+/// [`Renderer::pipelines`].
+fn create_pipelines(
     device: &wgpu::Device,
-    globals_layout: &wgpu::BindGroupLayout,
+    bind_group_layouts: &[Option<&wgpu::BindGroupLayout>],
     target_format: wgpu::TextureFormat,
-) -> wgpu::RenderPipeline {
+) -> [[wgpu::RenderPipeline; 2]; 2] {
     let shader = device.create_shader_module(wgpu::include_wgsl!("forward.wgsl"));
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("forward"),
-        bind_group_layouts: &[Some(globals_layout)],
+        bind_group_layouts,
         ..Default::default()
     });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("forward"),
-        layout: Some(&layout),
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs_main"),
-            compilation_options: Default::default(),
-            buffers: &[
-                Some(wgpu::VertexBufferLayout {
-                    array_stride: size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &Vertex::ATTRIBUTES,
-                }),
-                Some(wgpu::VertexBufferLayout {
-                    array_stride: size_of::<InstanceRaw>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &InstanceRaw::ATTRIBUTES,
-                }),
-            ],
-        },
-        primitive: wgpu::PrimitiveState {
-            cull_mode: Some(wgpu::Face::Back),
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            // Reversed Z: nearer fragments have greater depth.
-            depth_compare: Some(wgpu::CompareFunction::Greater),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs_main"),
-            compilation_options: Default::default(),
-            targets: &[Some(target_format.into())],
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
+    let create = |front_face, cull_mode| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("forward"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: size_of::<Vertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &Vertex::ATTRIBUTES,
+                    }),
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: size_of::<InstanceRaw>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &InstanceRaw::ATTRIBUTES,
+                    }),
+                ],
+            },
+            primitive: wgpu::PrimitiveState {
+                front_face,
+                cull_mode,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                // Reversed Z: nearer fragments have greater depth.
+                depth_compare: Some(wgpu::CompareFunction::Greater),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(target_format.into())],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    [wgpu::FrontFace::Ccw, wgpu::FrontFace::Cw]
+        .map(|front_face| [Some(wgpu::Face::Back), None].map(|cull| create(front_face, cull)))
 }
 
 fn clear_color(color: Vec3) -> wgpu::Color {

@@ -1,12 +1,17 @@
 use std::{
+    error::Error,
+    path::Path,
     sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
 use glam::Vec2;
+use l2_assets::{LoadError, load_model, load_texture};
 use l2_ecs::World;
-use l2_render::{Acquired, GpuContext, GpuError, Renderer, Scene, WindowSurface, wgpu};
+use l2_render::{
+    Acquired, GpuContext, GpuError, Renderer, Sampling, Scene, TextureHandle, WindowSurface, wgpu,
+};
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
@@ -15,7 +20,10 @@ use winit::{
     window::{CursorGrabMode, Window, WindowId},
 };
 
-use crate::{Input, Time, components};
+use crate::{Input, Model, Time, components};
+
+/// Any error, for games to report why they could not start.
+pub type BoxError = Box<dyn Error + Send + Sync>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -25,6 +33,9 @@ pub enum EngineError {
     CreateWindow(#[from] winit::error::OsError),
     #[error(transparent)]
     Gpu(#[from] GpuError),
+    /// Returned by [`Game::new`].
+    #[error(transparent)]
+    Game(BoxError),
 }
 
 #[derive(Clone, Debug)]
@@ -47,7 +58,7 @@ impl Default for WindowConfig {
 /// times, then `update` once, then `render` once.
 pub trait Game: Sized {
     /// Loads resources and creates the initial state.
-    fn new(engine: &mut Engine) -> Self;
+    fn new(engine: &mut Engine) -> Result<Self, BoxError>;
 
     /// Advances the simulation by [`Time::fixed_delta`]. Put physics and game
     /// rules here so they behave the same at any frame rate.
@@ -58,7 +69,7 @@ pub trait Game: Sized {
 
     /// Sets up the camera and lighting, which otherwise keep their values from
     /// the previous frame. Entities with a [`MeshRenderer`](crate::MeshRenderer)
-    /// are already in `scene.instances`; anything else can be added.
+    /// or [`ModelRenderer`](crate::ModelRenderer) are already in `scene.instances`; anything else can be added.
     fn render(&self, engine: &Engine, scene: &mut Scene);
 }
 
@@ -76,6 +87,26 @@ impl Engine {
     /// Closes the game at the end of this frame.
     pub fn exit(&mut self) {
         self.exit = true;
+    }
+
+    /// Loads a glTF model (`.gltf` or `.glb`) and uploads it. Load each file once
+    /// and share the result between entities.
+    ///
+    /// Relative paths start at the current directory. The game is blocked while
+    /// loading.
+    pub fn load_model(&mut self, path: impl AsRef<Path>) -> Result<Arc<Model>, LoadError> {
+        let data = load_model(path)?;
+        Ok(Arc::new(Model::upload(&data, &mut self.renderer)))
+    }
+
+    /// Loads a PNG or JPEG image and uploads it. See also
+    /// [`load_model`](Self::load_model).
+    pub fn load_texture(
+        &mut self,
+        path: impl AsRef<Path>,
+        sampling: Sampling,
+    ) -> Result<TextureHandle, LoadError> {
+        Ok(self.renderer.add_texture(&load_texture(path, sampling)?))
     }
 
     /// Hides the cursor and keeps it in the window, for mouse look.
@@ -203,7 +234,7 @@ impl<G: Game> Running<G> {
             window,
             exit: false,
         };
-        let game = G::new(&mut engine);
+        let game = G::new(&mut engine).map_err(EngineError::Game)?;
         engine.window.request_redraw();
 
         Ok(Self {
@@ -241,7 +272,7 @@ impl<G: Game> Running<G> {
             Acquired::Frame { texture, view } => {
                 self.scene.instances.clear();
                 let alpha = self.engine.time.alpha();
-                components::draw_meshes(&self.engine.world, alpha, &mut self.scene);
+                components::draw_entities(&self.engine.world, alpha, &mut self.scene);
                 self.game.render(&self.engine, &mut self.scene);
                 self.engine
                     .renderer

@@ -1,6 +1,6 @@
 use glam::{Mat4, Vec3};
 
-use crate::{Camera, MeshHandle};
+use crate::{Camera, MaterialHandle, MeshHandle};
 
 /// A light infinitely far away, such as the sun.
 #[derive(Clone, Copy, Debug)]
@@ -14,8 +14,8 @@ pub struct DirectionalLight {
 #[derive(Clone, Copy, Debug)]
 pub struct MeshInstance {
     pub mesh: MeshHandle,
+    pub material: MaterialHandle,
     pub transform: Mat4,
-    pub color: Vec3,
 }
 
 /// Everything the renderer needs to draw one frame.
@@ -44,11 +44,11 @@ impl Default for Scene {
 }
 
 impl Scene {
-    pub fn draw(&mut self, mesh: MeshHandle, transform: Mat4, color: Vec3) {
+    pub fn draw(&mut self, mesh: MeshHandle, material: MaterialHandle, transform: Mat4) {
         self.instances.push(MeshInstance {
             mesh,
+            material,
             transform,
-            color,
         });
     }
 }

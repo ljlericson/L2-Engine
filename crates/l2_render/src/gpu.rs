@@ -58,6 +58,11 @@ impl GpuContext {
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("l2 device"),
+                required_limits: wgpu::Limits {
+                    // Allow textures as large as the hardware can handle.
+                    max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d,
+                    ..Default::default()
+                },
                 ..Default::default()
             }))?;
 

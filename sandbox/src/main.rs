@@ -3,24 +3,47 @@
 mod fly_camera;
 mod systems;
 
+use std::{path::PathBuf, process::ExitCode, sync::Arc};
+
 use fly_camera::FlyCamera;
 use l2_engine::{
-    Engine, EngineError, Game, KeyCode, MeshRenderer, PreviousTransform, Transform, WindowConfig,
-    math::{Quat, Vec2, Vec3},
-    render::{MeshData, MeshHandle, Scene},
+    BoxError, Engine, Game, KeyCode, MeshRenderer, Model, ModelRenderer, PreviousTransform,
+    Transform, WindowConfig,
+    assets::{ModelData, load_model},
+    math::{Mat4, Quat, Vec2, Vec3},
+    render::{Material, MeshData, Sampling, Scene},
 };
 use systems::{Lifetime, Spin, Velocity};
 
 /// Meters per second.
 const THROW_SPEED: f32 = 12.0;
 
+const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets");
+
 struct Sandbox {
     camera: FlyCamera,
-    cube: MeshHandle,
+    crate_model: Arc<Model>,
 }
 
 impl Game for Sandbox {
-    fn new(engine: &mut Engine) -> Self {
+    fn new(engine: &mut Engine) -> Result<Self, BoxError> {
+        let crate_path = PathBuf::from(ASSETS).join("crate.glb");
+        let crate_model = engine.load_model(&crate_path)?;
+
+        // Show the model named on the command line, or else a crate.
+        let shown_path = std::env::args_os().nth(1).map_or(crate_path, PathBuf::from);
+        let mut shown = load_model(shown_path)?;
+        fit(&mut shown, 2.0);
+        let shown = Arc::new(Model::upload(&shown, &mut engine.renderer));
+
+        let ground_texture =
+            engine.load_texture(format!("{ASSETS}/ground.png"), Sampling::default())?;
+        let ground_material = engine
+            .renderer
+            .add_material(&Material::textured(ground_texture));
+        let blue = engine
+            .renderer
+            .add_material(&Material::colored(Vec3::new(0.1, 0.35, 0.7)));
         let cube = engine.renderer.add_mesh(&MeshData::cube(1.0));
         let ground = engine
             .renderer
@@ -31,19 +54,16 @@ impl Game for Sandbox {
             Transform::default(),
             MeshRenderer {
                 mesh: ground,
-                color: Vec3::splat(0.25),
+                material: ground_material,
             },
         ));
 
-        let center = Transform::from_translation(Vec3::Y * 1.5);
+        let center = Transform::from_translation(Vec3::Y * 1.2);
         world.spawn((
             center,
             PreviousTransform(center),
-            Spin(Vec3::new(0.7, 1.0, 0.0)),
-            MeshRenderer {
-                mesh: cube,
-                color: Vec3::new(0.9, 0.25, 0.1),
-            },
+            Spin(Vec3::Y * 0.5),
+            ModelRenderer(shown),
         ));
 
         for i in 0..8 {
@@ -57,15 +77,15 @@ impl Game for Sandbox {
                 },
                 MeshRenderer {
                     mesh: cube,
-                    color: Vec3::new(0.1, 0.35, 0.7),
+                    material: blue,
                 },
             ));
         }
 
-        Self {
+        Ok(Self {
             camera: FlyCamera::looking_at(Vec3::new(5.0, 4.0, 8.0), Vec3::Y * 0.5),
-            cube,
-        }
+            crate_model,
+        })
     }
 
     fn fixed_update(&mut self, engine: &mut Engine) {
@@ -81,7 +101,7 @@ impl Game for Sandbox {
         }
         self.camera.update(engine);
         if engine.input.key_just_pressed(KeyCode::Space) {
-            self.throw_cube(engine);
+            self.throw_crate(engine);
         }
     }
 
@@ -91,7 +111,7 @@ impl Game for Sandbox {
 }
 
 impl Sandbox {
-    fn throw_cube(&self, engine: &mut Engine) {
+    fn throw_crate(&self, engine: &mut Engine) {
         let forward = self.camera.forward();
         let start = Transform {
             translation: self.camera.position() + forward,
@@ -104,20 +124,33 @@ impl Sandbox {
             Velocity(forward * THROW_SPEED),
             Spin(Vec3::new(3.0, 5.0, 0.0)),
             Lifetime(5.0),
-            MeshRenderer {
-                mesh: self.cube,
-                color: Vec3::new(0.9, 0.7, 0.1),
-            },
+            ModelRenderer(self.crate_model.clone()),
         ));
     }
 }
 
-fn main() -> Result<(), EngineError> {
+/// Centers a model on the origin and scales it to a given size.
+fn fit(model: &mut ModelData, size: f32) {
+    if let Some(bounds) = model.bounds() {
+        let scale = size / bounds.size().max_element().max(f32::MIN_POSITIVE);
+        let scale = Mat4::from_scale(Vec3::splat(scale));
+        model.transform(scale * Mat4::from_translation(-bounds.center()));
+    }
+}
+
+fn main() -> ExitCode {
     let filter = env_logger::Env::default().default_filter_or("warn,l2_engine=info,l2_render=info");
     env_logger::Builder::from_env(filter).init();
 
-    l2_engine::run::<Sandbox>(WindowConfig {
+    let config = WindowConfig {
         title: "L2-Engine sandbox".into(),
         ..Default::default()
-    })
+    };
+    match l2_engine::run::<Sandbox>(config) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }

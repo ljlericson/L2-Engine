@@ -781,10 +781,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
+name = "l2_ecs"
+version = "0.1.0"
+
+[[package]]
 name = "l2_engine"
 version = "0.1.0"
 dependencies = [
  "glam",
+ "l2_ecs",
  "l2_render",
  "log",
  "thiserror 2.0.27",

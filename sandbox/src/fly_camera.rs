@@ -62,6 +62,14 @@ impl FlyCamera {
         self.position += direction.normalize_or_zero() * speed * engine.time.delta();
     }
 
+    pub fn position(&self) -> Vec3 {
+        self.position
+    }
+
+    pub fn forward(&self) -> Vec3 {
+        self.rotation() * Vec3::NEG_Z
+    }
+
     pub fn camera(&self) -> Camera {
         Camera {
             position: self.position,

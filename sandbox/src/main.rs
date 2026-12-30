@@ -1,41 +1,78 @@
 //! A small scene for trying out engine features.
 
 mod fly_camera;
+mod systems;
 
 use fly_camera::FlyCamera;
 use l2_engine::{
-    Engine, EngineError, Game, KeyCode, WindowConfig,
-    math::{Mat4, Quat, Vec2, Vec3},
+    Engine, EngineError, Game, KeyCode, MeshRenderer, PreviousTransform, Transform, WindowConfig,
+    math::{Quat, Vec2, Vec3},
     render::{MeshData, MeshHandle, Scene},
 };
+use systems::{Lifetime, Spin, Velocity};
 
-/// Radians per second.
-const SPIN_SPEED: f32 = 1.0;
+/// Meters per second.
+const THROW_SPEED: f32 = 12.0;
 
 struct Sandbox {
     camera: FlyCamera,
     cube: MeshHandle,
-    ground: MeshHandle,
-    angle: f32,
-    previous_angle: f32,
 }
 
 impl Game for Sandbox {
     fn new(engine: &mut Engine) -> Self {
+        let cube = engine.renderer.add_mesh(&MeshData::cube(1.0));
+        let ground = engine
+            .renderer
+            .add_mesh(&MeshData::plane(Vec2::splat(20.0)));
+        let world = &mut engine.world;
+
+        world.spawn((
+            Transform::default(),
+            MeshRenderer {
+                mesh: ground,
+                color: Vec3::splat(0.25),
+            },
+        ));
+
+        let center = Transform::from_translation(Vec3::Y * 1.5);
+        world.spawn((
+            center,
+            PreviousTransform(center),
+            Spin(Vec3::new(0.7, 1.0, 0.0)),
+            MeshRenderer {
+                mesh: cube,
+                color: Vec3::new(0.9, 0.25, 0.1),
+            },
+        ));
+
+        for i in 0..8 {
+            let around = i as f32 / 8.0 * std::f32::consts::TAU;
+            let height = 0.5 + 0.25 * i as f32;
+            world.spawn((
+                Transform {
+                    translation: Vec3::new(around.cos() * 4.0, height / 2.0, around.sin() * 4.0),
+                    rotation: Quat::from_rotation_y(-around),
+                    scale: Vec3::new(0.8, height, 0.8),
+                },
+                MeshRenderer {
+                    mesh: cube,
+                    color: Vec3::new(0.1, 0.35, 0.7),
+                },
+            ));
+        }
+
         Self {
             camera: FlyCamera::looking_at(Vec3::new(5.0, 4.0, 8.0), Vec3::Y * 0.5),
-            cube: engine.renderer.add_mesh(&MeshData::cube(1.0)),
-            ground: engine
-                .renderer
-                .add_mesh(&MeshData::plane(Vec2::splat(20.0))),
-            angle: 0.0,
-            previous_angle: 0.0,
+            cube,
         }
     }
 
     fn fixed_update(&mut self, engine: &mut Engine) {
-        self.previous_angle = self.angle;
-        self.angle += SPIN_SPEED * engine.time.fixed_delta();
+        let dt = engine.time.fixed_delta();
+        systems::spin(&engine.world, dt);
+        systems::fall_and_bounce(&engine.world, dt);
+        systems::expire(&mut engine.world, dt);
     }
 
     fn update(&mut self, engine: &mut Engine) {
@@ -43,39 +80,35 @@ impl Game for Sandbox {
             engine.exit();
         }
         self.camera.update(engine);
+        if engine.input.key_just_pressed(KeyCode::Space) {
+            self.throw_cube(engine);
+        }
     }
 
-    fn render(&self, engine: &Engine, scene: &mut Scene) {
+    fn render(&self, _engine: &Engine, scene: &mut Scene) {
         scene.camera = self.camera.camera();
+    }
+}
 
-        scene.draw(self.ground, Mat4::IDENTITY, Vec3::splat(0.25));
-
-        // Blend between the last two simulation steps to hide the fixed rate.
-        let alpha = engine.time.alpha();
-        let angle = self.previous_angle + (self.angle - self.previous_angle) * alpha;
-        scene.draw(
-            self.cube,
-            Mat4::from_rotation_translation(
-                Quat::from_rotation_y(angle) * Quat::from_rotation_x(angle * 0.7),
-                Vec3::Y * 1.5,
-            ),
-            Vec3::new(0.9, 0.25, 0.1),
-        );
-
-        for i in 0..8 {
-            let around = i as f32 / 8.0 * std::f32::consts::TAU;
-            let height = 0.5 + 0.25 * i as f32;
-            let position = Vec3::new(around.cos() * 4.0, height / 2.0, around.sin() * 4.0);
-            scene.draw(
-                self.cube,
-                Mat4::from_scale_rotation_translation(
-                    Vec3::new(0.8, height, 0.8),
-                    Quat::from_rotation_y(-around),
-                    position,
-                ),
-                Vec3::new(0.1, 0.35, 0.7),
-            );
-        }
+impl Sandbox {
+    fn throw_cube(&self, engine: &mut Engine) {
+        let forward = self.camera.forward();
+        let start = Transform {
+            translation: self.camera.position() + forward,
+            scale: Vec3::splat(0.4),
+            ..Default::default()
+        };
+        engine.world.spawn((
+            start,
+            PreviousTransform(start),
+            Velocity(forward * THROW_SPEED),
+            Spin(Vec3::new(3.0, 5.0, 0.0)),
+            Lifetime(5.0),
+            MeshRenderer {
+                mesh: self.cube,
+                color: Vec3::new(0.9, 0.7, 0.1),
+            },
+        ));
     }
 }
 

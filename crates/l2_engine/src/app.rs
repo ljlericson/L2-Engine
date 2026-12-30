@@ -5,6 +5,7 @@ use std::{
 };
 
 use glam::Vec2;
+use l2_ecs::World;
 use l2_render::{Acquired, GpuContext, GpuError, Renderer, Scene, WindowSurface, wgpu};
 use winit::{
     application::ApplicationHandler,
@@ -14,7 +15,7 @@ use winit::{
     window::{CursorGrabMode, Window, WindowId},
 };
 
-use crate::{Input, Time};
+use crate::{Input, Time, components};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -55,13 +56,15 @@ pub trait Game: Sized {
     /// Runs once per frame. Read input and move the camera here.
     fn update(&mut self, _engine: &mut Engine) {}
 
-    /// Describes the frame. `scene.instances` starts empty every frame; the
-    /// camera and lighting keep their values from the previous one.
+    /// Sets up the camera and lighting, which otherwise keep their values from
+    /// the previous frame. Entities with a [`MeshRenderer`](crate::MeshRenderer)
+    /// are already in `scene.instances`; anything else can be added.
     fn render(&self, engine: &Engine, scene: &mut Scene);
 }
 
 /// The engine services available to a game.
 pub struct Engine {
+    pub world: World,
     pub input: Input,
     pub time: Time,
     pub renderer: Renderer,
@@ -193,6 +196,7 @@ impl<G: Game> Running<G> {
             GpuContext::for_window(instance, window.clone(), window.inner_size().into())?;
 
         let mut engine = Engine {
+            world: World::new(),
             input: Input::default(),
             time: Time::new(),
             renderer: Renderer::new(&gpu, surface.format()),
@@ -218,6 +222,7 @@ impl<G: Game> Running<G> {
         self.last_frame = now;
 
         for _ in 0..steps {
+            components::store_previous_transforms(&self.engine.world);
             self.game.fixed_update(&mut self.engine);
         }
         self.game.update(&mut self.engine);
@@ -235,6 +240,8 @@ impl<G: Game> Running<G> {
         match surface.acquire(&self.gpu) {
             Acquired::Frame { texture, view } => {
                 self.scene.instances.clear();
+                let alpha = self.engine.time.alpha();
+                components::draw_meshes(&self.engine.world, alpha, &mut self.scene);
                 self.game.render(&self.engine, &mut self.scene);
                 self.engine
                     .renderer

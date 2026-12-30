@@ -2,6 +2,11 @@
 
 @group(1) @binding(0) var<storage, read> particles: array<Particle>;
 @group(1) @binding(1) var depth_texture: texture_depth_multisampled_2d;
+// The depth of the first glass in each pixel.
+@group(1) @binding(2) var glass_texture: texture_depth_multisampled_2d;
+
+// 0: draw everything, 1: only what is behind glass, 2: only what is not.
+override SIDE: u32 = 0;
 
 struct ParticleOutput {
     @builtin(position) clip_position: vec4f,
@@ -95,10 +100,11 @@ fn vs_particle(
             let toward = frame.to_sun.xyz;
             let visibility = cloud_visibility(particle.position)
                 * sun_visibility(particle.position, toward, vec2f(f32(index), 0.0));
+            let tint = sun_tint(particle.position, toward, vec2f(f32(index), 0.0));
             // Smoke scatters more light forward than to the sides.
             let facing = dot(normalize(offset), toward);
             let phase = 0.22 + 0.5 * pow(saturate(0.5 + 0.5 * facing), 6.0);
-            out.sunlight = frame.sun_color.rgb * visibility * phase;
+            out.sunlight = frame.sun_color.rgb * tint * visibility * phase;
         }
     }
     return out;
@@ -132,6 +138,13 @@ fn fs_particle(in: ParticleOutput) -> @location(0) vec4f {
     let depth = textureLoad(depth_texture, vec2i(in.clip_position.xy), 0);
     let gap = frame.camera_forward.w / max(depth, 1e-7) - distance;
     let r = length(in.uv);
+    if SIDE != 0 {
+        let glass = textureLoad(glass_texture, vec2i(in.clip_position.xy), 0);
+        let is_behind = distance * glass > frame.camera_forward.w;
+        if is_behind != (SIDE == 1) {
+            discard;
+        }
+    }
 
     if in.look == PUFF {
         let offset = vec2f(seed * 91.0, seed * 47.0);

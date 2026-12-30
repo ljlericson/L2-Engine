@@ -61,7 +61,7 @@ impl LightViews {
 
 /// All the views of a frame.
 pub(crate) struct Views<'a> {
-    pub camera: ViewVolume,
+    pub camera: &'a ViewVolume,
     /// `None` if the sun does not shine.
     pub cascades: Option<&'a Cascades>,
     pub lights: &'a [LightViews],
@@ -122,7 +122,7 @@ mod tests {
         let cascades = Cascades::new(&camera, 1.0, to_sun, 30.0, std::iter::empty());
         let lights = [LightViews::new(&light)];
         let views = Views {
-            camera: ViewVolume::of_camera(&camera, 1.0),
+            camera: &ViewVolume::of_camera(&camera, 1.0),
             cascades: Some(&cascades),
             lights: &lights,
         };

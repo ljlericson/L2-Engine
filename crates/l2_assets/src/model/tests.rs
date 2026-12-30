@@ -178,6 +178,30 @@ fn reads_materials_and_embedded_images() {
 }
 
 #[test]
+fn reads_transparent_materials() {
+    let model = load_modified("\"MASK\"", "\"BLEND\"").unwrap();
+    let material = &model.materials[model.parts[0].material];
+    assert!(material.blend);
+    assert_eq!((material.alpha_cutoff, material.transmission), (None, 0.0));
+
+    let glass = r#""KHR_materials_transmission": {"transmissionFactor": 0.9},
+        "KHR_materials_ior": {"ior": 1.33},
+        "KHR_materials_volume": {
+            "thicknessFactor": 0.2, "attenuationDistance": 0.1, "attenuationColor": [1, 0.5, 0]
+        },
+        "KHR_materials_emissive_strength""#;
+    let extension = "\"extensions\": {\"KHR_materials_emissive_strength\"";
+    let model = load_modified(extension, &format!("\"extensions\": {{{glass}")).unwrap();
+    let material = &model.materials[model.parts[0].material];
+    assert!(!material.blend);
+    assert_eq!((material.transmission, material.thickness), (0.9, 0.2));
+    assert_eq!(material.refractive_index, 1.33);
+    // Twice the distance after which half of the green light is left.
+    let expected = Vec4::new(1.0, 0.125, 0.0, 1.0);
+    assert!(material.base_color.abs_diff_eq(expected, 1e-6));
+}
+
+#[test]
 fn meshes_without_a_material_get_the_default() {
     let model =
         load_modified("\"indices\": 2,\n        \"material\": 0", "\"indices\": 2").unwrap();

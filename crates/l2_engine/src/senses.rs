@@ -121,6 +121,27 @@ mod tests {
     }
 
     #[test]
+    fn people_see_through_glass_but_not_past_what_is_behind_it() {
+        let mut world = World::new();
+        let pane = Transform::from_translation(Vec3::Z * 2.0);
+        let glass = Collider {
+            see_through: true,
+            ..Collider::cuboid(Vec3::new(4.0, 4.0, 0.01))
+        };
+        let pane = world.spawn((pane, glass));
+        let mut physics = Physics::new();
+        physics.step(&mut world, 1.0 / 60.0);
+        assert!(physics.is_clear(Vec3::ZERO, Vec3::Z * 4.0));
+        // It is still solid.
+        assert!(physics.raycast(Vec3::ZERO, Vec3::Z, 4.0).is_some());
+
+        // Someone closes the curtain.
+        world.get_mut::<Collider>(pane).unwrap().see_through = false;
+        physics.step(&mut world, 1.0 / 60.0);
+        assert!(!physics.is_clear(Vec3::ZERO, Vec3::Z * 4.0));
+    }
+
+    #[test]
     fn walls_muffle_noises_that_last_for_one_step() {
         let physics = physics_with_wall();
         let mut noises = Noises::default();

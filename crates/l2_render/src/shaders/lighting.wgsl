@@ -55,7 +55,10 @@ fn direct_light(surface: Surface, position: vec3f, normal: vec3f, pixel: vec2f) 
     if frame.sun_color.w > 0.0 && dot(surface.normal, to_sun) > 0.0 && dot(normal, to_sun) > 0.0 {
         let visibility = cloud_visibility(position)
             * sun_visibility(position, normal, pixel);
-        light += frame.sun_color.rgb * visibility * reflected_light(surface, to_sun, to_sun, 0.0);
+        if visibility > 0.0 {
+            light += frame.sun_color.rgb * visibility * sun_tint(position, normal, pixel)
+                * reflected_light(surface, to_sun, to_sun, 0.0);
+        }
     }
 
     for (var i = 0u; i < lights.count.x; i++) {

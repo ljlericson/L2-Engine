@@ -18,12 +18,14 @@ use l2_engine::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{ASSETS, health::Health, random::Random, systems::Lifetime};
+use crate::{ASSETS, glass::Glass, health::Health, random::Random, systems::Lifetime};
 
 /// In kg·m/s. A real bullet has about 3, and nobody would even notice the push. In films,
 /// people fly through windows.
 const PUSH_PERSON: f32 = 34.0;
 const PUSH_THING: f32 = 9.0;
+/// In m/s, for pieces of glass.
+const PUSH_GLASS: f32 = 3.5;
 /// After this many, the oldest marks disappear.
 const MOST_MARKS: usize = 250;
 
@@ -34,6 +36,7 @@ pub enum Surface {
     Stone,
     Wood,
     Metal,
+    Glass,
 }
 impl Component for Surface {}
 
@@ -55,6 +58,8 @@ struct Hole {
 }
 
 pub struct Bullets {
+    pub glass: Glass,
+    /// For stone, wood and metal.
     holes: [Hole; 3],
     wound: Hole,
     marks: VecDeque<Entity>,
@@ -62,6 +67,7 @@ pub struct Bullets {
 
 impl Bullets {
     pub fn new(engine: &mut Engine) -> Result<Self, BoxError> {
+        let glass = Glass::new(engine)?;
         let mut hole = |picture: &str, sound: &str| -> Result<Hole, BoxError> {
             let picture = format!("{ASSETS}/marks/{picture}.png");
             let sampling = Sampling::default();
@@ -71,6 +77,7 @@ impl Bullets {
             })
         };
         Ok(Self {
+            glass,
             holes: [
                 hole("hole_stone", "hit_stone")?,
                 hole("hole_wood", "hit_wood")?,
@@ -81,7 +88,7 @@ impl Bullets {
         })
     }
 
-    /// Fires a bullet that goes through people, but not through `shooter`.
+    /// Fires a bullet that goes through people and panes of glass, but not through `shooter`.
     pub fn fire(
         &mut self,
         engine: &mut Engine,
@@ -91,7 +98,8 @@ impl Bullets {
         random: &mut Random,
     ) {
         let mut passed: Vec<_> = shooter.into_iter().collect();
-        for power in [1.0, 0.6, 0.35] {
+        let mut powers = [1.0, 0.6, 0.35].into_iter().peekable();
+        while let Some(&power) = powers.peek() {
             let physics = &engine.physics;
             let hit = physics.raycast_where(origin, direction, 300.0, |e| !passed.contains(&e));
             let Some(hit) = hit else {
@@ -99,6 +107,12 @@ impl Bullets {
             };
             if self.hurt(engine, &hit, direction, power, random) {
                 return;
+            }
+            let push = direction * PUSH_GLASS;
+            if self.glass.shatter(engine, hit.entity, hit.point, push) {
+                // Glass hardly slows it down.
+                passed.push(hit.entity);
+                continue;
             }
             match hit.body_part {
                 Some(part) => self.hit_person(engine, &hit, part, direction, power, random),
@@ -108,6 +122,7 @@ impl Bullets {
                 }
             }
             passed.push(hit.entity);
+            powers.next();
         }
     }
 
@@ -227,8 +242,9 @@ impl Bullets {
         let push = direction * PUSH_THING * power;
         engine.physics.apply_impulse_at(hit.entity, push, hit.point);
         let surface = surface(&engine.world, hit.entity);
-        let hole = &self.holes[surface as usize];
-        play(engine, &hole.sound, 0.55, hit.point, random);
+        let hole = self.holes.get(surface as usize);
+        let sound = hole.map_or(&self.glass.landing, |hole| &hole.sound);
+        play(engine, sound, 0.55, hit.point, random);
 
         let position = hit.point + hit.normal * 0.01;
         let bounced = direction - 2.0 * direction.dot(hit.normal) * hit.normal;
@@ -312,12 +328,21 @@ impl Bullets {
                     ..dust
                 });
             }
+            Surface::Glass => effects.particles(ParticleBurst {
+                count: 24,
+                size: (0.0035, 0.0035),
+                color: Vec4::new(0.75, 0.85, 0.82, 0.7),
+                ..chunks
+            }),
         }
+        let Some(hole) = hole else {
+            return;
+        };
 
         let (size, roughness) = match surface {
             Surface::Stone => (0.075, 0.95),
             Surface::Wood => (0.05, 0.9),
-            Surface::Metal => (0.034, 0.45),
+            Surface::Metal | Surface::Glass => (0.034, 0.45),
         };
         let texture = hole.texture;
         let mark = self.mark(

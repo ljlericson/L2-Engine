@@ -1382,6 +1382,13 @@ fn crowded_scene(harness: &mut Harness, angle: f32) -> Scene {
         })
     });
 
+    let panes = [Vec3::new(0.3, 0.9, 0.4), Vec3::new(0.9, 0.2, 0.7)].map(|color| {
+        renderer.add_material(&Material {
+            thickness: color.x,
+            ..Material::glass(color)
+        })
+    });
+
     let mut scene = floor_scene(harness);
     scene.camera.position = Vec3::Y * 2.0;
     scene.camera.rotation = Quat::from_rotation_y(angle) * Quat::from_rotation_x(-0.2);
@@ -1413,6 +1420,11 @@ fn crowded_scene(harness: &mut Harness, angle: f32) -> Scene {
             _ => scene.draw(cube, material, place),
         }
     }
+    for i in 0..12 {
+        let (sin, cos) = (i as f32 * 2.0).sin_cos();
+        let place = Mat4::from_translation(Vec3::new(cos * 4.0, 2.5, sin * 4.0));
+        scene.draw(cube, panes[i % 2], place);
+    }
     for x in [-6.0, 6.0] {
         let light = PointLight {
             color: Vec3::new(3.0, 6.0, 9.0),
@@ -1438,8 +1450,8 @@ fn leaving_out_what_is_not_visible_does_not_change_the_picture() {
             assert_eq!(a(x, y), b(x, y), "at {x}, {y} for the angle {angle}");
         }
         let [a, b] = [&with, &without].map(|harness| harness.renderer.stats());
-        assert_eq!((a.objects, b.objects), (151, 151));
-        assert_eq!((b.in_view, b.only_shadows), (151, 0));
+        assert_eq!((a.objects, b.objects), (163, 163));
+        assert_eq!((b.in_view, b.only_shadows), (163, 0));
         assert!(a.in_view < 60 && a.only_shadows > 0, "{a:?}");
         assert!(a.triangles < b.triangles / 2, "{a:?} {b:?}");
     }
@@ -1495,4 +1507,289 @@ fn the_gpu_reports_how_long_each_part_of_a_frame_took() {
         let total: f32 = frame.iter().map(|(_, time)| time.as_secs_f32()).sum();
         assert!(total > 0.0 && total < 1.0, "{frame:?}");
     }
+}
+
+/// A white wall that gives off light, three meters behind the origin.
+fn bright_wall_scene(harness: &mut Harness) -> Scene {
+    let mut scene = scene();
+    let wall = harness.renderer.add_mesh(&MeshData::cube(20.0));
+    let white = harness.color(Vec3::splat(0.5));
+    scene.draw(wall, white, Mat4::from_translation(Vec3::Z * -13.0));
+    scene
+}
+
+/// A thin pane, one meter wide and high, that faces the camera.
+fn pane(position: Vec3) -> Mat4 {
+    Mat4::from_translation(position) * Mat4::from_scale(Vec3::new(1.0, 1.0, 0.01))
+}
+
+fn assert_close(actual: [u8; 3], expected: [f32; 3], tolerance: f32) {
+    let actual = actual.map(linear);
+    let mut pairs = actual.iter().zip(expected);
+    let close = pairs.all(|(a, b)| (a - b).abs() < tolerance);
+    assert!(close, "{actual:?} instead of {expected:?}");
+}
+
+#[test]
+fn blended_materials_cover_what_is_behind_them_according_to_alpha() {
+    let mut harness = Harness::new();
+    let mut scene = bright_wall_scene(&mut harness);
+    let cube = harness.renderer.add_mesh(&MeshData::cube(1.0));
+    let mut layer = |emissive, alpha: f32| {
+        harness.renderer.add_material(&Material {
+            base_color: Vec3::ZERO.extend(alpha),
+            refractive_index: 1.0,
+            blend: true,
+            ..glowing(emissive, None)
+        })
+    };
+    let (red, green) = (layer(Vec3::X, 0.5), layer(Vec3::Y, 0.25));
+    let none = layer(Vec3::ONE, 0.0);
+    // The nearest first, which is the wrong order to draw them in.
+    scene.draw(cube, none, pane(Vec3::Z * 2.0));
+    scene.draw(cube, green, pane(Vec3::Z));
+    scene.draw(cube, red, pane(Vec3::ZERO));
+    let pixel = harness.render(&scene);
+    assert_close(pixel(2, 2), [0.5; 3], 0.01);
+    assert_close(
+        pixel(CENTER, CENTER),
+        [0.75 * 0.75, 0.75 * 0.25 + 0.25, 0.75 * 0.25],
+        0.02,
+    );
+}
+
+#[test]
+fn clear_glass_tints_what_is_behind_it_however_many_panes_there_are() {
+    let mut harness = Harness::new();
+    let cube = harness.renderer.add_mesh(&MeshData::cube(1.0));
+    let tint = Vec3::new(0.9, 0.5, 0.2);
+    let glass = harness.renderer.add_material(&Material::glass(tint));
+    for count in [1, 2, 10] {
+        let mut scene = bright_wall_scene(&mut harness);
+        for i in 0..count {
+            scene.draw(cube, glass, pane(Vec3::Z * 0.2 * i as f32));
+        }
+        // 4 % are reflected, and there is nothing but darkness to reflect.
+        let expected = (tint * 0.96).powf(count as f32) * 0.5;
+        let pixel = harness.render(&scene);
+        assert_close(pixel(CENTER, CENTER), expected.to_array(), 0.012);
+        assert_close(pixel(2, 2), [0.5; 3], 0.01);
+        assert_eq!(harness.renderer.stats().in_view, count + 1);
+    }
+}
+
+#[test]
+fn glass_reflects_the_sky_and_shows_both_sides_of_a_box() {
+    let mut harness = Harness::new();
+    let cube = harness.renderer.add_mesh(&MeshData::cube(1.0));
+    let [glass, both] = [false, true].map(|double_sided| {
+        harness.renderer.add_material(&Material {
+            double_sided,
+            ..Material::glass(Vec3::ONE)
+        })
+    });
+    let mut scene = scene();
+    scene.sky = Sky::Uniform(Vec3::ONE);
+    scene.draw(cube, glass, Mat4::IDENTITY);
+    // What is reflected is missing from what comes through: it is invisible.
+    let pixel = harness.render(&scene);
+    assert_close(pixel(CENTER, CENTER), [1.0; 3], 0.01);
+
+    // Reflects nothing itself.
+    let black = harness.renderer.add_material(&Material {
+        metallic: 1.0,
+        ..Material::colored(Vec3::ZERO)
+    });
+    scene.draw(cube, black, Mat4::from_translation(Vec3::Z * -2.0));
+    let one = linear(harness.render(&scene)(CENTER, CENTER)[0]);
+    scene.instances[0].material = both;
+    let two = linear(harness.render(&scene)(CENTER, CENTER)[0]);
+    assert!((one - 0.04).abs() < 0.01, "{one}");
+    assert!((two - 0.04 * 1.96).abs() < 0.015, "{two}");
+}
+
+#[test]
+fn thick_glass_shifts_and_rough_glass_blurs_what_is_behind_it() {
+    let mut harness = Harness::new();
+    let cube = harness.renderer.add_mesh(&MeshData::cube(1.0));
+    let glow = harness.color(Vec3::ONE);
+    let mut look = |material: Material, turn: f32, gap: f32| {
+        let glass = harness.renderer.add_material(&material);
+        let mut scene = scene();
+        // The right half is bright.
+        let half = Mat4::from_translation(Vec3::new(10.0, 0.0, -0.1 - gap))
+            * Mat4::from_scale(Vec3::new(20.0, 20.0, 0.1));
+        scene.draw(cube, glow, half);
+        let place = Mat4::from_rotation_y(turn) * Mat4::from_scale(Vec3::new(4.0, 4.0, 0.01));
+        scene.draw(cube, glass, place);
+        let pixel = harness.render(&scene);
+        let row: Vec<_> = (16..48).map(|x| linear(pixel(x, CENTER)[0])).collect();
+        row
+    };
+    let bright = |row: &[f32]| row.iter().filter(|value| **value > 0.4).count();
+    let soft = |row: &[f32]| {
+        let between = |value: &&f32| (0.05..0.85).contains(*value);
+        row.iter().filter(between).count()
+    };
+    let clear = Material::glass(Vec3::ONE);
+    let sharp = look(clear, 0.6, 0.0);
+    assert_eq!(bright(&sharp), 16);
+    assert!(soft(&sharp) <= 1, "{sharp:?}");
+    // 0.7 m of glass, in units of the mesh.
+    let thick = Material {
+        thickness: 70.0,
+        ..clear
+    };
+    let shifted = bright(&look(thick, 0.6, 0.0)).abs_diff(16);
+    assert!((1..=6).contains(&shifted), "{shifted}");
+    let water = Material {
+        refractive_index: 1.0,
+        ..thick
+    };
+    // This bends nothing.
+    assert_eq!(bright(&look(water, 0.6, 0.0)), 16);
+
+    let frosted = Material {
+        roughness: 0.6,
+        ..clear
+    };
+    let [near, far] = [0.0, 6.0].map(|gap| soft(&look(frosted, 0.0, gap)));
+    assert!(near + 8 < far, "{near} {far}");
+}
+
+#[test]
+fn bending_glass_shows_other_glass_behind_it() {
+    let mut harness = Harness::new();
+    let cube = harness.renderer.add_mesh(&MeshData::cube(1.0));
+    let [red, green] = [Vec3::new(1.0, 0.1, 0.1), Vec3::new(0.1, 1.0, 0.1)].map(|color| {
+        harness.renderer.add_material(&Material {
+            thickness: 1.0,
+            ..Material::glass(color)
+        })
+    });
+    let mut scene = bright_wall_scene(&mut harness);
+    scene.draw(cube, red, pane(Vec3::ZERO));
+    scene.draw(cube, green, pane(Vec3::Z));
+    let expected = 0.5 * 0.1 * 0.96 * 0.96;
+    let pixel = harness.render(&scene);
+    assert_close(
+        pixel(CENTER, CENTER),
+        [expected, expected, expected * 0.1],
+        0.01,
+    );
+}
+
+#[test]
+fn objects_in_front_of_glass_hide_it() {
+    let mut harness = Harness::new();
+    let cube = harness.renderer.add_mesh(&MeshData::cube(1.0));
+    let blue = harness.color(Vec3::Z);
+    for thickness in [0.0, 1.0] {
+        let glass = harness.renderer.add_material(&Material {
+            thickness,
+            ..Material::glass(Vec3::X)
+        });
+        let mut scene = bright_wall_scene(&mut harness);
+        scene.draw(cube, glass, pane(Vec3::ZERO));
+        scene.draw(cube, blue, pane(Vec3::new(0.5, 0.0, 1.0)));
+        let pixel = harness.render(&scene);
+        assert_eq!(pixel(CENTER + 4, CENTER), [0, 0, 255]);
+        assert_close(pixel(CENTER - 4, CENTER), [0.48, 0.0, 0.0], 0.01);
+    }
+}
+
+#[test]
+fn sunlight_takes_on_the_color_of_glass() {
+    let mut harness = Harness::new();
+    let cube = harness.renderer.add_mesh(&MeshData::cube(1.0));
+    let mut scene = floor_scene(&mut harness);
+    scene.sky = Sky::Uniform(Vec3::ZERO);
+    scene.tone_mapping = ToneMapping::None;
+    let open = harness.render(&scene);
+    let open = open(CENTER, CENTER).map(linear);
+    assert!(open[0] > 0.1);
+
+    let mut under = |material: &Material, height: f32| {
+        let material = harness.renderer.add_material(material);
+        let mut scene = floor_scene(&mut harness);
+        scene.sky = Sky::Uniform(Vec3::ZERO);
+        scene.tone_mapping = ToneMapping::None;
+        // Between the sun and the floor in the center of the view, but not in the view.
+        let away = -scene.sun.direction.normalize() * height;
+        let place = Mat4::from_translation(away) * Mat4::from_scale(Vec3::new(3.0, 0.02, 3.0));
+        scene.draw(cube, material, place);
+        let pixel = harness.render(&scene);
+        let color = pixel(CENTER, CENTER).map(linear);
+        [0, 1, 2].map(|i| color[i] / open[i])
+    };
+    let expect = |actual: [f32; 3], expected: [f32; 3]| {
+        let close = (0..3).all(|i| (actual[i] - expected[i]).abs() < 0.05);
+        assert!(close, "{actual:?} instead of {expected:?}");
+    };
+    // The camera looks down from below this.
+    let height = 12.0;
+    let tint = Vec3::new(1.0, 0.5, 0.1);
+    expect(under(&Material::glass(tint), height), [0.95, 0.48, 0.1]);
+    let double_sided = Material {
+        double_sided: true,
+        ..Material::glass(tint)
+    };
+    expect(under(&double_sided, height), [0.91, 0.23, 0.01]);
+    let gauze = Material {
+        base_color: Vec4::new(1.0, 0.0, 0.0, 0.4),
+        blend: true,
+        ..Default::default()
+    };
+    expect(under(&gauze, height), [0.6; 3]);
+    expect(under(&Material::default(), height), [0.0; 3]);
+}
+
+#[test]
+fn only_dark_glass_blocks_the_light_of_lamps() {
+    let mut harness = Harness::new();
+    let cube = harness.renderer.add_mesh(&MeshData::cube(1.0));
+    let mut brightness = |tint: Option<f32>| {
+        let mut scene = dark_floor_scene(&mut harness);
+        let light = PointLight {
+            color: Vec3::splat(4.0),
+            shadows: true,
+            ..Default::default()
+        };
+        scene.add_light(light, Vec3::Y * 2.0);
+        if let Some(tint) = tint {
+            let glass = Material::glass(Vec3::splat(tint));
+            let glass = harness.renderer.add_material(&glass);
+            let place = Mat4::from_translation(Vec3::Y * 1.5);
+            scene.draw(cube, glass, place * Mat4::from_scale(Vec3::splat(0.4)));
+        }
+        // Beside the glass, but in its shadow.
+        linear(harness.render(&scene)(CENTER + 4, CENTER)[0])
+    };
+    let open = brightness(None);
+    assert!(open > 0.01, "{open}");
+    assert!((brightness(Some(0.9)) - open).abs() < 0.01);
+    assert!(brightness(Some(0.1)) < open * 0.2);
+}
+
+#[test]
+fn particles_are_tinted_only_behind_glass() {
+    let mut harness = Harness::new();
+    let cube = harness.renderer.add_mesh(&MeshData::cube(1.0));
+    let glass = harness.renderer.add_material(&Material::glass(Vec3::X));
+    let mut look = |z: f32| {
+        let mut scene = scene();
+        scene.draw(cube, glass, pane(Vec3::ZERO));
+        scene.particles.push(ParticleBurst {
+            position: Vec3::Z * z,
+            glow: Vec3::splat(4.0),
+            size: (0.3, 0.3),
+            ..still(ParticleLook::Flame, 40)
+        });
+        let pixel = harness.render(&scene);
+        pixel(CENTER, CENTER)
+    };
+    let behind = look(-1.0);
+    assert!(behind[0] > 100 && behind[1] < 5, "{behind:?}");
+    let in_front = look(1.0);
+    assert!(in_front[0] > 100 && in_front[1] > 100, "{in_front:?}");
 }

@@ -93,9 +93,9 @@ impl ModelData {
 
 /// Loads a glTF 2.0 model from a `.gltf` or `.glb` file.
 ///
-/// Supports triangle meshes, skeletal animations, and all core material properties
-/// except transparency. Other features are ignored; those that visibly change the
-/// result, such as morph targets, log a warning.
+/// Supports triangle meshes, skeletal animations, and all core material properties, as
+/// well as glass that bends and tints light. Other features are ignored; those that
+/// visibly change the result, such as morph targets, log a warning.
 ///
 /// glTF models face +Z by convention, which is backwards in this engine, where
 /// -Z is forward.
@@ -112,18 +112,25 @@ pub fn load_model(path: impl AsRef<Path>) -> Result<ModelData, LoadError> {
 
 fn warn_about_unsupported_features(document: &Document, path: &Path) {
     let warn = |what: &str| log::warn!("{}: {what}", path.display());
-    let supported = ["KHR_materials_emissive_strength"];
+    let supported = [
+        "KHR_materials_emissive_strength",
+        "KHR_materials_ior",
+        "KHR_materials_transmission",
+        "KHR_materials_volume",
+    ];
     for extension in document
         .extensions_used()
         .filter(|e| !supported.contains(e))
     {
         warn(&format!("extension {extension} is not supported"));
     }
-    if document
-        .materials()
-        .any(|material| material.alpha_mode() == AlphaMode::Blend)
-    {
-        warn("transparency is not supported, using cutouts instead");
+    if document.materials().any(|material| {
+        let transmission = material.transmission();
+        let volume = material.volume();
+        transmission.is_some_and(|glass| glass.transmission_texture().is_some())
+            || volume.is_some_and(|volume| volume.thickness_texture().is_some())
+    }) {
+        warn("textures for transmission and thickness are not supported");
     }
     if document.materials().any(|material| {
         let mut sets = uv_sets(&material);
@@ -280,8 +287,21 @@ impl Textures<'_> {
         let normal = material.normal_texture();
         let occlusion = material.occlusion_texture();
         let emissive = material.emissive_texture().map(|info| info.texture());
+        let transmission = material.transmission();
+        let transmission = transmission.map_or(0.0, |glass| glass.transmission_factor());
+        let mut color = Vec4::from(surface.base_color_factor());
+        let volume = material.volume();
+        let thickness = volume
+            .as_ref()
+            .map_or(0.0, |volume| volume.thickness_factor());
+        if let Some(volume) = volume.filter(|_| transmission > 0.0 && thickness > 0.0) {
+            // Light loses this color on its way through.
+            let left = Vec3::from(volume.attenuation_color());
+            let left = left.powf(thickness / volume.attenuation_distance());
+            color *= left.extend(1.0);
+        }
         Ok(Material {
-            base_color: Vec4::from(surface.base_color_factor()),
+            base_color: color,
             base_color_texture: self.index(base_color, ColorSpace::Srgb)?,
             metallic: surface.metallic_factor(),
             roughness: surface.roughness_factor(),
@@ -297,8 +317,12 @@ impl Textures<'_> {
             alpha_cutoff: match material.alpha_mode() {
                 AlphaMode::Opaque => None,
                 AlphaMode::Mask => Some(material.alpha_cutoff().unwrap_or(0.5)),
-                AlphaMode::Blend => Some(0.5),
+                AlphaMode::Blend => None,
             },
+            blend: material.alpha_mode() == AlphaMode::Blend,
+            transmission,
+            refractive_index: material.ior().unwrap_or(1.5),
+            thickness,
             double_sided: material.double_sided(),
         })
     }

@@ -28,6 +28,19 @@
         "gold 5": (base_color: (1, 0.77, 0.34), metallic: 1, roughness: 0.8),
         "gold 6": (base_color: (1, 0.77, 0.34), metallic: 1, roughness: 1),
 
+        // Light goes through these. Rough glass blurs what is behind it, and thick glass
+        // bends light.
+        "window": (base_color: (0.9, 0.96, 0.93), transmission: 1, roughness: 0),
+        "red glass": (base_color: (0.85, 0.05, 0.04), transmission: 1, roughness: 0),
+        "amber glass": (base_color: (0.95, 0.5, 0.06), transmission: 1, roughness: 0),
+        "green glass": (base_color: (0.08, 0.6, 0.2), transmission: 1, roughness: 0),
+        "blue glass": (base_color: (0.06, 0.2, 0.85), transmission: 1, roughness: 0),
+        "frosted glass": (base_color: (0.9, 0.95, 0.95), transmission: 1, roughness: 0.55),
+        "solid glass 1": (base_color: (0.95, 0.98, 0.97), transmission: 1, roughness: 0, thickness: 0.6),
+        "solid glass 2": (base_color: (0.95, 0.98, 0.97), transmission: 1, roughness: 0.3, thickness: 0.6),
+        "solid glass 3": (base_color: (0.95, 0.98, 0.97), transmission: 1, roughness: 0.6, thickness: 0.6),
+        "solid glass 4": (base_color: (0.9, 0.35, 0.04), transmission: 1, roughness: 0, thickness: 0.6),
+
         // Bright enough to match the light of the balls: its color divided by the
         // area of the ball's outline.
         "red glow": (base_color: (0, 0, 0), emissive: (552.6213, 66.3146, 44.2097)),
@@ -57,6 +70,31 @@
         "concrete": (
             mesh: (shape: Cube(size: 1), material: "concrete"),
             collider: (),
+        ),
+        // Breaks when something hits it hard enough. Stretch it into a thin sheet.
+        "pane": (
+            mesh: (shape: Cube(size: 1), material: "window"),
+            collider: (density: 2500, see_through: true),
+            surface: Glass,
+            pane: (strength: 5),
+        ),
+        // The sun shines through its colors. Fill the lower part with something else.
+        "glass screen": (
+            children: [
+                (prefab: "wood", transform: (translation: (-0.97, 1.05, 0), scale: (0.06, 2.1, 0.08))),
+                (prefab: "wood", transform: (translation: (0, 1.05, 0), scale: (0.06, 2.1, 0.08))),
+                (prefab: "wood", transform: (translation: (0.97, 1.05, 0), scale: (0.06, 2.1, 0.08))),
+                (prefab: "wood", transform: (translation: (0, 0.05, 0), scale: (1.88, 0.1, 0.08))),
+                (prefab: "wood", transform: (translation: (0, 1.0, 0), scale: (1.88, 0.06, 0.07))),
+                (prefab: "wood", transform: (translation: (0, 1.55, 0), scale: (1.88, 0.04, 0.07))),
+                (prefab: "wood", transform: (translation: (0, 2.07, 0), scale: (1.88, 0.06, 0.08))),
+                (prefab: "pane", transform: (translation: (-0.485, 1.28, 0), scale: (0.91, 0.5, 0.008)), mesh: (shape: Cube(size: 1), material: "red glass")),
+                (prefab: "pane", transform: (translation: (0.485, 1.28, 0), scale: (0.91, 0.5, 0.008)), mesh: (shape: Cube(size: 1), material: "green glass")),
+                (prefab: "pane", transform: (translation: (-0.485, 1.805, 0), scale: (0.91, 0.47, 0.008)), mesh: (shape: Cube(size: 1), material: "blue glass")),
+                (prefab: "pane", transform: (translation: (0.485, 1.805, 0), scale: (0.91, 0.47, 0.008)), mesh: (shape: Cube(size: 1), material: "amber glass")),
+                (prefab: "pane", transform: (translation: (-0.485, 0.535, 0), scale: (0.91, 0.87, 0.008)), mesh: (shape: Cube(size: 1), material: "frosted glass")),
+                (prefab: "pane", transform: (translation: (0.485, 0.535, 0), scale: (0.91, 0.87, 0.008))),
+            ],
         ),
         "crate": (
             model: "crate.glb",
@@ -274,6 +312,14 @@
         (prefab: "sample", transform: (translation: (1.35, 0.35, 2.1)), mesh: (shape: Sphere(radius: 0.35), material: "gold 5")),
         (prefab: "sample", transform: (translation: (2.25, 0.35, 2.1)), mesh: (shape: Sphere(radius: 0.35), material: "gold 6")),
 
+        (prefab: "sample", transform: (translation: (-2.25, 0.35, 3.9)), mesh: (shape: Sphere(radius: 0.35), material: "solid glass 1"), surface: Glass),
+        (prefab: "sample", transform: (translation: (-1.35, 0.35, 3.9)), mesh: (shape: Sphere(radius: 0.35), material: "solid glass 2"), surface: Glass),
+        (prefab: "sample", transform: (translation: (-0.45, 0.35, 3.9)), mesh: (shape: Sphere(radius: 0.35), material: "solid glass 3"), surface: Glass),
+        (prefab: "sample", transform: (translation: (0.45, 0.35, 3.9)), mesh: (shape: Sphere(radius: 0.35), material: "solid glass 4"), surface: Glass),
+
+        // Shoot at it, or throw something through it.
+        (prefab: "glass screen", transform: (translation: (5.1, 0, 9), rotation: (0, 12, 0))),
+
         // Everything on the carousel turns with it, because it is in `children`.
         (
             name: "carousel",
@@ -370,6 +416,9 @@
         (prefab: "plaster", transform: (translation: (38.1, 0.575, 7.9), scale: (0.2, 1.15, 1.8))),
         (prefab: "plaster", transform: (translation: (38.1, 2.45, 7.9), scale: (0.2, 0.7, 1.8))),
         (prefab: "plaster", transform: (translation: (38.1, 1.4, 9.4), scale: (0.2, 2.8, 1.2))),
+        (prefab: "wood", transform: (translation: (38.1, 1.625, 7.9), scale: (0.07, 0.95, 0.05))),
+        (prefab: "pane", transform: (translation: (38.1, 1.625, 7.4375), scale: (0.008, 0.95, 0.875))),
+        (prefab: "pane", transform: (translation: (38.1, 1.625, 8.3625), scale: (0.008, 0.95, 0.875))),
         (prefab: "plaster", transform: (translation: (43.9, 1.4, 6.5), scale: (0.2, 2.8, 7))),
         (prefab: "plaster", transform: (translation: (41.0, 1.4, 9.9), scale: (5.6, 2.8, 0.2))),
         (prefab: "plaster", transform: (translation: (39.6, 1.4, 3.1), scale: (2.8, 2.8, 0.2))),

@@ -74,6 +74,8 @@ pub struct Collider {
     pub density: f32,
     /// Detects others without stopping them. See [`Physics::collisions`].
     pub sensor: bool,
+    /// Whether people see through it, like glass. See [`Physics::is_clear`].
+    pub see_through: bool,
 }
 
 impl Component for Collider {}
@@ -87,6 +89,7 @@ impl Collider {
             bounciness: 0.0,
             density: 500.0,
             sensor: false,
+            see_through: false,
         }
     }
 
@@ -399,12 +402,15 @@ impl Physics {
         })
     }
 
-    /// Whether nothing solid is between two points. People do not count.
+    /// Whether one can see from one point to the other. People do not hide anything, nor
+    /// does what is [see-through](Collider::see_through).
     pub fn is_clear(&self, from: Vec3, to: Vec3) -> bool {
         let Some(direction) = (to - from).try_normalize() else {
             return true;
         };
-        let accept = |_, collider: &rapier::Collider| !is_person(collider);
+        let accept = |_, collider: &rapier::Collider| {
+            collider.user_data != SEE_THROUGH && !is_person(collider)
+        };
         let filter = rapier::QueryFilter::new()
             .exclude_sensors()
             .predicate(&accept);
@@ -830,6 +836,9 @@ impl Body {
     }
 }
 
+/// Marks colliders in the physics that do not block the view. People have larger numbers.
+const SEE_THROUGH: u128 = 1;
+
 /// Whether a collider is someone, or a part of someone.
 pub(crate) fn is_person(collider: &rapier::Collider) -> bool {
     is_character(collider) || is_body_part(collider)
@@ -897,6 +906,10 @@ impl Part {
         simulated.set_restitution(collider.bounciness);
         simulated.set_density(collider.density);
         simulated.set_sensor(collider.sensor);
+        simulated.user_data = match collider.see_through {
+            true => SEE_THROUGH,
+            false => 0,
+        };
         // Nothing can push a kinematic body, so by default rapier does not check it
         // against walls. Sensors should still notice it.
         let mut pairs = rapier::ActiveCollisionTypes::default();

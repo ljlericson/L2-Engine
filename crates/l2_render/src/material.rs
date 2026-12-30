@@ -15,7 +15,8 @@ use crate::{ColorSpace, TextureHandle};
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Material<T = TextureHandle> {
-    /// Linear color and alpha. In files, alpha can be left out.
+    /// Linear color and alpha. In files, alpha can be left out. Light that goes
+    /// [through](Self::transmission) the surface takes on this color.
     #[serde(deserialize_with = "color_with_optional_alpha")]
     pub base_color: Vec4,
     pub base_color_texture: Option<T>,
@@ -36,8 +37,25 @@ pub struct Material<T = TextureHandle> {
     pub emissive: Vec3,
     pub emissive_texture: Option<T>,
     /// Leaves holes where alpha is below this value. With `None`, alpha has no
-    /// effect.
+    /// effect, except for [`blend`](Self::blend).
     pub alpha_cutoff: Option<f32>,
+    /// Lets what is behind the surface shine through where alpha is below 1, as if the
+    /// surface was not there. This is for things that thin out, such as gauze and labels
+    /// with soft edges. Glass is still there when it is perfectly clear, and needs
+    /// [`transmission`](Self::transmission) instead.
+    pub blend: bool,
+    /// How much of the light that is not reflected goes through, from 0 to 1 for glass and
+    /// water. If the surface is rough, things behind it are blurred, more so the further
+    /// they are away from it. Metal lets nothing through.
+    pub transmission: f32,
+    /// How much light slows down inside. It is bent more, and reflected more, if this is
+    /// further from 1. Glass and most other things have about 1.5, water has 1.33 and
+    /// diamond 2.4.
+    pub refractive_index: f32,
+    /// How far light travels inside before it comes out again, in the units of the mesh.
+    /// With 0, the surface is a thin sheet, such as a window pane or a soap bubble, and
+    /// nothing behind it appears to be shifted.
+    pub thickness: f32,
     /// Also draw back faces, for thin surfaces such as leaves and cloth.
     pub double_sided: bool,
 }
@@ -57,6 +75,10 @@ impl<T> Default for Material<T> {
             emissive: Vec3::ZERO,
             emissive_texture: None,
             alpha_cutoff: None,
+            blend: false,
+            transmission: 0.0,
+            refractive_index: 1.5,
+            thickness: 0.0,
             double_sided: false,
         }
     }
@@ -74,6 +96,15 @@ impl<T> Material<T> {
         Self {
             base_color_texture: Some(texture),
             ..Default::default()
+        }
+    }
+
+    /// A thin sheet of glass that turns light into this color. White is clear.
+    pub fn glass(color: Vec3) -> Self {
+        Self {
+            transmission: 1.0,
+            roughness: 0.0,
+            ..Self::colored(color)
         }
     }
 
@@ -105,6 +136,10 @@ impl<T> Material<T> {
             emissive: self.emissive,
             emissive_texture: map(self.emissive_texture, ColorSpace::Srgb)?,
             alpha_cutoff: self.alpha_cutoff,
+            blend: self.blend,
+            transmission: self.transmission,
+            refractive_index: self.refractive_index,
+            thickness: self.thickness,
             double_sided: self.double_sided,
         })
     }

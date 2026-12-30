@@ -37,6 +37,8 @@ pub(crate) struct Pipelines {
     pub lighting_layout: wgpu::BindGroupLayout,
     /// Indexed by whether the material has holes.
     pub shadow: [wgpu::RenderPipeline; 2],
+    /// For what can be seen through. Only dark parts have a shadow.
+    pub dark_shadow: wgpu::RenderPipeline,
     /// Indexed by whether the material has holes, whether the transform mirrors
     /// the mesh, and whether the material is double-sided.
     pub depth: [[[wgpu::RenderPipeline; 2]; 2]; 2],
@@ -82,48 +84,44 @@ impl Pipelines {
         );
 
         let create = |desc: MeshPipeline| desc.create(device, &mesh);
-        let faces = |mirrored: bool, double_sided: bool| {
-            let front = if mirrored {
-                wgpu::FrontFace::Cw
-            } else {
-                wgpu::FrontFace::Ccw
-            };
-            (front, (!double_sided).then_some(wgpu::Face::Back))
+        let shadow = |fragment: Option<&str>| {
+            create(MeshPipeline {
+                label: "shadow",
+                layout: &depth_only,
+                vertex: "vs_main",
+                fragment: fragment.map(|entry_point| (entry_point, &[][..])),
+                // Both sides of a surface cast shadows.
+                faces: faces(false, true),
+                depth: Some(depth_state(
+                    shadows::MAP_FORMAT,
+                    wgpu::CompareFunction::Less,
+                    // Steep surfaces need more distance from their own shadow.
+                    wgpu::DepthBiasState {
+                        slope_scale: 1.5,
+                        ..Default::default()
+                    },
+                )),
+                samples: 1,
+            })
         };
         Self {
-            shadow: [false, true].map(|cutout| {
-                create(MeshPipeline {
-                    label: "shadow",
-                    layout: &depth_only,
-                    fragment: cutout.then_some(("fs_cutout", &[])),
-                    // Both sides of a surface cast shadows.
-                    faces: faces(false, true),
-                    depth: depth_state(
-                        shadows::MAP_FORMAT,
-                        wgpu::CompareFunction::Less,
-                        // Steep surfaces need more distance from their own shadow.
-                        wgpu::DepthBiasState {
-                            slope_scale: 1.5,
-                            ..Default::default()
-                        },
-                    ),
-                    samples: 1,
-                })
-            }),
+            shadow: [shadow(None), shadow(Some("fs_cutout"))],
+            dark_shadow: shadow(Some("fs_dark")),
             depth: [false, true].map(|cutout| {
                 [false, true].map(|mirrored| {
                     [false, true].map(|double_sided| {
                         create(MeshPipeline {
                             label: "depth",
                             layout: &depth_only,
+                            vertex: "vs_main",
                             fragment: cutout.then_some(("fs_cutout", &[])),
                             faces: faces(mirrored, double_sided),
                             // Reversed Z: nearer fragments have greater depth.
-                            depth: depth_state(
+                            depth: Some(depth_state(
                                 DEPTH_FORMAT,
                                 wgpu::CompareFunction::Greater,
                                 Default::default(),
-                            ),
+                            )),
                             samples: SAMPLES,
                         })
                     })
@@ -134,17 +132,18 @@ impl Pipelines {
                     create(MeshPipeline {
                         label: "color",
                         layout: &color,
+                        vertex: "vs_main",
                         fragment: Some(("fs_main", &[Some(HDR_FORMAT.into())])),
                         faces: faces(mirrored, double_sided),
                         // The depth pass has already found the visible surfaces.
-                        depth: wgpu::DepthStencilState {
+                        depth: Some(wgpu::DepthStencilState {
                             depth_write_enabled: Some(false),
                             ..depth_state(
                                 DEPTH_FORMAT,
                                 wgpu::CompareFunction::Equal,
                                 Default::default(),
                             )
-                        },
+                        }),
                         samples: SAMPLES,
                     })
                 })
@@ -157,24 +156,38 @@ impl Pipelines {
     }
 }
 
-struct MeshPipeline<'a> {
-    label: &'a str,
-    layout: &'a wgpu::PipelineLayout,
+/// Which faces are in front, and which are left out.
+pub(crate) fn faces(mirrored: bool, double_sided: bool) -> (wgpu::FrontFace, Option<wgpu::Face>) {
+    let front = match mirrored {
+        true => wgpu::FrontFace::Cw,
+        false => wgpu::FrontFace::Ccw,
+    };
+    (front, (!double_sided).then_some(wgpu::Face::Back))
+}
+
+pub(crate) struct MeshPipeline<'a> {
+    pub label: &'a str,
+    pub layout: &'a wgpu::PipelineLayout,
+    pub vertex: &'a str,
     /// The entry point and color targets, or `None` to only write depth.
-    fragment: Option<(&'a str, &'a [Option<wgpu::ColorTargetState>])>,
-    faces: (wgpu::FrontFace, Option<wgpu::Face>),
-    depth: wgpu::DepthStencilState,
-    samples: u32,
+    pub fragment: Option<(&'a str, &'a [Option<wgpu::ColorTargetState>])>,
+    pub faces: (wgpu::FrontFace, Option<wgpu::Face>),
+    pub depth: Option<wgpu::DepthStencilState>,
+    pub samples: u32,
 }
 
 impl MeshPipeline<'_> {
-    fn create(self, device: &wgpu::Device, module: &wgpu::ShaderModule) -> wgpu::RenderPipeline {
+    pub fn create(
+        self,
+        device: &wgpu::Device,
+        module: &wgpu::ShaderModule,
+    ) -> wgpu::RenderPipeline {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(self.label),
             layout: Some(self.layout),
             vertex: wgpu::VertexState {
                 module,
-                entry_point: Some("vs_main"),
+                entry_point: Some(self.vertex),
                 compilation_options: Default::default(),
                 buffers: &[
                     Some(wgpu::VertexBufferLayout {
@@ -194,7 +207,7 @@ impl MeshPipeline<'_> {
                 cull_mode: self.faces.1,
                 ..Default::default()
             },
-            depth_stencil: Some(self.depth),
+            depth_stencil: self.depth,
             multisample: multisample(self.samples),
             fragment: self
                 .fragment
@@ -242,7 +255,7 @@ fn create_sky_pipeline(device: &wgpu::Device, module: &wgpu::ShaderModule) -> wg
     })
 }
 
-fn multisample(count: u32) -> wgpu::MultisampleState {
+pub(crate) fn multisample(count: u32) -> wgpu::MultisampleState {
     wgpu::MultisampleState {
         count,
         ..Default::default()
@@ -319,6 +332,7 @@ fn create_lighting_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
             texture_binding(FILTERABLE, D2),
             texture_binding(FILTERABLE, D2),
+            texture_binding(FILTERABLE, D2Array),
         ],
     )
 }

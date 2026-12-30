@@ -36,6 +36,9 @@ gltf = { version = "1.4", default-features = false, features = [
     "guess_mime_type",
     "import",
     "KHR_materials_emissive_strength",
+    "KHR_materials_ior",
+    "KHR_materials_transmission",
+    "KHR_materials_volume",
     "names",
     "utils",
 ] }

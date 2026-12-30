@@ -34,6 +34,7 @@ mod solids;
 mod surface;
 mod texture;
 mod timer;
+mod transparency;
 mod visibility;
 
 pub use camera::Camera;

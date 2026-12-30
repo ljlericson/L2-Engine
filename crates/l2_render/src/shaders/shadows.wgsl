@@ -24,6 +24,32 @@ struct PointLights {
 @group(2) @binding(7) var<uniform> lights: PointLights;
 @group(2) @binding(8) var light_shadow_maps: texture_depth_cube_array;
 @group(2) @binding(9) var nearest_sampler: sampler;
+// What sunlight becomes on its way through glass, and in alpha how deep the first of it is.
+// Bindings 10 and 11 are in `forward.wgsl`.
+@group(2) @binding(12) var sun_tint_map: texture_2d_array<f32>;
+
+struct SunPlace {
+    // 4 if no map has the point.
+    cascade: i32,
+    coords: vec3f,
+}
+
+// Finds a point on the shadow maps of the sun.
+fn find_in_sun_maps(position: vec3f, normal: vec3f, noise: f32) -> SunPlace {
+    // Use the sharpest cascade that contains the point. The noise hides the seam.
+    // Beyond the depth of a map, its contents say nothing about the point.
+    var place: SunPlace;
+    for (; place.cascade < 4; place.cascade++) {
+        // Moving off the surface keeps it from shadowing itself.
+        let offset_position = position + normal * frame.cascade_info[place.cascade].z * 1.5;
+        place.coords = (frame.cascade_matrices[place.cascade] * vec4f(offset_position, 1.0)).xyz;
+        let edge = max(abs(place.coords.x), abs(place.coords.y));
+        if edge < 0.95 - 0.08 * noise && place.coords.z < 0.99 {
+            break;
+        }
+    }
+    return place;
+}
 
 // How much sunlight gets past the objects of the scene, from 0 to 1.
 //
@@ -31,24 +57,13 @@ struct PointLights {
 // sun, like a real penumbra (percentage-closer soft shadows, Fernando 2005).
 fn sun_visibility(position: vec3f, normal: vec3f, pixel: vec2f) -> f32 {
     let noise = pixel_noise(pixel);
-    // Use the sharpest cascade that contains the point. The noise hides the seam.
-    // Beyond the depth of a map, its contents say nothing about the point.
-    var cascade = 0;
-    var info: vec4f;
-    var coords: vec3f;
-    loop {
-        if cascade == 4 {
-            return 1.0;
-        }
-        info = frame.cascade_info[cascade];
-        // Moving off the surface keeps it from shadowing itself.
-        let offset_position = position + normal * info.z * 1.5;
-        coords = (frame.cascade_matrices[cascade] * vec4f(offset_position, 1.0)).xyz;
-        if max(abs(coords.x), abs(coords.y)) < 0.95 - 0.08 * noise && coords.z < 0.99 {
-            break;
-        }
-        cascade++;
+    let place = find_in_sun_maps(position, normal, noise);
+    let cascade = place.cascade;
+    if cascade == 4 {
+        return 1.0;
     }
+    let info = frame.cascade_info[cascade];
+    let coords = place.coords;
     let uv = coords.xy * vec2f(0.5, -0.5) + 0.5;
     let map_size = f32(textureDimensions(shadow_map).x);
     let width = info.x;
@@ -92,6 +107,49 @@ fn sun_visibility(position: vec3f, normal: vec3f, pixel: vec2f) -> f32 {
         );
     }
     return visibility / f32(FILTER_SAMPLES);
+}
+
+// The color that sunlight takes on in glass and the like. Works like `sun_visibility`.
+fn sun_tint(position: vec3f, normal: vec3f, pixel: vec2f) -> vec3f {
+    let noise = pixel_noise(pixel);
+    let place = find_in_sun_maps(position, normal, noise);
+    if place.cascade == 4 || frame.cascade_info[place.cascade].w == 0.0 {
+        return vec3f(1.0);
+    }
+    let info = frame.cascade_info[place.cascade];
+    let uv = place.coords.xy * vec2f(0.5, -0.5) + 0.5;
+    let map_size = f32(textureDimensions(sun_tint_map).x);
+    let texel = info.x / map_size;
+    // The map only knows roughly how far away things are.
+    let depth = place.coords.z - 1.5 * texel / info.y - 0.001;
+
+    let max_radius = 0.02 * info.x;
+    let search_radius = clamp(frame.to_sun.w * 20.0, 1.5 * texel, max_radius);
+    var glass_depth = 0.0;
+    var glass = 0.0;
+    const SEARCH_SAMPLES = 8u;
+    for (var i = 0u; i < SEARCH_SAMPLES; i++) {
+        let offset = disk_sample(i, SEARCH_SAMPLES, noise) * search_radius;
+        let sample_uv = uv + offset * vec2f(1.0, -1.0) / info.x;
+        let sample = textureLoad(sun_tint_map, vec2i(sample_uv * map_size), place.cascade, 0).a;
+        if sample < depth {
+            glass_depth += sample;
+            glass += 1.0;
+        }
+    }
+    if glass == 0.0 {
+        return vec3f(1.0);
+    }
+    let distance = (depth - glass_depth / glass) * info.y;
+    let radius = clamp(distance * frame.to_sun.w, texel, max_radius);
+    var tint = vec3f(0.0);
+    const FILTER_SAMPLES = 16u;
+    for (var i = 0u; i < FILTER_SAMPLES; i++) {
+        let offset = disk_sample(i, FILTER_SAMPLES, noise) * radius;
+        let sample_uv = uv + offset * vec2f(1.0, -1.0) / info.x;
+        tint += textureSampleLevel(sun_tint_map, linear_sampler, sample_uv, place.cascade, 0.0).rgb;
+    }
+    return tint / f32(FILTER_SAMPLES);
 }
 
 // How much sunlight gets through the clouds, from 0 to 1.

@@ -19,7 +19,8 @@ struct Frame {
     sun_up: vec4f,
     // World to shadow map, from the nearest cascade to the farthest.
     cascade_matrices: array<mat4x4f, 4>,
-    // x: width, y: depth range, z: texel size, all in meters.
+    // x: width, y: depth range, z: texel size, all in meters. w: 1 if some of the light
+    // goes through glass.
     cascade_info: array<vec4f, 4>,
     // The map of the clouds' shadows, in kilometers. xy: center, z: width or 0 if
     // there is none, w: height of the bottom of the clouds.

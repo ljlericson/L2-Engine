@@ -255,6 +255,11 @@ impl LiquidSurface {
         }
     }
 
+    /// How far away the surface was in each pixel that was drawn last, or 0.
+    pub fn front(&self) -> Option<&wgpu::TextureView> {
+        self.targets.as_ref().map(|targets| &targets.fronts[0])
+    }
+
     /// Draws on top of `scene`. `view` is the bind group of the camera with its offset, and
     /// `lighting` the one that meshes use.
     #[expect(clippy::too_many_arguments)]

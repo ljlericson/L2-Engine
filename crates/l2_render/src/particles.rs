@@ -120,13 +120,21 @@ struct SettingsRaw {
     wind: Vec4,
 }
 
+/// Which particles to draw where there is glass.
+#[derive(Clone, Copy)]
+pub(crate) enum Side {
+    Behind = 1,
+    Front = 2,
+}
+
 pub(crate) struct Particles {
     settings: wgpu::Buffer,
     buffer: wgpu::Buffer,
     movement: wgpu::ComputePipeline,
     movement_bind_group: wgpu::BindGroup,
     draw_layout: wgpu::BindGroupLayout,
-    drawing: wgpu::RenderPipeline,
+    /// To draw everything, and for each [`Side`].
+    drawing: [wgpu::RenderPipeline; 3],
 
     /// Where the next one goes.
     next: u32,
@@ -182,6 +190,11 @@ impl Particles {
                 (2, solids.buffer.as_entire_binding()),
             ],
         );
+        let depth = wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Depth,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: true,
+        };
         let draw_layout = layout(
             device,
             "particles",
@@ -192,11 +205,8 @@ impl Particles {
                     has_dynamic_offset: false,
                     min_binding_size: None,
                 },
-                wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Depth,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: true,
-                },
+                depth,
+                depth,
             ],
         );
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -208,31 +218,36 @@ impl Particles {
             ],
             ..Default::default()
         });
-        let drawing = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("particles"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &drawing,
-                entry_point: Some("vs_particle"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &drawing,
-                entry_point: Some("fs_particle"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: HDR_FORMAT,
-                    // Those that only glow cover nothing.
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
+        let drawing = [0.0, 1.0, 2.0].map(|side| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("particles"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &drawing,
+                    entry_point: Some("vs_particle"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &drawing,
+                    entry_point: Some("fs_particle"),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &[("SIDE", side)],
+                        ..Default::default()
+                    },
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: HDR_FORMAT,
+                        // Those that only glow cover nothing.
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
         });
         Self {
             settings,
@@ -357,13 +372,15 @@ impl Particles {
     }
 
     /// Draws on top of `scene`. `view` is the bind group of the camera, and `lighting` the one
-    /// that meshes use.
+    /// that meshes use. `glass` is the depth of the nearest glass, with the side of it to
+    /// draw, or `None` to draw everything.
     #[expect(clippy::too_many_arguments)]
     pub fn draw(
         &self,
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         depth: &wgpu::TextureView,
+        glass: Option<(&wgpu::TextureView, Side)>,
         scene: &wgpu::TextureView,
         view: &wgpu::BindGroup,
         lighting: &wgpu::BindGroup,
@@ -375,6 +392,10 @@ impl Particles {
         let resources = [
             (0, self.buffer.as_entire_binding()),
             (1, wgpu::BindingResource::TextureView(depth)),
+            (
+                2,
+                wgpu::BindingResource::TextureView(glass.map_or(depth, |(glass, _)| glass)),
+            ),
         ];
         let particles = bind_group(device, "particles", &self.draw_layout, &resources);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -390,7 +411,7 @@ impl Particles {
             })],
             ..Default::default()
         });
-        pass.set_pipeline(&self.drawing);
+        pass.set_pipeline(&self.drawing[glass.map_or(0, |(_, side)| side as usize)]);
         pass.set_bind_group(0, view, &[0]);
         pass.set_bind_group(1, &particles, &[]);
         pass.set_bind_group(2, lighting, &[]);

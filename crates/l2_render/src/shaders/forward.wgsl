@@ -24,39 +24,61 @@ fn mapped_normal(normal: vec3f, position: vec3f, uv: vec2f) -> vec3f {
     return normalize(u_axis * xy.x - v_axis * xy.y + normal * max(sample.z, 0.01));
 }
 
-@fragment
-fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
-    // Sample all textures first: this must not depend on earlier branches.
-    var color = base_color(in.uv);
+// What a surface is like at one point.
+struct Look {
+    color: vec4f,
+    metallic: f32,
+    roughness: f32,
+    baked_occlusion: f32,
+    emissive: vec3f,
+    normal: vec3f,
+    // That of the geometry, without the normal map.
+    surface_normal: vec3f,
+    normal_change: f32,
+}
+
+// Samples all textures, so this must not depend on any branch.
+fn look_at(in: VertexOutput, front_facing: bool) -> Look {
+    var look: Look;
+    look.color = base_color(in.uv);
     let metallic_roughness =
         textureSample(metallic_roughness_texture, metallic_roughness_sampler, in.uv);
+    look.metallic = saturate(material.metallic * metallic_roughness.b);
+    look.roughness = material.roughness * metallic_roughness.g;
     let baked_occlusion = textureSample(occlusion_texture, occlusion_sampler, in.uv).r;
-    let emissive =
+    look.baked_occlusion = mix(1.0, baked_occlusion, material.occlusion_strength);
+    look.emissive =
         material.emissive.rgb * textureSample(emissive_texture, emissive_sampler, in.uv).rgb;
     // The back of a double-sided surface is lit from its own side.
-    let surface_normal = normalize(select(-in.normal, in.normal, front_facing));
-    let normal = mapped_normal(surface_normal, in.world_position, in.uv);
-    let normal_change = dot(dpdx(normal), dpdx(normal)) + dot(dpdy(normal), dpdy(normal));
-    if color.a < material.alpha_cutoff {
-        discard;
-    }
+    look.surface_normal = normalize(select(-in.normal, in.normal, front_facing));
+    let normal = mapped_normal(look.surface_normal, in.world_position, in.uv);
+    look.normal = normal;
+    look.normal_change = dot(dpdx(normal), dpdx(normal)) + dot(dpdy(normal), dpdy(normal));
+    return look;
+}
 
-    let detail = textureLoad(detail_color, vec2i(in.clip_position.xy), 0);
-    let finish = textureLoad(detail_finish, vec2i(in.clip_position.xy), 0);
-    let bare = 1.0 - finish.g;
-    color = vec4f(color.rgb * bare + detail.rgb, color.a);
-    let metallic = saturate(material.metallic * metallic_roughness.b) * bare;
-    let base_roughness =
-        clamp(material.roughness * metallic_roughness.g * (1.0 - detail.a) + finish.r, 0.045, 1.0);
+struct Shaded {
+    // What the surface sends to the camera.
+    light: vec3f,
+    // How much of what is behind it comes through, for each color.
+    through: vec3f,
+}
+
+// `occlusion` is how much of the sky reaches the surface.
+fn shade(look: Look, position: vec3f, pixel: vec2f, occlusion: f32) -> Shaded {
+    let color = look.color.rgb;
+    let normal = look.normal;
+    let base_roughness = clamp(look.roughness, 0.045, 1.0);
     // Highlights smaller than a pixel would flicker, so widen them where the
     // normal changes quickly (Tokuyoshi and Kaplanyan 2019).
-    let alpha2 = pow(base_roughness, 4.0) + min(0.5 * normal_change, 0.18);
+    let alpha2 = pow(base_roughness, 4.0) + min(0.5 * look.normal_change, 0.18);
     let roughness = pow(saturate(alpha2), 0.25);
 
-    let to_camera = normalize(frame.camera_position.xyz - in.world_position);
+    let to_camera = normalize(frame.camera_position.xyz - position);
     let n_dot_v = clamp(dot(normal, to_camera), 1e-3, 1.0);
-    let diffuse_color = color.rgb * (1.0 - metallic);
-    let specular_color = mix(vec3f(0.04), color.rgb, metallic);
+    let not_metal = color * (1.0 - look.metallic);
+    let diffuse_color = not_metal * (1.0 - material.transmission);
+    let specular_color = mix(vec3f(material.reflectance), color, look.metallic);
     let brdf = environment_brdf(roughness, n_dot_v);
     let single_scattering = brdf.x + brdf.y;
 
@@ -69,12 +91,10 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     surface.alpha = roughness * roughness;
     surface.multiple_scattering = 1.0 + specular_color * (1.0 / single_scattering - 1.0);
     let reflected = reflect(-to_camera, normal);
-    var light = direct_light(surface, in.world_position, surface_normal, in.clip_position.xy);
+    var light = direct_light(surface, position, look.surface_normal, pixel);
 
     // Skylight and light reflected by the ground (Fdez-Aguera 2019). This loses
     // no energy: a white object under a uniformly white sky is invisible.
-    let occlusion = textureLoad(ambient_occlusion, vec2i(in.clip_position.xy), 0).r
-        * mix(1.0, baked_occlusion, material.occlusion_strength);
     let sky = textureSampleLevel(sky_diffuse, linear_sampler, normal, 0.0).rgb;
     let last_mip = f32(textureNumLevels(sky_specular) - 1);
     let reflection = textureSampleLevel(sky_specular, linear_sampler, reflected, roughness * last_mip).rgb;
@@ -82,14 +102,36 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     let average_fresnel = specular_color + (1.0 - specular_color) / 21.0;
     let missing = 1.0 - single_scattering;
     let multiple = single * average_fresnel / (1.0 - average_fresnel * missing) * missing;
-    let diffuse = diffuse_color * (1.0 - single - multiple);
+    let entering = 1.0 - single - multiple;
+    let diffuse = diffuse_color * entering;
     // Light in crevices has bounced off the surface itself (Jimenez 2016).
-    let bounced_occlusion = max(vec3f(occlusion), ((occlusion * (2.0404 * color.rgb - 0.3324)
-        + (0.6417 - 4.7951 * color.rgb)) * occlusion + (2.7552 * color.rgb + 0.6903)) * occlusion);
+    let bounced_occlusion = max(vec3f(occlusion), ((occlusion * (2.0404 * color - 0.3324)
+        + (0.6417 - 4.7951 * color)) * occlusion + (2.7552 * color + 0.6903)) * occlusion);
     let specular_occlusion =
         saturate(pow(n_dot_v + occlusion, exp2(-16.0 * roughness - 1.0)) - 1.0 + occlusion);
     light += (multiple + diffuse) * sky * bounced_occlusion + single * reflection * specular_occlusion;
 
+    var shaded: Shaded;
     // The limit keeps mirror images of the sun from overflowing.
-    return vec4f(min(light + emissive, vec3f(1000.0)), 1.0);
+    shaded.light = min(light + look.emissive, vec3f(1000.0));
+    shaded.through = not_metal * material.transmission * entering;
+    return shaded;
+}
+
+@fragment
+fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    var look = look_at(in, front_facing);
+    if look.color.a < material.alpha_cutoff {
+        discard;
+    }
+
+    let pixel = vec2i(in.clip_position.xy);
+    let detail = textureLoad(detail_color, pixel, 0);
+    let finish = textureLoad(detail_finish, pixel, 0);
+    let bare = 1.0 - finish.g;
+    look.color = vec4f(look.color.rgb * bare + detail.rgb, look.color.a);
+    look.metallic *= bare;
+    look.roughness = look.roughness * (1.0 - detail.a) + finish.r;
+    let occlusion = textureLoad(ambient_occlusion, pixel, 0).r * look.baked_occlusion;
+    return vec4f(shade(look, in.world_position, in.clip_position.xy, occlusion).light, 1.0);
 }

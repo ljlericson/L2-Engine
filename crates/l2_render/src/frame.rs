@@ -39,6 +39,8 @@ pub(crate) struct FrameInputs<'a> {
     pub sun_color: Vec3,
     /// `None` if the sun does not light the scene.
     pub cascades: Option<&'a Cascades>,
+    /// For each cascade, whether some of the light goes through glass.
+    pub tinted: [bool; CASCADES],
     pub cloud_shadow: Option<&'a CloudShadow>,
     /// Counts up, to vary noise between frames.
     pub number: u32,
@@ -78,12 +80,13 @@ impl FrameRaw {
             raw.sun_right = with(cascades.right, 0.0);
             raw.sun_up = with(cascades.up, 0.0);
             raw.cascade_matrices = cascades.cascades.map(|cascade| cascade.matrix);
-            raw.cascade_info = cascades.cascades.map(|cascade| {
+            raw.cascade_info = std::array::from_fn(|i| {
+                let cascade = &cascades.cascades[i];
                 [
                     cascade.width,
                     cascade.depth_range,
                     cascade.texel_size(),
-                    0.0,
+                    f32::from(inputs.tinted[i]),
                 ]
             });
         }

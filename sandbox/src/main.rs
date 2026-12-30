@@ -4,6 +4,7 @@ mod bullets;
 mod debug_panel;
 mod enemies;
 mod game_ui;
+mod glass;
 mod health;
 mod pistol;
 mod player;
@@ -120,6 +121,7 @@ impl Game for Sandbox {
         engine.renderer.prepare_liquids();
         engine.register_component::<bullets::Surface>("surface");
         engine.register_component::<Enemy>("enemy");
+        engine.register_component::<glass::Pane>("pane");
         let exhibit = match std::env::args_os().nth(1) {
             Some(path) => Some(load_exhibit(engine, path.as_ref())?),
             None => None,
@@ -170,6 +172,7 @@ impl Game for Sandbox {
                 .update(engine, self.scene, target, &mut self.bullets);
         }
         self.update_health(engine, dt);
+        self.bullets.glass.update(engine);
         systems::expire(&mut engine.world, dt);
         systems::play_impacts(engine);
     }
@@ -403,6 +406,7 @@ impl Sandbox {
             let _ = engine.world.insert(player, Health::default());
         }
         self.defeat = None;
+        self.bullets.glass.clear(engine);
         for (_, place) in engine.world.query::<(&Enemy, &Transform)>().iter() {
             // They should not have to wait for it later.
             engine.navigation.prepare(place.translation, 16.0);
@@ -578,7 +582,7 @@ impl Sandbox {
     }
 
     /// Lets something invisible explode in the center of the view.
-    fn blast(&self, engine: &mut Engine) {
+    fn blast(&mut self, engine: &mut Engine) {
         let (from, forward) = (self.player.position(), self.player.forward());
         let player = self.player.entity;
         let others = |entity| Some(entity) != player;
@@ -587,6 +591,7 @@ impl Sandbox {
             return;
         };
         systems::blast(engine, hit.point);
+        self.bullets.glass.blast(engine, hit.point);
         let playback = Playback {
             speed: 0.35,
             place: Some(Place {

@@ -3,6 +3,7 @@
 use l2_engine::{
     Engine, Light, ModelRenderer,
     animation::Animator,
+    audio::Room,
     egui::{self, Slider},
     math::Vec3,
     render::Clouds,
@@ -107,6 +108,33 @@ impl Sandbox {
             ));
             ui.checkbox(&mut settings.culling, "Leave out what is not visible");
         });
+        section(ui, "Sound", |ui| {
+            let audio = &mut engine.audio;
+            ui.checkbox(&mut engine.acoustics.rooms, "Echoes and reverberation");
+            if !engine.acoustics.rooms {
+                audio.set_room(Room::NONE);
+            }
+            ui.checkbox(&mut engine.acoustics.muffling, "Muffled by walls");
+            // Slower than in reality, everything that moves changes its tone a lot more.
+            let mut speed = audio.speed_of_sound();
+            let slider = Slider::new(&mut speed, 100.0..=1500.0).logarithmic(true);
+            if ui.add(slider.text("Speed of sound (m/s)")).changed() {
+                audio.set_speed_of_sound(speed);
+            }
+            let room = audio.room();
+            ui.label(format!(
+                "Walls {:.1} m away, reverberation {:.1} s at {:.0} %",
+                room.size,
+                room.decay,
+                room.level * 100.0
+            ));
+            let echoes = room.echoes.iter().flatten();
+            let echoes: Vec<_> = echoes.map(|e| format!("{:.0} m", e.distance)).collect();
+            ui.label(match &echoes[..] {
+                [] => "No echoes".to_owned(),
+                echoes => format!("Echoes from {}", echoes.join(", ")),
+            });
+        });
         section(ui, "Sky", |ui| {
             let time = Slider::new(&mut settings.time_of_day, 5.5..=18.5)
                 .custom_formatter(|hours, _| clock(hours))
@@ -181,6 +209,9 @@ impl Sandbox {
         ui.separator();
         ui.horizontal(|ui| {
             if ui.button("Reset").clicked() {
+                engine.acoustics.rooms = true;
+                engine.acoustics.muffling = true;
+                engine.audio.set_speed_of_sound(343.0);
                 self.settings = Settings {
                     panel_open: true,
                     ..Default::default()

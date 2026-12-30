@@ -26,7 +26,7 @@ use winit::{
 };
 
 use crate::{
-    Input, KeyCode, Model, Time,
+    Acoustics, Input, KeyCode, Model, Time,
     animation::Animations,
     components::{self, Drawn},
     effects::Effects,
@@ -124,6 +124,7 @@ pub struct Engine {
     pub time: Time,
     pub renderer: Renderer,
     pub audio: Audio,
+    pub acoustics: Acoustics,
     pub effects: Effects,
     pub profiler: Profiler,
     /// Makes the user interface larger, in addition to the
@@ -481,6 +482,7 @@ impl<G: Game> Running<G> {
             time: Time::new(),
             renderer: Renderer::new(&gpu, surface.format()),
             audio: Audio::new(),
+            acoustics: Acoustics::default(),
             effects: Effects::default(),
             profiler: Profiler::default(),
             ui_scale: 1.0,
@@ -556,9 +558,14 @@ impl<G: Game> Running<G> {
             let _scope = scope("animation");
             self.animations.prepare(&mut self.engine.world);
         }
+        {
+            // Before drawing, which may have to wait for the screen.
+            let _scope = scope("sound");
+            self.play_sounds();
+        }
         self.draw()?;
         let _scope = scope("sound");
-        self.update_audio();
+        self.place_listener();
         Ok(())
     }
 
@@ -589,15 +596,27 @@ impl<G: Game> Running<G> {
         self.engine.physics.step(&mut self.engine.world, dt);
     }
 
-    fn update_audio(&mut self) {
+    /// Starts what was played in this frame, for the listener of the last one.
+    fn play_sounds(&mut self) {
         let Engine {
-            audio, time, world, ..
+            acoustics,
+            audio,
+            physics,
+            time,
+            world,
+            ..
         } = &mut self.engine;
-        // Drawing has just placed the camera.
-        let camera = &self.scene.camera;
-        audio.set_listener(camera.position, camera.rotation);
         audio.set_group_paused(Group::Effects, time.paused());
         self.sound_sources.update(world, audio);
+        acoustics.update(audio, physics, world);
+        audio.update();
+    }
+
+    /// Drawing has just placed the camera.
+    fn place_listener(&mut self) {
+        let camera = &self.scene.camera;
+        let audio = &mut self.engine.audio;
+        audio.set_listener(camera.position, camera.rotation);
         audio.update();
     }
 

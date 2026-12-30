@@ -159,6 +159,7 @@ impl Game for Sandbox {
     fn fixed_update(&mut self, engine: &mut Engine) {
         let dt = engine.time.fixed_delta();
         systems::spin(&engine.world, dt);
+        systems::fly(&engine.world, dt);
         systems::stroll(&engine.world, self.player.position(), dt);
         bullets::bleed(&engine.world, dt);
         {

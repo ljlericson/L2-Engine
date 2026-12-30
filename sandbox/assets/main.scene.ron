@@ -12,6 +12,9 @@
         "wood": (base_color: (0.3, 0.15, 0.06), roughness: 0.6),
         "metal": (base_color: (0.56, 0.57, 0.58), metallic: 1, roughness: 0.35),
         "plaster": (base_color: (0.62, 0.6, 0.55), roughness: 0.9),
+        "drone": (base_color: (0.03, 0.03, 0.035), roughness: 0.4),
+        "rotor": (base_color: (0.2, 0.2, 0.22), transmission: 0.8, roughness: 0.4),
+        "drone light": (base_color: (0, 0, 0), emissive: (60, 3, 2)),
         "concrete": (base_color: (0.32, 0.31, 0.3), roughness: 0.95),
 
         // From polished to matte.
@@ -252,6 +255,23 @@
                 ),
             ],
         ),
+        // Hear how it becomes lower when it passes by.
+        "drone": (
+            collider: (shape: Cuboid(size: (0.8, 0.12, 0.8))),
+            rigid_body: (kind: Kinematic),
+            surface: Metal,
+            sound_source: (sound: "sounds/drone.wav", volume: 0.8, radius: 1.5, range: 90),
+            children: [
+                (mesh: (shape: Cube(size: 1), material: "drone"), transform: (scale: (0.16, 0.09, 0.3))),
+                (mesh: (shape: Cube(size: 1), material: "drone"), transform: (rotation: (0, 45, 0), scale: (0.85, 0.025, 0.04))),
+                (mesh: (shape: Cube(size: 1), material: "drone"), transform: (rotation: (0, -45, 0), scale: (0.85, 0.025, 0.04))),
+                (mesh: (shape: Sphere(radius: 0.5), material: "rotor"), transform: (translation: (0.3, 0.05, 0.3), scale: (0.36, 0.015, 0.36))),
+                (mesh: (shape: Sphere(radius: 0.5), material: "rotor"), transform: (translation: (-0.3, 0.05, 0.3), scale: (0.36, 0.015, 0.36))),
+                (mesh: (shape: Sphere(radius: 0.5), material: "rotor"), transform: (translation: (0.3, 0.05, -0.3), scale: (0.36, 0.015, 0.36))),
+                (mesh: (shape: Sphere(radius: 0.5), material: "rotor"), transform: (translation: (-0.3, 0.05, -0.3), scale: (0.36, 0.015, 0.36))),
+                (mesh: (shape: Sphere(radius: 0.5), material: "drone light"), transform: (translation: (0, 0.02, 0.16), scale: 0.06)),
+            ],
+        ),
         "big crate": (
             model: "crate.glb",
             collider: (),
@@ -271,7 +291,8 @@
             name: "ground",
             transform: (),
             mesh: (shape: Plane(size: (400, 400)), material: "ground"),
-            collider: (shape: HalfSpace),
+            // Grass swallows a lot of sound.
+            collider: (shape: HalfSpace, absorption: 0.5),
         ),
         // This is you. The game looks for the name.
         (name: "player", transform: (translation: (2.3, 0, 10.4)), character: ()),
@@ -388,6 +409,20 @@
         (prefab: "crate", transform: (translation: (7.225, 2.25, 1), scale: 0.5)),
         (prefab: "crate", transform: (translation: (7.775, 2.25, 1), scale: 0.5)),
         (prefab: "crate", transform: (translation: (7.5, 2.75, 1), scale: 0.5)),
+
+        // A tunnel to shoot, throw and walk in: everything reverberates there. A drone flies
+        // through it. From some distance, its long walls throw back single echoes.
+        (prefab: "concrete", transform: (translation: (0, 2.5, -30.2), scale: (26, 5, 0.4))),
+        (prefab: "concrete", transform: (translation: (0, 2.5, -37.8), scale: (26, 5, 0.4))),
+        (prefab: "concrete", transform: (translation: (0, 5.15, -34), scale: (26, 0.3, 8))),
+        (prefab: "lamp", transform: (translation: (-7, 4.6, -34))),
+        (prefab: "lamp", transform: (translation: (7, 4.6, -34))),
+        (
+            name: "drone",
+            prefab: "drone",
+            transform: (translation: (32, 2.7, -50)),
+            flight: (center: (0, 2.7, -50), radius: (32, 16), speed: 22),
+        ),
 
         // A yard with guards, east of everything else. They do not notice you before you come
         // closer, and only hear shots that are fired near them. The walls are low enough to

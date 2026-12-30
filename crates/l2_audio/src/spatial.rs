@@ -65,19 +65,29 @@ impl Ear {
     }
 }
 
-/// The left and the right ear. The rate is that of the output.
+/// The left and the right ear. The rate is that of the output. `muffling` is 0 if nothing
+/// is in the way, and 1 behind a thick wall.
+pub(crate) fn ears(listener: &Listener, place: &Place, muffling: f32, rate: f32) -> [Ear; 2] {
+    let offset = place.position - listener.position;
+    let loudness = falloff(offset.length(), place) * muffled_gain(muffling);
+    direction_ears(listener.rotation, offset, muffled_range(muffling), rate).map(|ear| Ear {
+        gain: ear.gain * loudness,
+        ..ear
+    })
+}
+
+/// Like [`ears`], at full volume from any distance. High tones above `range` are missing.
 ///
 /// We hear where a sound comes from because it is louder in the closer ear,
 /// arrives there earlier, and the head muffles it on the other side.
-pub(crate) fn ears(listener: &Listener, place: &Place, rate: f32) -> [Ear; 2] {
-    let offset = listener.rotation.inverse() * (place.position - listener.position);
+pub(crate) fn direction_ears(rotation: Quat, offset: Vec3, range: f32, rate: f32) -> [Ear; 2] {
+    let offset = rotation.inverse() * offset;
     let distance = offset.length();
     // Something right next to the listener is on all sides.
     let direction = offset / (distance + 0.5);
-    let loudness = falloff(distance, place);
     let behind = direction.z.max(0.0);
     // Air dampens high tones over long distances.
-    let clear = FULL_RANGE / (1.0 + distance / 60.0) * (1.0 - 0.5 * behind);
+    let clear = range / (1.0 + distance / 60.0) * (1.0 - 0.5 * behind);
 
     [-1.0, 1.0].map(|side| {
         let toward = (direction.x * side).clamp(-1.0, 1.0);
@@ -88,23 +98,37 @@ pub(crate) fn ears(listener: &Listener, place: &Place, rate: f32) -> [Ear; 2] {
         // The shadow of the head cuts off up to three octaves.
         let cutoff = clear * 2f32.powf(-3.0 * away);
         Ear {
-            gain: loudness * pan,
+            gain: pan,
             delay: HEAD_DELAY * (away.asin() + away),
             sharpness: sharpness(cutoff, rate),
         }
     })
 }
 
+/// How much of the volume is left behind something.
+pub(crate) fn muffled_gain(muffling: f32) -> f32 {
+    1.0 - 0.65 * muffling
+}
+
+/// The highest frequency that is left behind something. Walls let low tones through.
+pub(crate) fn muffled_range(muffling: f32) -> f32 {
+    FULL_RANGE * 2f32.powf(-5.5 * muffling)
+}
+
 /// How much of the volume is left.
 fn falloff(distance: f32, place: &Place) -> f32 {
     let radius = place.radius.max(0.01);
-    // Reaches zero at the end of the range, without a sudden cut.
-    let fraction = distance / place.range.max(0.01);
-    let window = (1.0 - fraction.powi(4)).max(0.0);
-    radius / distance.max(radius) * window * window
+    radius / distance.max(radius) * in_range(distance, place)
 }
 
-fn sharpness(cutoff: f32, rate: f32) -> f32 {
+/// Goes from 1 to 0 at the end of the range, without a sudden cut.
+pub(crate) fn in_range(distance: f32, place: &Place) -> f32 {
+    let fraction = distance / place.range.max(0.01);
+    let window = (1.0 - fraction.powi(4)).max(0.0);
+    window * window
+}
+
+pub(crate) fn sharpness(cutoff: f32, rate: f32) -> f32 {
     if cutoff >= FULL_RANGE {
         1.0
     } else {
@@ -119,7 +143,7 @@ mod tests {
     const RATE: f32 = 48_000.0;
 
     fn hear(position: Vec3) -> [Ear; 2] {
-        ears(&Listener::default(), &Place::new(position), RATE)
+        ears(&Listener::default(), &Place::new(position), 0.0, RATE)
     }
 
     #[test]
@@ -148,8 +172,18 @@ mod tests {
             rotation: Quat::from_rotation_y(std::f32::consts::PI),
         };
         let place = Place::new(listener.position + Vec3::X * 5.0);
-        let [left, right] = ears(&listener, &place, RATE);
+        let [left, right] = ears(&listener, &place, 0.0, RATE);
         assert!(left.gain > 2.0 * right.gain);
+    }
+
+    #[test]
+    fn walls_keep_high_tones_away() {
+        let place = Place::new(Vec3::NEG_Z * 4.0);
+        let hear = |muffling| ears(&Listener::default(), &place, muffling, RATE)[0];
+        let (open, glass, wall) = (hear(0.0), hear(0.4), hear(1.0));
+        assert!(open.gain > glass.gain && glass.gain > wall.gain && wall.gain > 0.0);
+        assert!(open.sharpness > 2.0 * glass.sharpness);
+        assert!(glass.sharpness > 4.0 * wall.sharpness);
     }
 
     #[test]

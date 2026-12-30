@@ -38,6 +38,13 @@ Panes of glass break when a bullet, a thrown crate or an explosion hits them: th
 screen to the right of the start, and the window of the guardhouse in the yard. Guards see
 you through a window, and hear it break.
 
+Sound needs time to travel, which makes whatever approaches sound higher, and lower once
+it has passed: stand next to the drone that flies laps in the north, behind the ring of
+blocks where you start. Walls muffle what is behind them, unless the sound finds a way
+around. Rooms reverberate, and distant walls echo: fire a shot in the tunnel that the
+drone flies through, in the guardhouse, and outside in front of the tunnel. The settings
+window shows what the engine found out about the surroundings.
+
 The sandbox's world is in [main.scene.ron](sandbox/assets/main.scene.ron). Change that
 file, or a texture, model or sound next to it, while the sandbox is running, and it
 shows the new version. F5 saves the current state to `sandbox/saves` and F9 loads it.
@@ -51,10 +58,10 @@ change log levels.
 |------|----------|
 | `crates/l2_animation` | Skeletons and animation clips: sampling and blending. |
 | `crates/l2_assets` | Loads glTF models, including their skeletons, animations and glass, and PNG/JPEG textures. |
-| `crates/l2_audio` | Sound: a mixer with positional effects for headphones and stereo speakers, and streamed music. Uses [cpal](https://github.com/RustAudio/cpal) for the device and [symphonia](https://github.com/pdeljanov/Symphonia) to decode WAV, Ogg Vorbis, FLAC and MP3. |
+| `crates/l2_audio` | Sound: a mixer with positional effects for headphones and stereo speakers, sound that takes time to arrive (Doppler effect), echoes and reverberation, and streamed music. Uses [cpal](https://github.com/RustAudio/cpal) for the device and [symphonia](https://github.com/pdeljanov/Symphonia) to decode WAV, Ogg Vorbis, FLAC and MP3. |
 | `crates/l2_ecs` | Entity component system: worlds, components, queries and commands. |
 | `crates/l2_navigation` | Finds ways for people through a world with several floors. Independent of physics. |
 | `crates/l2_render` | Physically based renderer: materials, glass that tints, bends and blurs what is behind it, sun and point lights with soft shadows, sky, volumetric clouds, ambient occlusion, bloom, tone mapping and a 2D canvas on top. On the GPU, it also moves the surfaces of characters, particles such as smoke, sparks and fire, and liquids that flow, form pools and leave stains. Leaves out what cannot be seen, and measures how long the GPU takes. Independent of windowing. |
 | `crates/l2_ui` | User interface for games: layout (using [taffy](https://github.com/DioxusLabs/taffy)), text (using [cosmic-text](https://github.com/pop-os/cosmic-text)), buttons, sliders and menus. Includes the font Open Sans under the [Apache License](crates/l2_ui/fonts/LICENSE-OpenSans.txt). |
-| `crates/l2_engine` | Main loop, window, input, timing, parent and child entities, animated characters and their physical bodies (ragdolls that keep their balance), a character controller, characters that find their way, see and hear, emitters for particles and liquids, scene files (using [RON](https://github.com/ron-rs/ron)) and live reloading, a profiler, physics (using [rapier](https://rapier.rs)), debug windows (using [egui](https://www.egui.rs)), the `Game` trait and built-in components. |
+| `crates/l2_engine` | Main loop, window, input, timing, parent and child entities, animated characters and their physical bodies (ragdolls that keep their balance), a character controller, characters that find their way, see and hear, acoustics that follow from the surroundings, emitters for particles and liquids, scene files (using [RON](https://github.com/ron-rs/ron)) and live reloading, a profiler, physics (using [rapier](https://rapier.rs)), debug windows (using [egui](https://www.egui.rs)), the `Game` trait and built-in components. |
 | `sandbox` | Small scene for trying out engine features. |

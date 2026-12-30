@@ -321,6 +321,7 @@ pub struct ColliderData {
     density: f32,
     sensor: bool,
     see_through: bool,
+    absorption: f32,
 }
 
 /// Like [`Shape`], with paths to models.
@@ -346,6 +347,7 @@ impl Default for ColliderData {
             density,
             sensor,
             see_through,
+            absorption,
         } = Collider::cuboid(Vec3::ONE);
         Self {
             shape: ShapeData::Cuboid { size: Vec3::ONE },
@@ -355,6 +357,7 @@ impl Default for ColliderData {
             density,
             sensor,
             see_through,
+            absorption,
         }
     }
 }
@@ -379,6 +382,7 @@ impl SceneComponent for Collider {
             density: data.density,
             sensor: data.sensor,
             see_through: data.see_through,
+            absorption: data.absorption,
         })
     }
 
@@ -403,6 +407,7 @@ impl SceneComponent for Collider {
             density: self.density,
             sensor: self.sensor,
             see_through: self.see_through,
+            absorption: self.absorption,
         })
     }
 }

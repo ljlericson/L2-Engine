@@ -122,6 +122,7 @@ fn start(source: &SoundSource, position: Vec3, audio: &mut Audio) -> Voice {
             radius: source.radius,
             range: source.range,
         }),
+        ..Default::default()
     };
     audio.play_with(&source.sound, playback)
 }

@@ -262,7 +262,14 @@ impl Pistol {
             0.0,
         );
         let pitch = self.random.between(0.97, 1.03);
-        play(engine, &self.sounds.shot, 0.75, pitch);
+        let playback = Playback {
+            volume: 0.75,
+            speed: pitch,
+            // The recording is much quieter than a real shot, so the walls answer more.
+            echo: 2.5,
+            ..Default::default()
+        };
+        engine.audio.play_with(&self.sounds.shot, playback);
 
         let speed = self.speed(engine, player);
         // In radians.

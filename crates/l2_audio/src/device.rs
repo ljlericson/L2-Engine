@@ -109,7 +109,7 @@ fn build<T: SizedSample + FromSample<f32>>(
 ) -> Result<cpal::Stream, String> {
     let channels = usize::from(config.channels).max(1);
     if let Some(mixer) = &mut borrowed.mixer {
-        mixer.rate = config.sample_rate as f32;
+        mixer.set_rate(config.sample_rate as f32);
     }
     let mut frames = [[0.0; 2]; 512];
     let fill = move |output: &mut [T], _: &cpal::OutputCallbackInfo| {

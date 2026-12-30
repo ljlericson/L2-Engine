@@ -50,7 +50,7 @@ impl Harness {
 
 fn track(id: u64, sound: &Sound) -> Track {
     let source = Source::Sound(sound.data());
-    Track::new(id, source, Group::Effects, false, 1.0, None)
+    Track::new(id, source, Group::Effects, false, 1.0)
 }
 
 fn sine(frequency: f32, rate: u32, seconds: f32) -> Sound {
@@ -112,7 +112,7 @@ fn loops_have_no_seam() {
     let mut harness = Harness::new();
     let mut looping = track(1, &sine(480.0, RATE, 0.1));
     looping.looping = true;
-    looping.place = Some(Place::new(Vec3::new(1.0, 0.0, -1.0)));
+    let looping = looping.with_place(Some(Place::new(Vec3::new(1.0, 0.0, -1.0))));
     harness.send(Command::Play(looping));
     let output = harness.fill(RATE as usize);
     let expected = 0.5 * TAU * 480.0 / RATE as f32 * 1.3;
@@ -128,21 +128,22 @@ fn sounds_with_a_place_arrive_at_one_ear_first() {
     let mut frames = vec![[0.0; 2]; 2000];
     // Only on the left in the recording, which must not matter.
     frames[500] = [1.0, 0.0];
-    let mut click = track(1, &Sound::from_frames(frames, RATE));
-    click.place = Some(Place::new(Vec3::new(0.0, 0.0, 3.0)));
+    let place = Place::new(Vec3::new(0.0, 0.0, 3.0));
+    let click = track(1, &Sound::from_frames(frames, RATE)).with_place(Some(place));
     // Looking along +X, so that +Z is on the right.
     harness.send(Command::Listener(Listener {
         position: Vec3::ZERO,
         rotation: glam::Quat::from_rotation_y(-TAU / 4.0),
     }));
     harness.send(Command::Play(click));
-    let output = harness.fill(1000);
+    let output = harness.fill(1500);
     let arrival = |ear: usize| {
         let peak = output.iter().enumerate();
         peak.max_by(|a, b| a.1[ear].total_cmp(&b.1[ear])).unwrap().0
     };
-    assert_eq!(arrival(1), 500);
-    assert!((520..535).contains(&arrival(0)), "{}", arrival(0));
+    // The way takes 420 frames.
+    assert_eq!(arrival(1), 920);
+    assert!((940..955).contains(&arrival(0)), "{}", arrival(0));
     assert!(power(&output, 1) > 4.0 * power(&output, 0));
 }
 
@@ -151,8 +152,7 @@ fn nothing_clicks_when_things_change() {
     let sound = sine(100.0, RATE, 5.0);
     let smooth = 0.5 * TAU * 100.0 / RATE as f32;
     let mut harness = Harness::new();
-    let mut moving = track(1, &sound);
-    moving.place = Some(Place::new(Vec3::X * 2.0));
+    let moving = track(1, &sound).with_place(Some(Place::new(Vec3::X * 2.0)));
     harness.send(Command::Play(moving));
     let mut output = harness.fill(5000);
     harness.send(Command::Position(1, Vec3::X * -2.0));
@@ -243,7 +243,7 @@ fn music_repeats_without_a_gap() {
     let music = Music::decode(wav(&frames, RATE)).unwrap();
     let mut harness = Harness::new();
     let source = Source::Music(Stream::start(&music));
-    let track = Track::new(1, source, Group::Music, true, 1.0, None);
+    let track = Track::new(1, source, Group::Music, true, 1.0);
     harness.send(Command::Play(track));
     let mut output = Vec::new();
     while output.len() < 45_000 {
@@ -257,4 +257,147 @@ fn music_repeats_without_a_gap() {
         let close = (0..2).all(|ear| (frame[ear] - expected[ear]).abs() < 1e-3);
         assert!(close, "{frame:?} instead of {expected:?} at {i}");
     }
+}
+
+/// How often the left ear hears the tone swing up in each second.
+fn frequency(output: &[Frame]) -> f32 {
+    let mut crossings = Vec::new();
+    for (i, pair) in output.windows(2).enumerate() {
+        let (a, b) = (pair[0][0], pair[1][0]);
+        if a < 0.0 && b >= 0.0 {
+            crossings.push(i as f32 + a / (a - b));
+        }
+    }
+    let time = (crossings.last().unwrap() - crossings[0]) / RATE as f32;
+    (crossings.len() - 1) as f32 / time
+}
+
+/// Plays a tone that moves from one place, updated as often as in a game.
+fn moving(from: Vec3, velocity: Vec3, seconds: f32) -> Vec<Frame> {
+    let mut harness = Harness::new();
+    let source = Source::Sound(sine(500.0, RATE, 0.1).data());
+    let place = Place {
+        radius: 100.0,
+        range: 1000.0,
+        ..Place::new(from)
+    };
+    let track = Track::new(1, source, Group::Effects, true, 1.0).with_place(Some(place));
+    harness.send(Command::Play(track));
+    let mut output = Vec::new();
+    for i in 0..(seconds * 60.0) as usize {
+        let position = from + velocity * i as f32 / 60.0;
+        harness.send(Command::Position(1, position));
+        output.extend(harness.fill(RATE as usize / 60));
+    }
+    output
+}
+
+#[test]
+fn whatever_passes_by_becomes_lower() {
+    let second = RATE as usize;
+    let output = moving(Vec3::new(-60.0, 0.0, -4.0), Vec3::X * 40.0, 3.0);
+    let before = frequency(&output[second / 2..second]);
+    let after = frequency(&output[second * 5 / 2..]);
+    let expected = [-1.0, 1.0].map(|side| 500.0 / (1.0 + side * 40.0 / SPEED_OF_SOUND));
+    assert!((before / expected[0] - 1.0).abs() < 0.004, "{before}");
+    assert!((after / expected[1] - 1.0).abs() < 0.004, "{after}");
+    let smooth = 0.5 * TAU * 500.0 / RATE as f32;
+    let jump = largest_jump(&output[5000..]);
+    assert!(jump < 1.8 * smooth, "{jump} instead of {smooth}");
+}
+
+#[test]
+fn moving_in_steps_does_not_add_other_tones() {
+    // Leaves only what is not the tone itself.
+    let output = moving(Vec3::X * 30.0, Vec3::X * 20.0, 2.0);
+    let output = &output[RATE as usize..];
+    let frequency = f64::from(frequency(output));
+    let part = |frequency: f64| {
+        let mut sum = (0.0, 0.0);
+        for (i, frame) in output.iter().enumerate() {
+            let phase = i as f64 / f64::from(RATE) * frequency * std::f64::consts::TAU;
+            // Fades in and out, so that the ends do not matter.
+            let window = (i as f64 / output.len() as f64 * std::f64::consts::PI).sin();
+            let sample = f64::from(frame[0]) * window * window;
+            sum = (sum.0 + sample * phase.cos(), sum.1 + sample * phase.sin());
+        }
+        sum.0.hypot(sum.1)
+    };
+    let tone = part(frequency);
+    for side in [-60.0, 60.0] {
+        let other = part(frequency + side) / tone;
+        // 50 dB less.
+        assert!(other < 0.003, "{other}");
+    }
+}
+
+#[test]
+fn sounds_are_heard_when_they_arrive_and_to_their_end() {
+    let mut harness = Harness::new();
+    let mut frames = vec![[0.0; 2]; 1000];
+    frames[0] = [1.0; 2];
+    frames[999] = [1.0; 2];
+    let mut far = track(1, &Sound::from_frames(frames, RATE));
+    far.speed = 0.5;
+    let far = far.with_place(Some(Place::new(Vec3::NEG_Z * 68.6)));
+    harness.send(Command::Play(far));
+    // 0.2 seconds, and then twice the length.
+    let output = harness.fill(9590);
+    assert!(output.iter().all(|frame| frame[0].abs() < 1e-6));
+    let output = harness.fill(20);
+    assert!(power(&output, 0) > 0.0);
+    assert!(harness.finished().is_empty());
+    harness.fill(1900);
+    let output = harness.fill(300);
+    assert!(power(&output, 0) > 0.0);
+    harness.fill(500);
+    assert_eq!(harness.finished(), [1]);
+}
+
+#[test]
+fn teleporting_neither_clicks_nor_howls() {
+    let mut harness = Harness::new();
+    let source = Source::Sound(sine(200.0, RATE, 0.1).data());
+    let place = Place::new(Vec3::X * 3.0);
+    let track = Track::new(1, source, Group::Effects, true, 1.0).with_place(Some(place));
+    harness.send(Command::Play(track));
+    harness.fill(5000);
+    let mut output = Vec::new();
+    for x in [90.0, 2.0, 60.0, 1.0] {
+        harness.send(Command::Position(1, Vec3::X * x));
+        output.extend(harness.fill(4800));
+        // Also after a while, the tone is what it was.
+        let heard = frequency(&harness.fill(9600));
+        assert!((heard - 200.0).abs() < 0.5, "{heard}");
+    }
+    let smooth = 0.5 * TAU * 200.0 / RATE as f32;
+    let jump = largest_jump(&output);
+    assert!(jump < 3.0 * smooth, "{jump} instead of {smooth}");
+}
+
+#[test]
+fn only_sounds_of_the_world_echo() {
+    let mut room = Room::NONE;
+    room.level = 0.8;
+    room.decay = 1.0;
+    let answer = |echo: f32, muffling: f32| {
+        let mut harness = Harness::new();
+        harness.send(Command::Room(room));
+        harness.fill(RATE as usize);
+        let mut frames = vec![[0.0; 2]; 100];
+        frames[0] = [1.0; 2];
+        let place = Some(Place::new(Vec3::NEG_Z));
+        let source = Source::Sound(Sound::from_frames(frames, RATE).data());
+        let track = Track::new(1, source, Group::Effects, false, 1.0).with_place(place);
+        harness.send(Command::Play(track.with_echo(echo)));
+        harness.send(Command::Muffling(1, muffling));
+        let output = harness.fill(RATE as usize);
+        assert_eq!(harness.finished(), [1]);
+        power(&output[2000..], 0)
+    };
+    assert_eq!(answer(0.0, 0.0), 0.0);
+    let loud = answer(1.0, 0.0);
+    assert!((0.05..1.0).contains(&loud), "{loud}");
+    assert!((answer(2.0, 0.0) / loud - 4.0).abs() < 0.01);
+    assert!(answer(1.0, 1.0) < 0.05 * loud);
 }

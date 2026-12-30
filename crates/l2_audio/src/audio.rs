@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
     time::{Duration, Instant},
 };
@@ -7,9 +7,9 @@ use std::{
 use glam::{Quat, Vec3};
 
 use crate::{
-    Frame, Group, Music, Place, Sound,
+    Frame, Group, Music, Place, Room, Sound,
     device::Device,
-    mixer::{Command, Mixer, Source, Track},
+    mixer::{Command, Mixer, SPEED_OF_SOUND, Source, Track},
     spatial::Listener,
     stream::Stream,
 };
@@ -20,7 +20,7 @@ const RETRY: Duration = Duration::from_secs(5);
 const STOP: f32 = 0.03;
 
 /// Refers to something that plays or played.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Voice(u64);
 
 /// How to play a sound.
@@ -35,6 +35,11 @@ pub struct Playback {
     pub group: Group,
     /// `None` plays the sound as recorded, without a direction.
     pub place: Option<Place>,
+    /// How strongly the surroundings answer, with the [echoes and the
+    /// reverberation](Room) that the listener hears: 1 is usual, and 0 not at all. Without
+    /// a place, the sound is taken for one that the listener makes. Only for
+    /// [`Group::Effects`].
+    pub echo: f32,
 }
 
 impl Default for Playback {
@@ -45,6 +50,7 @@ impl Default for Playback {
             looping: false,
             group: Group::default(),
             place: None,
+            echo: 1.0,
         }
     }
 }
@@ -59,6 +65,8 @@ enum Output {
 }
 
 /// Plays sounds and music.
+///
+/// Everything takes effect with the next [`update`](Self::update).
 pub struct Audio {
     output: Output,
     commands: SyncSender<Command>,
@@ -66,9 +74,13 @@ pub struct Audio {
     waiting: VecDeque<Command>,
     finished: Receiver<Track>,
     playing: HashSet<u64>,
+    /// Of those that play somewhere in the world.
+    places: BTreeMap<u64, Place>,
     next_id: u64,
     music: Option<u64>,
     listener: Listener,
+    room: Room,
+    speed_of_sound: f32,
     master_volume: f32,
     volumes: [f32; Group::COUNT],
     paused: [bool; Group::COUNT],
@@ -104,9 +116,12 @@ impl Audio {
             waiting: VecDeque::new(),
             finished,
             playing: HashSet::new(),
+            places: BTreeMap::new(),
             next_id: 0,
             music: None,
             listener: Listener::default(),
+            room: Room::NONE,
+            speed_of_sound: SPEED_OF_SOUND,
             master_volume: 1.0,
             volumes: [1.0; Group::COUNT],
             paused: [false; Group::COUNT],
@@ -141,10 +156,18 @@ impl Audio {
             looping,
             group,
             place,
+            echo,
         } = playback;
         let place = place.filter(|place| place.position.is_finite());
-        let track = Track::new(id, source, group, looping, speed, place);
-        self.send(Command::Play(track.with_volume(valid(volume), 0.0)));
+        if let Some(place) = place {
+            self.places.insert(id, place);
+        }
+        let echo = if group == Group::Effects { echo } else { 0.0 };
+        let track = Track::new(id, source, group, looping, speed)
+            .with_place(place)
+            .with_volume(valid(volume), 0.0)
+            .with_echo(valid(echo));
+        self.send(Command::Play(track));
         Voice(id)
     }
 
@@ -154,7 +177,7 @@ impl Audio {
         self.stop_music(fade);
         let id = self.new_id();
         let source = Source::Music(Stream::start(music));
-        let track = Track::new(id, source, Group::Music, true, 1.0, None);
+        let track = Track::new(id, source, Group::Music, true, 1.0);
         self.send(Command::Play(track.with_volume(1.0, valid(fade))));
         self.music = Some(id);
         Voice(id)
@@ -183,9 +206,24 @@ impl Audio {
 
     /// Moves a sound that was started with a place.
     pub fn set_position(&mut self, voice: Voice, position: Vec3) {
-        if position.is_finite() {
+        if let Some(place) = self.places.get_mut(&voice.0)
+            && position.is_finite()
+        {
+            place.position = position;
             self.send(Command::Position(voice.0, position));
         }
+    }
+
+    /// The places of all sounds that have one and have not ended yet, in the order in which
+    /// they were started.
+    pub fn places(&self) -> impl Iterator<Item = (Voice, Place)> {
+        self.places.iter().map(|(id, place)| (Voice(*id), *place))
+    }
+
+    /// Dampens a sound because something is in its way: 0 is nothing, and 1 a thick wall.
+    /// The engine does this for sounds with a place.
+    pub fn set_muffling(&mut self, voice: Voice, muffling: f32) {
+        self.send(Command::Muffling(voice.0, valid(muffling).min(1.0)));
     }
 
     pub fn set_volume(&mut self, voice: Voice, volume: f32) {
@@ -202,6 +240,44 @@ impl Audio {
         if listener != self.listener && position.is_finite() && rotation.is_finite() {
             self.listener = listener;
             self.send(Command::Listener(listener));
+        }
+    }
+
+    /// Where the player's ears are.
+    pub fn listener(&self) -> Vec3 {
+        self.listener.position
+    }
+
+    pub fn room(&self) -> Room {
+        self.room
+    }
+
+    /// Changes what the surroundings of the listener are like. The engine does this.
+    pub fn set_room(&mut self, room: Room) {
+        let room = room.valid();
+        if room != self.room {
+            self.room = room;
+            self.send(Command::Room(room));
+        }
+    }
+
+    pub fn speed_of_sound(&self) -> f32 {
+        self.speed_of_sound
+    }
+
+    /// In m/s. It is 343 in air and 1480 in water. A lower one exaggerates how sounds
+    /// change when something passes by. With [`f32::INFINITY`], everything is heard at once
+    /// and unchanged, and there are no echoes.
+    pub fn set_speed_of_sound(&mut self, speed: f32) {
+        // The slowest one still allows sounds from the edge of their usual range.
+        let speed = if speed.is_nan() {
+            SPEED_OF_SOUND
+        } else {
+            speed.max(50.0)
+        };
+        if speed != self.speed_of_sound {
+            self.speed_of_sound = speed;
+            self.send(Command::SpeedOfSound(speed));
         }
     }
 
@@ -236,7 +312,7 @@ impl Audio {
         }
     }
 
-    /// Must be called regularly, about once per frame. The engine does this.
+    /// Must be called regularly, at least once per frame. The engine does this.
     pub fn update(&mut self) {
         let now = Instant::now();
         let elapsed = now - self.updated_at;
@@ -256,7 +332,7 @@ impl Audio {
     fn advance(&mut self, seconds: f32) {
         self.send_waiting();
         if let Output::Silent { mixer, .. } = &mut self.output {
-            let mut frames = (seconds * mixer.rate).round() as usize;
+            let mut frames = (seconds * mixer.rate()).round() as usize;
             let mut unheard: [Frame; 512] = [[0.0; 2]; 512];
             while frames > 0 {
                 let count = frames.min(unheard.len());
@@ -266,6 +342,7 @@ impl Audio {
         }
         while let Ok(track) = self.finished.try_recv() {
             self.playing.remove(&track.id);
+            self.places.remove(&track.id);
         }
     }
 
@@ -330,9 +407,12 @@ impl Audio {
         self.finished = finished;
         self.waiting.clear();
         self.playing.clear();
+        self.places.clear();
         self.music = None;
         self.send(Command::MasterVolume(self.master_volume));
         self.send(Command::Listener(self.listener));
+        self.send(Command::Room(self.room));
+        self.send(Command::SpeedOfSound(self.speed_of_sound));
         for group in GROUPS {
             let i = group as usize;
             self.send(Command::GroupVolume(group, self.volumes[i]));
@@ -348,7 +428,6 @@ impl Audio {
 
     fn send(&mut self, command: Command) {
         self.waiting.push_back(command);
-        self.send_waiting();
     }
 
     /// Sends as much as possible without waiting for the mixer.

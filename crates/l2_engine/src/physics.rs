@@ -76,6 +76,9 @@ pub struct Collider {
     pub sensor: bool,
     /// Whether people see through it, like glass. See [`Physics::is_clear`].
     pub see_through: bool,
+    /// How much of the sound that hits it is gone, from 0 (marble) to 1 (thick curtains).
+    /// Plaster has about 0.1. See [`Acoustics`](crate::Acoustics).
+    pub absorption: f32,
 }
 
 impl Component for Collider {}
@@ -90,6 +93,7 @@ impl Collider {
             density: 500.0,
             sensor: false,
             see_through: false,
+            absorption: 0.1,
         }
     }
 
@@ -419,6 +423,60 @@ impl Physics {
             .simulation
             .cast_ray(&ray, from.distance(to), true, filter);
         hit.is_none()
+    }
+
+    /// Like [`raycast`](Self::raycast) for sound, which people do not stop.
+    pub(crate) fn sound_ray(&self, from: Vec3, direction: Vec3, reach: f32) -> Option<RayHit> {
+        let accept = |_, collider: &rapier::Collider| !is_person(collider);
+        let filter = rapier::QueryFilter::new()
+            .exclude_sensors()
+            .predicate(&accept);
+        let ray = rapier::Ray::new(vector(from), vector(direction));
+        let (handle, hit) = self
+            .simulation
+            .cast_ray_and_get_normal(&ray, reach, true, filter)?;
+        Some(RayHit {
+            entity: self.entities[&handle],
+            point: from + direction * hit.time_of_impact,
+            normal: from_vector(hit.normal),
+            distance: hit.time_of_impact,
+            body_part: None,
+        })
+    }
+
+    /// From where the first thing between a listener and a sound begins to where the last
+    /// one ends, in meters. 0 if there is nothing. What the sound itself is in does not
+    /// count, since that is probably what makes it.
+    pub(crate) fn thickness_between(&self, listener: Vec3, sound: Vec3) -> f32 {
+        let accept = |_, collider: &rapier::Collider| !is_person(collider);
+        let filter = rapier::QueryFilter::new()
+            .exclude_sensors()
+            .predicate(&accept);
+        let cast = |from: Vec3, to: Vec3, solid: bool| {
+            let direction = (to - from).try_normalize()?;
+            let ray = rapier::Ray::new(vector(from), vector(direction));
+            let hit = self
+                .simulation
+                .cast_ray(&ray, from.distance(to), solid, filter);
+            hit.map(|(_, distance)| distance)
+        };
+        let mut sound = sound;
+        let Some(mut end) = cast(sound, listener, true) else {
+            return 0.0;
+        };
+        if end == 0.0 {
+            // Start where it leaves what it is in.
+            let Some(exit) = cast(sound, listener, false) else {
+                return 0.0;
+            };
+            sound += (listener - sound).normalize() * (exit + 1e-3);
+            let Some(next) = cast(sound, listener, true) else {
+                return 0.0;
+            };
+            end = next;
+        }
+        let start = cast(listener, sound, false).unwrap_or(0.0);
+        (listener.distance(sound) - start - end).max(0.0)
     }
 
     /// The name of the bone in the model of a [`Ragdoll`] that moves a part of its body. Use

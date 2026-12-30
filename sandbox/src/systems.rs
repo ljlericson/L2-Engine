@@ -7,7 +7,7 @@ use l2_engine::{
     character::CharacterController,
     ecs::{Commands, Component, Entity, World},
     hierarchy::{lineage, world_transform},
-    math::{Quat, Vec3},
+    math::{Quat, Vec2, Vec3},
     physics::RigidBody,
     ragdoll::{Ragdoll, RagdollState},
     scene::{LoadContext, Name, SaveContext, SceneComponent},
@@ -22,6 +22,7 @@ pub fn register(engine: &mut Engine) {
     engine.register_component::<Spin>("spin");
     engine.register_component::<Lifetime>("lifetime");
     engine.register_component::<Stroll>("stroll");
+    engine.register_component::<Flight>("flight");
 }
 
 /// A lamp that the debug panel controls. This is how it shines with the panel's usual
@@ -108,6 +109,19 @@ pub struct Stroll {
 }
 impl Component for Stroll {}
 
+/// Flies in an ellipse, at the same speed everywhere. It starts at the place on it that is
+/// closest to its transform.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Flight {
+    pub center: Vec3,
+    /// Along X and Z.
+    pub radius: Vec2,
+    /// In m/s.
+    pub speed: f32,
+}
+impl Component for Flight {}
+
 /// The entity with this name in the scene file.
 pub fn find(world: &World, name: &str) -> Option<Entity> {
     let mut entities = world.query::<(Entity, &Name)>();
@@ -120,6 +134,26 @@ pub fn spin(world: &World, dt: f32) {
     for (transform, spin) in world.query::<(&mut Transform, &Spin)>().iter() {
         let turn = Quat::from_scaled_axis(spin.0 * dt);
         transform.rotation = (turn * transform.rotation).normalize();
+    }
+}
+
+pub fn fly(world: &World, dt: f32) {
+    for (transform, flight) in world.query::<(&mut Transform, &Flight)>().iter() {
+        let Flight { center, radius, .. } = *flight;
+        let from_center = (transform.translation - center) / Vec3::new(radius.x, 1.0, radius.y);
+        let angle = from_center.z.atan2(from_center.x);
+        // How far one radian takes it, here and in the middle of this step.
+        let way = |angle: f32| Vec2::new(-radius.x * angle.sin(), radius.y * angle.cos());
+        let turn = |way: Vec2| flight.speed * dt / way.length().max(0.01);
+        let way = way(angle + turn(way(angle)) / 2.0);
+        let (sin, cos) = (angle + turn(way)).sin_cos();
+        transform.translation = center + Vec3::new(radius.x * cos, 0.0, radius.y * sin);
+        // Tilts forward, and into the curve.
+        let yaw = Quat::from_rotation_y((-way.x).atan2(-way.y));
+        let curve = radius.x * radius.y / way.length().max(0.01).powi(3);
+        let bank = (flight.speed * flight.speed * curve / 9.81).atan();
+        transform.rotation =
+            (yaw * Quat::from_rotation_z(-bank) * Quat::from_rotation_x(-0.3)).normalize();
     }
 }
 
@@ -321,5 +355,36 @@ mod tests {
         assert!(world.contains(entity));
         expire(&mut world, 0.3);
         assert!(!world.contains(entity));
+    }
+
+    #[test]
+    fn flights_return_to_their_start_at_a_constant_speed() {
+        let mut world = World::new();
+        let flight = Flight {
+            center: Vec3::new(1.0, 2.0, 3.0),
+            radius: Vec2::new(30.0, 16.0),
+            speed: 20.0,
+        };
+        let start = Transform::from_translation(Vec3::new(31.0, 0.0, 3.0));
+        let drone = world.spawn((start, flight));
+        let place = |world: &World| *world.get::<Transform>(drone).unwrap();
+        fly(&world, 1.0 / 60.0);
+        let first = place(&world).translation;
+        let (mut last, mut length) = (first, 0.0);
+        for i in 0.. {
+            fly(&world, 1.0 / 60.0);
+            let now = place(&world);
+            let step = now.translation - last;
+            assert!((step.length() * 60.0 - 20.0).abs() < 0.1, "{step}");
+            // It looks where it flies.
+            assert!((now.rotation * Vec3::NEG_Z).dot(step.normalize()) > 0.9);
+            (last, length) = (now.translation, length + step.length());
+            if i > 100 && last.distance(first) < 0.4 {
+                break;
+            }
+            assert!(i < 1000, "it never returned");
+        }
+        // The circumference of the ellipse.
+        assert!((length - 148.0).abs() < 3.0, "{length}");
     }
 }

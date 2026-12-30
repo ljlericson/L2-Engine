@@ -1,9 +1,10 @@
 //! L2-Engine's main loop: window, input, timing, [`physics`], [parents and
 //! children](hierarchy), [characters that walk](character), are [animated](animation) and
 //! can [fall](ragdoll), their [way through the world](navigation) and their [senses],
-//! [smoke, sparks and liquids](effects), [scene files](scene), a
+//! how the surroundings change [what the player hears](Acoustics), [smoke, sparks and liquids](effects), [scene files](scene), a
 //! [`profiler`], the [`Game`] trait, and the components the engine itself understands.
 
+mod acoustics;
 pub mod animation;
 mod app;
 pub mod character;
@@ -28,6 +29,7 @@ mod time;
 mod ui_input;
 mod watcher;
 
+pub use acoustics::Acoustics;
 pub use app::{BoxError, Engine, EngineError, Game, WindowConfig, run};
 pub use components::{Light, MeshRenderer, ModelRenderer, PreviousTransform, Transform, ViewModel};
 pub use egui;

@@ -24,6 +24,7 @@ mod post;
 mod renderer;
 mod scene;
 mod shadows;
+mod skinning;
 mod surface;
 mod texture;
 
@@ -31,10 +32,11 @@ pub use camera::Camera;
 pub use canvas::{Canvas, CanvasVertex, Paint, Rect};
 pub use gpu::{GpuContext, GpuError};
 pub use material::Material;
-pub use mesh::{Bounds, MeshData, Vertex};
+pub use mesh::{Bounds, MeshData, Vertex, VertexSkin};
 pub use renderer::{MaterialHandle, MeshHandle, Renderer, TextureHandle};
 pub use scene::{
-    Atmosphere, Clouds, LightInstance, MeshInstance, PointLight, Scene, Sky, Sun, ToneMapping,
+    Atmosphere, Clouds, LightInstance, MeshInstance, PointLight, Scene, SkinInstance, Sky, Sun,
+    ToneMapping,
 };
 pub use surface::{Acquired, WindowSurface};
 pub use texture::{ColorSpace, Sampling, TextureData, Wrap};

@@ -5,7 +5,7 @@ use glam::Mat3;
 
 use crate::{
     Vertex,
-    gpu_util::{HDR_FORMAT, shader},
+    gpu_util::{HDR_FORMAT, layout, shader, uniform_binding},
     shadows,
 };
 
@@ -259,35 +259,6 @@ fn depth_state(
         depth_compare: Some(compare),
         stencil: Default::default(),
         bias,
-    }
-}
-
-fn layout(
-    device: &wgpu::Device,
-    label: &str,
-    visibility: wgpu::ShaderStages,
-    bindings: impl IntoIterator<Item = wgpu::BindingType>,
-) -> wgpu::BindGroupLayout {
-    let entries: Vec<_> = (0..)
-        .zip(bindings)
-        .map(|(binding, ty)| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility,
-            ty,
-            count: None,
-        })
-        .collect();
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some(label),
-        entries: &entries,
-    })
-}
-
-fn uniform_binding(has_dynamic_offset: bool) -> wgpu::BindingType {
-    wgpu::BindingType::Buffer {
-        ty: wgpu::BufferBindingType::Uniform,
-        has_dynamic_offset,
-        min_binding_size: None,
     }
 }
 

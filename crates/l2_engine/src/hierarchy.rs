@@ -21,10 +21,16 @@
 //!
 //! [Colliders](crate::physics::Collider) of children become a part of the nearest
 //! parent that has a [`RigidBody`](crate::physics::RigidBody).
+//!
+//! With a [`BoneAttachment`], an entity follows a bone of its parent's model. Use
+//! [`attach_to_bone`] to keep it where it is.
 
 use l2_ecs::{Commands, Component, Entity, World};
 
-use crate::{PreviousTransform, Transform};
+use crate::{
+    PreviousTransform, Transform,
+    animation::{BoneAttachment, attached_bone, bone_transform},
+};
 
 /// The entity that this one belongs to. See the [module](self).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +45,8 @@ const MAX_DEPTH: usize = 1000;
 pub enum AttachError {
     #[error("one of the entities does not exist, or has lost its parent")]
     NoSuchEntity,
+    #[error("the entity has no model with this bone")]
+    NoSuchBone,
     #[error("an entity cannot belong to itself, not even indirectly")]
     Circle,
 }
@@ -64,16 +72,35 @@ pub fn children(world: &World, entity: Entity) -> Vec<Entity> {
 /// Returns `None` if the entity or one of its parents does not exist, or if they form
 /// a circle. The engine does not show such entities.
 pub fn world_transform(world: &World, entity: Entity) -> Option<Transform> {
-    combine(world, entity, &|entity| local_transform(world, entity))
+    combine(world, entity, &|entity| place_in_parent(world, entity))
 }
 
-/// An entity without a transform is where its parent is.
+/// Where an entity is relative to its parent, even if it follows one of its bones.
+pub(crate) fn place_in_parent(world: &World, entity: Entity) -> Transform {
+    let transform = local_transform(world, entity);
+    match attached_bone(world, entity) {
+        Some(bone) => bone * transform,
+        None => transform,
+    }
+}
+
+/// What the entity's [`Transform`] is relative to: its parent, or a bone of that. `None`
+/// if there is no parent.
+pub(crate) fn origin(world: &World, entity: Entity) -> Option<Transform> {
+    let parent = world_transform(world, world.get::<Parent>(entity)?.0)?;
+    Some(match attached_bone(world, entity) {
+        Some(bone) => parent * bone,
+        None => parent,
+    })
+}
+
+/// The entity's own [`Transform`]. Without one, it is where its parent is.
 pub(crate) fn local_transform(world: &World, entity: Entity) -> Transform {
     let transform = world.get::<Transform>(entity);
     transform.map_or_else(Transform::default, |transform| *transform)
 }
 
-/// Like [`world_transform`], but asks `local` for the transforms.
+/// Like [`world_transform`], but asks `local` where entities are in their parents.
 pub(crate) fn combine(
     world: &World,
     entity: Entity,
@@ -102,11 +129,46 @@ pub(crate) fn combine(
 
 /// Makes `child` belong to `parent` without moving it in the world.
 pub fn attach(world: &mut World, child: Entity, parent: Entity) -> Result<(), AttachError> {
+    let place = world_transform(world, parent);
+    attach_at(
+        world,
+        child,
+        parent,
+        place.ok_or(AttachError::NoSuchEntity)?,
+    )?;
+    world.remove::<BoneAttachment>(child);
+    Ok(())
+}
+
+/// Makes `child` follow a bone of its new parent's model, without moving it in the world
+/// at first.
+pub fn attach_to_bone(
+    world: &mut World,
+    child: Entity,
+    parent: Entity,
+    bone: &str,
+) -> Result<(), AttachError> {
+    if world_transform(world, parent).is_none() {
+        return Err(AttachError::NoSuchEntity);
+    }
+    let place = bone_transform(world, parent, bone).ok_or(AttachError::NoSuchBone)?;
+    attach_at(world, child, parent, place)?;
+    let _ = world.insert(child, BoneAttachment(bone.to_owned()));
+    Ok(())
+}
+
+/// `place` is what the child's transform will be relative to.
+fn attach_at(
+    world: &mut World,
+    child: Entity,
+    parent: Entity,
+    place: Transform,
+) -> Result<(), AttachError> {
     if lineage(world, parent).any(|entity| entity == child) {
         return Err(AttachError::Circle);
     }
-    let place = |entity| world_transform(world, entity).ok_or(AttachError::NoSuchEntity);
-    let transform = place(child)?.relative_to(&place(parent)?);
+    let current = world_transform(world, child).ok_or(AttachError::NoSuchEntity)?;
+    let transform = current.relative_to(&place);
     let _ = world.insert(child, (Parent(parent), transform));
     forget_movement(world, child, transform);
     Ok(())
@@ -119,6 +181,7 @@ pub fn detach(world: &mut World, child: Entity) {
         forget_movement(world, child, transform);
     }
     world.remove::<Parent>(child);
+    world.remove::<BoneAttachment>(child);
 }
 
 /// Otherwise it would seem to come flying from where the same numbers were before.

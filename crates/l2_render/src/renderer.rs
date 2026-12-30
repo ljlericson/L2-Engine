@@ -14,7 +14,9 @@ use crate::{
     lights::{self, FACES, LightRaw, LightShadowMaps, MAX_LIGHTS, MAX_SHADOWED},
     pipelines::{InstanceRaw, Pipelines, SAMPLES},
     post::{PostProcessing, PostTargets},
+    scene::SkinInstance,
     shadows::{CASCADES, Cascades, ShadowMaps, bounding_sphere},
+    skinning::{GpuSkin, Skinning},
     texture::{GpuTexture, TextureUploader},
 };
 
@@ -71,7 +73,9 @@ struct GpuMesh {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     index_count: u32,
+    /// Without following any bones.
     bounds: Option<Bounds>,
+    skin: Option<GpuSkin>,
 }
 
 /// Mirrors `Material` in `mesh.wgsl`.
@@ -96,10 +100,13 @@ struct BatchKey {
     double_sided: bool,
     material: MaterialHandle,
     mesh: MeshHandle,
+    skin: Option<SkinInstance>,
 }
 
 struct Batch {
     key: BatchKey,
+    /// Where the vertices are in the buffer of those that follow bones.
+    moved_vertices: Option<i32>,
     instances: std::ops::Range<u32>,
 }
 
@@ -135,7 +142,7 @@ struct Targets {
 
 /// Draws scenes.
 ///
-/// Each frame goes through these passes: shadow maps, depth, ambient occlusion,
+/// Each frame goes through these passes: moving what follows bones, shadow maps, depth, ambient occlusion,
 /// clouds and their shadows, colors with the sky behind them, bloom and tone
 /// mapping, and the canvas.
 pub struct Renderer {
@@ -158,6 +165,7 @@ pub struct Renderer {
     view_stride: u32,
     frame_bind_group: wgpu::BindGroup,
     instances: wgpu::Buffer,
+    skinning: Skinning,
     lights: wgpu::Buffer,
 
     environment: Environment,
@@ -238,6 +246,7 @@ impl Renderer {
             view_stride,
             frame_bind_group,
             instances: create_instance_buffer(&device, 64),
+            skinning: Skinning::new(&device),
             lights: uniform_buffer(
                 &device,
                 "lights",
@@ -260,12 +269,19 @@ impl Renderer {
         }
     }
 
+    /// # Panics
+    ///
+    /// If the mesh has a skin whose length does not match the number of vertices.
     pub fn add_mesh(&mut self, mesh: &MeshData) -> MeshHandle {
         self.meshes.push(self.upload_mesh(mesh));
         MeshHandle(self.meshes.len() as u32 - 1)
     }
 
     /// Changes the shape of everything that uses a mesh.
+    ///
+    /// # Panics
+    ///
+    /// Like [`add_mesh`](Self::add_mesh).
     pub fn replace_mesh(&mut self, handle: MeshHandle, mesh: &MeshData) {
         self.meshes[handle.0 as usize] = self.upload_mesh(mesh);
     }
@@ -279,12 +295,21 @@ impl Renderer {
                     usage,
                 })
         };
+        let storage = wgpu::BufferUsages::STORAGE;
+        let mut usage = wgpu::BufferUsages::VERTEX;
+        if !mesh.skin.is_empty() {
+            assert_eq!(mesh.skin.len(), mesh.vertices.len(), "wrong skin");
+            usage |= storage;
+        }
+        let vertices = buffer("mesh vertices", bytemuck::cast_slice(&mesh.vertices), usage);
+        let skin = (!mesh.skin.is_empty()).then(|| {
+            let skin = buffer("mesh skin", bytemuck::cast_slice(&mesh.skin), storage);
+            self.skinning
+                .create_skin(&self.device, mesh, &vertices, &skin)
+        });
         GpuMesh {
-            vertices: buffer(
-                "mesh vertices",
-                bytemuck::cast_slice(&mesh.vertices),
-                wgpu::BufferUsages::VERTEX,
-            ),
+            vertices,
+            skin,
             indices: buffer(
                 "mesh indices",
                 bytemuck::cast_slice(&mesh.indices),
@@ -450,6 +475,9 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame"),
             });
+        self.skinning.run(&mut encoder, |mesh| {
+            self.meshes[mesh.0 as usize].skin.as_ref()
+        });
         self.environment.update(
             &self.queue,
             &mut encoder,
@@ -660,6 +688,10 @@ impl Renderer {
                     double_sided: material.double_sided,
                     material: instance.material,
                     mesh: instance.mesh,
+                    skin: instance.skin.filter(|skin| {
+                        let mesh = &self.meshes[instance.mesh.0 as usize];
+                        skin.count > 0 && mesh.skin.is_some()
+                    }),
                 };
                 (key, instance.transform)
             })
@@ -680,32 +712,45 @@ impl Renderer {
         }
         self.queue.write_buffer(&self.instances, 0, bytes);
 
-        let bounds = sorted
-            .iter()
-            .map(
-                |(key, transform)| match self.meshes[key.mesh.0 as usize].bounds {
-                    Some(bounds) => bounding_sphere(bounds, *transform),
-                    None => (transform.w_axis.truncate(), 0.0),
-                },
-            )
-            .collect();
-        let mut end = 0;
-        let batches = sorted
-            .chunk_by(|(a, _), (b, _)| a == b)
-            .map(|batch| {
-                let start = end;
-                end += batch.len() as u32;
-                Batch {
-                    key: batch[0].0,
-                    instances: start..end,
+        self.skinning.start();
+        let mut bounds = Vec::with_capacity(sorted.len());
+        let mut batches = Vec::new();
+        for batch in sorted.chunk_by(|(a, _), (b, _)| a == b) {
+            let key = batch[0].0;
+            let mesh = &self.meshes[key.mesh.0 as usize];
+            let moved = key.skin.zip(mesh.skin.as_ref());
+            let mesh_bounds = match moved {
+                Some((bones, skin)) => {
+                    let range = bones.first as usize..(bones.first + bones.count) as usize;
+                    skin.bounds(&scene.bones[range])
                 }
-            })
-            .collect();
+                None => mesh.bounds,
+            };
+            let start = bounds.len() as u32;
+            bounds.extend(batch.iter().map(|(_, transform)| match mesh_bounds {
+                Some(bounds) => bounding_sphere(bounds, *transform),
+                None => (transform.w_axis.truncate(), 0.0),
+            }));
+            let moved_vertices = match moved {
+                Some((bones, skin)) => match self.skinning.add(key.mesh, skin, bones) {
+                    Some(first) => Some(first),
+                    // There is no room for it.
+                    None => continue,
+                },
+                None => None,
+            };
+            batches.push(Batch {
+                key,
+                moved_vertices,
+                instances: start..bounds.len() as u32,
+            });
+        }
+        self.skinning
+            .upload(&self.device, &self.queue, &scene.bones);
         DrawList { batches, bounds }
     }
 
     /// Draws the instances whose bounding sphere is `visible`.
-
     fn draw_batches(
         &self,
         pass: &mut wgpu::RenderPass,
@@ -716,7 +761,12 @@ impl Renderer {
     ) {
         pass.set_bind_group(0, &self.frame_bind_group, &[view as u32 * self.view_stride]);
         pass.set_vertex_buffer(1, self.instances.slice(..));
-        for Batch { key, instances } in &list.batches {
+        for batch in &list.batches {
+            let Batch {
+                key,
+                moved_vertices,
+                instances,
+            } = batch;
             let mesh = &self.meshes[key.mesh.0 as usize];
             let is_visible = |i: &u32| visible(list.bounds[*i as usize]);
             if mesh.index_count == 0 || !instances.clone().any(|i| is_visible(&i)) {
@@ -731,13 +781,17 @@ impl Renderer {
             });
             let material = &self.materials[key.material.0 as usize];
             pass.set_bind_group(1, &material.bind_group, &[]);
-            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+            let (vertices, base_vertex) = match moved_vertices {
+                Some(first) => (&self.skinning.vertices, *first),
+                None => (&mesh.vertices, 0),
+            };
+            pass.set_vertex_buffer(0, vertices.slice(..));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
             // Neighbors that are visible are still drawn together.
             let mut rest = instances.clone();
             while let Some(start) = rest.find(is_visible) {
                 let end = rest.find(|i| !is_visible(i)).unwrap_or(instances.end);
-                pass.draw_indexed(0..mesh.index_count, 0, start..end);
+                pass.draw_indexed(0..mesh.index_count, base_vertex, start..end);
             }
         }
     }

@@ -149,6 +149,16 @@ pub struct MeshInstance {
     pub mesh: MeshHandle,
     pub material: MaterialHandle,
     pub transform: Mat4,
+    /// For meshes that follow bones.
+    pub skin: Option<SkinInstance>,
+}
+
+/// Refers to bones added with [`Scene::add_skin`]. Only valid for that scene, until its
+/// bones are cleared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SkinInstance {
+    pub(crate) first: u32,
+    pub(crate) count: u32,
 }
 
 /// Everything the renderer needs to draw one frame.
@@ -169,6 +179,8 @@ pub struct Scene {
     /// Seconds since the start, for things that move by themselves.
     pub time: f32,
     pub instances: Vec<MeshInstance>,
+    /// See [`add_skin`](Self::add_skin).
+    pub bones: Vec<Mat4>,
     /// Up to 256 of those in view are drawn, starting with the most important.
     pub lights: Vec<LightInstance>,
     /// Drawn on top of everything else.
@@ -188,6 +200,7 @@ impl Default for Scene {
             bloom: 0.04,
             time: 0.0,
             instances: Vec::new(),
+            bones: Vec::new(),
             lights: Vec::new(),
             canvas: Canvas::default(),
         }
@@ -200,7 +213,46 @@ impl Scene {
             mesh,
             material,
             transform,
+            skin: None,
         });
+    }
+
+    /// Adds the bones of a character, which several of its meshes can follow. Each
+    /// matrix takes vertices from where they are in the mesh to where the bone moves
+    /// them.
+    pub fn add_skin(&mut self, bones: &[Mat4]) -> SkinInstance {
+        let first = self.bones.len() as u32;
+        self.bones.extend_from_slice(bones);
+        SkinInstance {
+            first,
+            count: bones.len() as u32,
+        }
+    }
+
+    /// Draws a mesh that follows bones. The transform is applied after that. A mesh
+    /// without a [`skin`](crate::MeshData::skin) is drawn as usual.
+    pub fn draw_skinned(
+        &mut self,
+        mesh: MeshHandle,
+        material: MaterialHandle,
+        transform: Mat4,
+        skin: SkinInstance,
+    ) {
+        self.instances.push(MeshInstance {
+            mesh,
+            material,
+            transform,
+            skin: Some(skin),
+        });
+    }
+
+    /// Removes everything that is drawn, but keeps the camera and the light of the sun
+    /// and sky.
+    pub fn clear(&mut self) {
+        self.instances.clear();
+        self.bones.clear();
+        self.lights.clear();
+        self.canvas.clear();
     }
 
     pub fn add_light(&mut self, light: PointLight, position: Vec3) {

@@ -70,15 +70,14 @@ impl Geometry {
         self.0.get()
     }
 
-    /// All parts of a model.
+    /// All parts of a model, in the pose they have while nothing moves.
     pub fn from_model(model: &ModelData) -> Self {
         let mut positions = Vec::new();
         let mut indices = Vec::new();
         for part in &model.parts {
             let mesh = &model.meshes[part.mesh];
             let first = positions.len() as u32;
-            let transformed = |v: &l2_render::Vertex| part.transform.transform_point3(v.position);
-            positions.extend(mesh.vertices.iter().map(transformed));
+            positions.extend(model.positions(part));
             indices.extend(mesh.indices.iter().map(|i| first + i));
         }
         Self::new(positions, indices)

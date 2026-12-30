@@ -113,6 +113,18 @@
                 (prefab: "wood", transform: (translation: (0.64, 0.37, 0.34), scale: (0.07, 0.74, 0.07))),
             ],
         ),
+        // Has a smooth surface that follows the bones of its model.
+        "person": (
+            model: "character.glb",
+            animation: (clip: "idle"),
+            collider: (shape: Capsule(radius: 0.25, height: 1.75), offset: (0, 0.875, 0)),
+            rigid_body: (kind: Kinematic),
+            impact_sound: (sound: "sounds/hit_ball.wav", volume: 0.6, speed: 0.4),
+            children: [
+                // The transform is relative to the bone.
+                (name: "lantern", prefab: "lamp", bone: "hand_l", transform: (translation: (0.09, -0.12, 0.05))),
+            ],
+        ),
         // An arm of the carousel, with a lamp at its end.
         "arm": (
             children: [
@@ -178,6 +190,14 @@
                 (prefab: "arm", transform: (rotation: (0, 120, 0))),
                 (prefab: "arm", transform: (rotation: (0, 240, 0))),
             ],
+        ),
+
+        // Waves when you come close. With a speed of 3, it runs.
+        (
+            name: "stroller",
+            prefab: "person",
+            transform: (translation: (0.1, 0, 7)),
+            stroll: (center: (-1.1, 0, 7), radius: 1.2, speed: 1.1),
         ),
 
         (prefab: "table", transform: (translation: (4.2, 0, 5.8), rotation: (0, 20, 0))),

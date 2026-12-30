@@ -8,6 +8,7 @@ publish.workspace = true
 glam.workspace = true
 gltf.workspace = true
 image.workspace = true
+l2_animation.workspace = true
 l2_render.workspace = true
 log.workspace = true
 thiserror.workspace = true

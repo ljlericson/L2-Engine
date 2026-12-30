@@ -8,6 +8,7 @@ use l2_render::{GpuContext, wgpu};
 use super::*;
 use crate::{
     Light, MeshRenderer, ModelRenderer, PreviousTransform, SoundSource,
+    animation::{Animator, BoneAttachment},
     hierarchy::{children, detach},
     physics::{BodyKind, Collider, RigidBody, Shape, Velocity},
     test_util::TestDirectory,
@@ -732,4 +733,44 @@ fn saving_over_the_file_keeps_track_of_children() {
         test.save(id, "main.ron"),
         text.replace("(0.0, 3.0, 0.0)", "(0.0, 9.0, 0.0)")
     );
+}
+
+#[test]
+fn characters_keep_their_animation_and_what_they_hold() {
+    let mut test = Test::new("animation");
+    let model = MODEL.replace(
+        "{\"mesh\": 0}",
+        "{\"mesh\": 0, \"name\": \"hand\", \"translation\": [0, 5, 0]}",
+    );
+    test.directory.write("shape.gltf", model);
+    test.directory.write("shape.bin", tetrahedron(1.0));
+    let id = test
+        .load(
+            r#"(entities: [(
+                name: "person",
+                model: "shape.gltf",
+                animation: (clip: "walk", speed: 2),
+                children: [(name: "sword", bone: "hand", transform: (translation: (0, 1, 0)))],
+            )])"#,
+        )
+        .unwrap();
+    let height = |test: &Test, name| {
+        let entity = test.find(name).unwrap();
+        world_transform(&test.world, entity).unwrap().translation.y
+    };
+    assert_eq!(height(&test, "sword"), 6.0);
+    let person = test.find("person").unwrap();
+    let mut animator = Animator::default();
+    animator.play_once("jump", 0.0);
+    animator.set_time(0.25);
+    test.world.insert(person, animator).unwrap();
+
+    let text = test.save(id, "saved.ron");
+    test.scenes.unload(id, &mut test.world);
+    test.load_file("saved.ron").unwrap();
+    let animator = test.get::<Animator>("person");
+    assert_eq!((animator.clip(), animator.time()), ("jump", 0.25), "{text}");
+    assert!(!animator.looping());
+    assert_eq!(test.get::<BoneAttachment>("sword").0, "hand");
+    assert_eq!(height(&test, "sword"), 6.0);
 }

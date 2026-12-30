@@ -35,8 +35,8 @@
 //! )
 //! ```
 //!
-//! The engine's components are called `name`, `transform`, `mesh`, `model`, `light`,
-//! `collider`, `rigid_body`, `velocity` and `sound_source`. They have the same fields
+//! The engine's components are called `name`, `transform`, `bone`, `mesh`, `model`,
+//! `animation`, `light`, `collider`, `rigid_body`, `velocity` and `sound_source`. They have the same fields
 //! as in Rust, and fields that are left out have their usual value. There are a few
 //! differences: rotations are in degrees around X, Y and Z, a scale can be a single
 //! number, and models and sounds are paths that start at the directory of the scene
@@ -720,6 +720,9 @@ impl<'a> Describer<'a> {
         let mut components = Vec::new();
         for component in self.types {
             let name = &component.name;
+            if alone && name == "bone" {
+                continue;
+            }
             let text = (component.save)(self.world, entity, self.context);
             match text {
                 Some(Some(_)) if alone && name == "transform" => {

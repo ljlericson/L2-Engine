@@ -90,6 +90,36 @@ pub fn linear_sampler(device: &wgpu::Device, address_mode: wgpu::AddressMode) ->
     })
 }
 
+/// Bindings are numbered from zero.
+pub fn layout(
+    device: &wgpu::Device,
+    label: &str,
+    visibility: wgpu::ShaderStages,
+    bindings: impl IntoIterator<Item = wgpu::BindingType>,
+) -> wgpu::BindGroupLayout {
+    let entries: Vec<_> = (0..)
+        .zip(bindings)
+        .map(|(binding, ty)| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty,
+            count: None,
+        })
+        .collect();
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some(label),
+        entries: &entries,
+    })
+}
+
+pub fn uniform_binding(has_dynamic_offset: bool) -> wgpu::BindingType {
+    wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Uniform,
+        has_dynamic_offset,
+        min_binding_size: None,
+    }
+}
+
 pub fn bind_group(
     device: &wgpu::Device,
     label: &str,

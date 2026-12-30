@@ -25,7 +25,9 @@ use winit::{
 };
 
 use crate::{
-    Input, KeyCode, Model, Time, components,
+    Input, KeyCode, Model, Time,
+    animation::Animations,
+    components,
     gui::Gui,
     hierarchy,
     library::{Library, read_file},
@@ -361,6 +363,7 @@ struct Running<G> {
     game: G,
     engine: Engine,
     gui: Gui,
+    animations: Animations,
     sound_sources: SoundSources,
     scene: Scene,
     /// `None` only while being recreated.
@@ -474,6 +477,7 @@ impl<G: Game> Running<G> {
             game,
             engine,
             gui,
+            animations: Animations::default(),
             sound_sources: SoundSources::default(),
             scene: Scene::default(),
             surface: Some(surface),
@@ -493,6 +497,7 @@ impl<G: Game> Running<G> {
             self.game.fixed_update(&mut self.engine);
             hierarchy::despawn_orphans(&mut self.engine.world);
             let dt = self.engine.time.fixed_delta();
+            self.animations.step(&mut self.engine.world, dt);
             self.engine.physics.step(&mut self.engine.world, dt);
         }
         self.game.update(&mut self.engine);
@@ -502,6 +507,7 @@ impl<G: Game> Running<G> {
         });
         self.engine.input.end_frame();
         hierarchy::despawn_orphans(&mut self.engine.world);
+        self.animations.prepare(&mut self.engine.world);
 
         self.draw()?;
         self.update_audio();
@@ -538,9 +544,7 @@ impl<G: Game> Running<G> {
         };
         match surface.acquire(&self.gpu) {
             Acquired::Frame { texture, view } => {
-                self.scene.instances.clear();
-                self.scene.lights.clear();
-                self.scene.canvas.clear();
+                self.scene.clear();
                 self.scene.time = self.engine.time.elapsed().as_secs_f32();
                 let alpha = self.engine.time.alpha();
                 components::draw_entities(&self.engine.world, alpha, &mut self.scene);

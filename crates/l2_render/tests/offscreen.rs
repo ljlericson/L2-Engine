@@ -5,7 +5,7 @@ use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use l2_render::{
     Atmosphere, Camera, Canvas, CanvasVertex, Clouds, ColorSpace, GpuContext, Material,
     MaterialHandle, MeshData, Paint, PointLight, Rect, Renderer, Sampling, Scene, Sky, Sun,
-    TextureData, TextureHandle, ToneMapping, wgpu,
+    TextureData, TextureHandle, ToneMapping, VertexSkin, wgpu,
 };
 
 const SIZE: u32 = 64; // 64 * 4 bytes is exactly the required 256-byte row alignment.
@@ -939,4 +939,99 @@ fn targets_can_change_size_and_be_tiny() {
         let view = texture.create_view(&Default::default());
         harness.renderer.render(&view, (width, height), &scene);
     }
+}
+
+/// Makes every vertex follow the same bones.
+fn with_skin(mesh: MeshData, bones: [u16; 4], weights: [f32; 4]) -> MeshData {
+    let skin = vec![VertexSkin { bones, weights }; mesh.vertices.len()];
+    MeshData { skin, ..mesh }
+}
+
+#[test]
+fn moving_a_bone_looks_like_moving_the_mesh() {
+    let mut harness = Harness::new();
+    let rigid = MeshData::sphere(0.7);
+    let skinned = with_skin(rigid.clone(), [0, 2, 0, 0], [0.0, 1.0, 0.0, 0.0]);
+    let [rigid, skinned] = [rigid, skinned].map(|mesh| harness.renderer.add_mesh(&mesh));
+    let ground = MeshData::plane(Vec2::splat(20.0));
+    let ground = harness.renderer.add_mesh(&ground);
+    let gray = Material::colored(Vec3::splat(0.5));
+    let gray = harness.renderer.add_material(&gray);
+
+    let mut scene = scene();
+    scene.sun = Sun {
+        direction: Vec3::new(-1.0, -1.0, -0.5),
+        color: Vec3::splat(2.0),
+        ..Default::default()
+    };
+    let light = PointLight {
+        color: Vec3::new(1.0, 2.0, 4.0),
+        range: 4.0,
+        ..Default::default()
+    };
+    // Far from where the mesh is without its bone, so its shadow would be missing if the
+    // renderer did not know where it went.
+    let to = Mat4::from_scale_rotation_translation(
+        Vec3::new(1.0, 0.4, 1.6),
+        Quat::from_rotation_z(0.6),
+        Vec3::new(20.0, 0.2, 0.0),
+    );
+    scene.camera.position = Vec3::new(20.0, 0.5, 5.0);
+    scene.add_light(light, Vec3::new(19.0, 1.5, 1.0));
+    let floor = Mat4::from_translation(Vec3::new(20.0, -1.0, 0.0));
+    let turn = Mat4::from_rotation_y(0.3);
+
+    let mut expected = scene.clone();
+    expected.draw(ground, gray, floor);
+    expected.draw(rigid, gray, turn * to);
+    let expected = harness.render(&expected);
+
+    // Not the first bones in the scene.
+    scene.add_skin(&[Mat4::ZERO; 5]);
+    let skin = scene.add_skin(&[Mat4::ZERO, Mat4::ZERO, to]);
+    scene.draw(ground, gray, floor);
+    scene.draw_skinned(skinned, gray, turn, skin);
+    let actual = harness.render(&scene);
+    let mut brightest = 0;
+    for (x, y) in (0..SIZE).flat_map(|y| (0..SIZE).map(move |x| (x, y))) {
+        let (a, b) = (actual(x, y), expected(x, y));
+        let same = a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 3);
+        assert!(same, "{a:?} instead of {b:?} at {x}, {y}");
+        brightest = brightest.max(b[0]);
+    }
+    assert!(brightest > 100, "nothing to compare");
+}
+
+#[test]
+fn characters_share_a_mesh_but_not_their_bones() {
+    let mut harness = Harness::new();
+    let mesh = with_skin(MeshData::cube(0.5), [0, 1, 9, 9], [0.5, 0.5, 0.0, 0.0]);
+    let mesh = harness.renderer.add_mesh(&mesh);
+    let [red, green] = [Vec3::X, Vec3::Y].map(|color| harness.color(color));
+    let mut scene = scene();
+    let at = |x: f32| Mat4::from_translation(Vec3::X * x);
+    // Halfway between their two bones.
+    let left = scene.add_skin(&[at(-3.0), at(0.0)]);
+    let right = scene.add_skin(&[at(1.0), at(2.0)]);
+    scene.draw_skinned(mesh, red, Mat4::IDENTITY, left);
+    scene.draw_skinned(mesh, green, Mat4::IDENTITY, right);
+    // This one does not follow anything.
+    let none = scene.add_skin(&[]);
+    scene.draw_skinned(mesh, green, Mat4::IDENTITY, none);
+    let pixel = harness.render(&scene);
+
+    let camera = scene.camera;
+    let column = |x: f32| {
+        let point = camera.view_projection(1.0).project_point3(Vec3::X * x);
+        ((point.x + 1.0) / 2.0 * SIZE as f32) as u32
+    };
+    assert_eq!(pixel(column(-1.5), CENTER), [255, 0, 0]);
+    assert_eq!(pixel(column(1.5), CENTER), [0, 255, 0]);
+    assert_eq!(pixel(column(0.0), CENTER), [0, 255, 0]);
+    assert_eq!(pixel(column(-0.7), CENTER), [0, 0, 0]);
+    assert_eq!(pixel(column(0.7), CENTER), [0, 0, 0]);
+
+    // The next frame has none of this.
+    scene.clear();
+    assert_eq!(harness.render(&scene)(column(1.5), CENTER), [0, 0, 0]);
 }

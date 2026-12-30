@@ -1,13 +1,14 @@
 //! A window with settings to play with.
 
 use l2_engine::{
-    Engine, Light,
+    Engine, Light, ModelRenderer,
+    animation::Animator,
     egui::{self, Slider},
     math::Vec3,
     render::Clouds,
 };
 
-use crate::{Level, Sandbox};
+use crate::{Level, Sandbox, systems};
 
 pub struct Settings {
     pub panel_open: bool,
@@ -142,6 +143,7 @@ impl Sandbox {
                 }
             });
         });
+        show_exhibit_clips(engine, ui);
         section(ui, "Scene", |ui| {
             // Changes to this file show up right away.
             ui.label(self.level.name());
@@ -165,6 +167,32 @@ impl Sandbox {
             ui.weak("F1 hides this window");
         });
     }
+}
+
+/// Lets you choose between the animations of the model in the middle, if it has any.
+fn show_exhibit_clips(engine: &mut Engine, ui: &mut egui::Ui) {
+    let Some(entity) = systems::find(&engine.world, "exhibit") else {
+        return;
+    };
+    let model = engine.world.get::<ModelRenderer>(entity);
+    let rig = model.map(|model| model.0.rig());
+    let animator = engine.world.get_mut::<Animator>(entity);
+    let (Some(rig), Some(mut animator)) = (rig, animator) else {
+        return;
+    };
+    if rig.clips.is_empty() {
+        return;
+    }
+    section(ui, "Animation", |ui| {
+        for clip in &rig.clips {
+            let playing = animator.clip() == clip.name();
+            let label = format!("{} ({:.1} s)", clip.name(), clip.duration());
+            if ui.radio(playing, label).clicked() {
+                animator.play(clip.name(), 0.3);
+            }
+        }
+        ui.add(Slider::new(&mut animator.speed, -2.0..=2.0).text("Speed"));
+    });
 }
 
 fn section(ui: &mut egui::Ui, title: &str, contents: impl FnOnce(&mut egui::Ui)) {

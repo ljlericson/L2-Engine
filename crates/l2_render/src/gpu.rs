@@ -55,12 +55,16 @@ impl GpuContext {
         let info = adapter.get_info();
         log::info!("using {} ({:?})", info.name, info.backend);
 
+        let supported = adapter.limits();
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("l2 device"),
                 required_limits: wgpu::Limits {
                     // Allow textures as large as the hardware can handle.
-                    max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d,
+                    max_texture_dimension_2d: supported.max_texture_dimension_2d,
+                    // The same for how many vertices can move in a frame.
+                    max_buffer_size: supported.max_buffer_size,
+                    max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
                     ..Default::default()
                 },
                 ..Default::default()

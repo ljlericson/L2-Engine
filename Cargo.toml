@@ -9,6 +9,7 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
+l2_animation = { path = "crates/l2_animation" }
 l2_assets = { path = "crates/l2_assets" }
 l2_audio = { path = "crates/l2_audio" }
 l2_ecs = { path = "crates/l2_ecs" }
@@ -71,4 +72,8 @@ opt-level = 3
 # The mixer works for every single sample against a deadline of a few
 # milliseconds; unoptimized, many sounds at once would make it stutter.
 [profile.dev.package.l2_audio]
+opt-level = 3
+
+# Characters have many bones, and each of them is sampled and blended in every step.
+[profile.dev.package.l2_animation]
 opt-level = 3

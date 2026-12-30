@@ -9,6 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use super::{LoadContext, Name, SaveContext, SceneComponent, component::ComponentType};
 use crate::{
     BoxError, Light, MeshRenderer, ModelRenderer, SoundSource, Transform,
+    animation::{Animator, BoneAttachment},
     physics::{Collider, Geometry, RigidBody, Shape, Velocity},
 };
 
@@ -17,8 +18,10 @@ pub(super) fn component_types() -> Vec<ComponentType> {
     vec![
         ComponentType::new::<Name>("name"),
         ComponentType::new::<Transform>("transform"),
+        ComponentType::new::<BoneAttachment>("bone"),
         ComponentType::new::<MeshRenderer>("mesh"),
         ComponentType::new::<ModelRenderer>("model"),
+        ComponentType::new::<Animator>("animation"),
         ComponentType::new::<Light>("light"),
         ComponentType::new::<Collider>("collider"),
         ComponentType::new::<RigidBody>("rigid_body"),
@@ -201,6 +204,47 @@ impl SceneComponent for ModelRenderer {
 
     fn save(&self, context: &SaveContext) -> Option<String> {
         context.model_path(&self.0)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename = "Animation", deny_unknown_fields)]
+pub struct AnimatorData {
+    /// Nothing if empty.
+    clip: String,
+    #[serde(default = "one")]
+    speed: f32,
+    #[serde(default = "yes")]
+    looping: bool,
+    #[serde(default)]
+    time: f32,
+}
+
+impl SceneComponent for Animator {
+    type Data = AnimatorData;
+
+    fn load(data: AnimatorData, _: &mut LoadContext) -> Result<Self, BoxError> {
+        let mut animator = Self::default();
+        animator.speed = data.speed;
+        if data.clip.is_empty() {
+            return Ok(animator);
+        }
+        if data.looping {
+            animator.play(data.clip, 0.0);
+        } else {
+            animator.play_once(data.clip, 0.0);
+        }
+        animator.set_time(data.time);
+        Ok(animator)
+    }
+
+    fn save(&self, _: &SaveContext) -> Option<AnimatorData> {
+        Some(AnimatorData {
+            clip: self.clip().to_owned(),
+            speed: self.speed,
+            looping: self.looping(),
+            time: self.time(),
+        })
     }
 }
 

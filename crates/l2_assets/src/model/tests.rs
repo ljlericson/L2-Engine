@@ -91,8 +91,7 @@ fn png() -> Vec<u8> {
 }
 
 /// Packs a `.glb` file.
-fn glb(json: &str) -> Vec<u8> {
-    let mut buffer = triangle_buffer();
+fn glb(json: &str, mut buffer: Vec<u8>) -> Vec<u8> {
     let json = json
         .replace("PNG_LENGTH", &png().len().to_string())
         .replace("BUFFER_LENGTH", &buffer.len().to_string());
@@ -112,7 +111,7 @@ fn glb(json: &str) -> Vec<u8> {
 }
 
 fn load(json: &str) -> Result<ModelData> {
-    read_model(Gltf::from_slice(&glb(json))?, None)
+    read_model(Gltf::from_slice(&glb(json, triangle_buffer()))?, None)
 }
 
 /// Loads [`TRIANGLE`] with a part replaced.
@@ -250,5 +249,150 @@ fn malformed_files_give_errors_instead_of_panics() {
     ];
     for (from, to) in cases {
         assert!(load_modified(from, to).is_err(), "accepted {to}");
+    }
+}
+
+/// A triangle whose tip follows the second of two bones. The bones come before their
+/// parents in the file.
+const FLAG: &str = r#"{
+    "asset": {"version": "2.0"},
+    "scenes": [{"nodes": [3, 2]}],
+    "nodes": [
+        {"name": "top", "translation": [0, 1, 0]},
+        {"name": "bottom", "children": [0]},
+        {"name": "root", "translation": [5, 0, 0], "children": [1]},
+        {"name": "flag", "mesh": 0, "skin": 0, "translation": [0, 0, 99]}
+    ],
+    "meshes": [{"primitives": [{
+        "attributes": {"POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2}
+    }]}],
+    "skins": [{"joints": [1, 0], "inverseBindMatrices": 3}],
+    "animations": [
+        {"name": "wave",
+         "channels": [
+            {"sampler": 0, "target": {"node": 0, "path": "rotation"}},
+            {"sampler": 1, "target": {"node": 1, "path": "translation"}}],
+         "samplers": [
+            {"input": 4, "output": 5},
+            {"input": 4, "output": 6, "interpolation": "STEP"}]},
+        {"channels": [], "samplers": []}
+    ],
+    "accessors": [
+        {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+         "min": [0, 0, 0], "max": [1, 2, 0]},
+        {"bufferView": 1, "componentType": 5121, "count": 3, "type": "VEC4"},
+        {"bufferView": 2, "componentType": 5121, "normalized": true, "count": 3, "type": "VEC4"},
+        {"bufferView": 3, "componentType": 5126, "count": 2, "type": "MAT4"},
+        {"bufferView": 4, "componentType": 5126, "count": 2, "type": "SCALAR",
+         "min": [0], "max": [2]},
+        {"bufferView": 5, "componentType": 5122, "normalized": true, "count": 2, "type": "VEC4"},
+        {"bufferView": 6, "componentType": 5126, "count": 2, "type": "VEC3"}
+    ],
+    "bufferViews": [
+        {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+        {"buffer": 0, "byteOffset": 36, "byteLength": 12},
+        {"buffer": 0, "byteOffset": 48, "byteLength": 12},
+        {"buffer": 0, "byteOffset": 60, "byteLength": 128},
+        {"buffer": 0, "byteOffset": 188, "byteLength": 8},
+        {"buffer": 0, "byteOffset": 196, "byteLength": 16},
+        {"buffer": 0, "byteOffset": 212, "byteLength": 24}
+    ],
+    "buffers": [{"byteLength": BUFFER_LENGTH}]
+}"#;
+
+fn load_flag(from: &str, to: &str) -> Result<ModelData> {
+    assert!(FLAG.contains(from), "{from}");
+    let floats = |values: &[f32]| -> Vec<u8> {
+        let bytes = values.iter().flat_map(|value| value.to_le_bytes());
+        bytes.collect()
+    };
+    let mut buffer = floats(&[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 2.0, 0.0]);
+    buffer.extend([0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+    // The second vertex does not have any weights, and those of the third do not add up
+    // to 1.
+    buffer.extend([255, 0, 0, 0, 0, 0, 0, 0, 51, 0, 0, 0]);
+    // The mesh was made around the origin, but the bones are somewhere else.
+    for bone in [Vec3::ZERO, Vec3::Y] {
+        buffer.extend(floats(&Mat4::from_translation(-bone).to_cols_array()));
+    }
+    buffer.extend(floats(&[0.0, 2.0]));
+    // From nothing to half a turn around Z.
+    for value in [0, 0, 0, i16::MAX, 0, 0, i16::MAX, 0] {
+        buffer.extend(value.to_le_bytes());
+    }
+    buffer.extend(floats(&[0.0, 0.0, 0.0, 0.0, 0.0, 7.0]));
+    let glb = glb(&FLAG.replace(from, to), buffer);
+    read_model(Gltf::from_slice(&glb)?, None)
+}
+
+#[test]
+fn reads_bones_and_how_the_surface_follows_them() {
+    let mut model = load_flag("", "").unwrap();
+    let bones = model.rig.skeleton.bones();
+    let names: Vec<_> = bones.iter().map(|bone| &*bone.name).collect();
+    assert_eq!(names, ["root", "flag", "bottom", "top"]);
+    let parents: Vec<_> = bones.iter().map(|bone| bone.parent).collect();
+    assert_eq!(parents, [None, None, Some(0), Some(2)]);
+    assert_eq!(model.rig.skins[0].bones, [2, 3]);
+
+    let part = model.parts[0];
+    assert_eq!((part.bone, part.skin), (1, Some(0)));
+    let skin = &model.meshes[part.mesh].skin;
+    assert_eq!(skin.len(), 3);
+    assert!(skin.iter().all(|v| v.weights == [1.0, 0.0, 0.0, 0.0]));
+    assert_eq!(skin[2].bones, [1, 0, 0, 0]);
+
+    // The place of the mesh itself does not matter, only that of its bones.
+    let expected = [5.0, 6.0, 5.0].map(|x| x * 2.0);
+    model.transform(Mat4::from_scale(Vec3::splat(2.0)));
+    let positions = model.positions(&part);
+    assert_eq!([0, 1, 2].map(|i| positions[i].x), expected);
+    assert_eq!(model.bounds().unwrap().max, Vec3::new(12.0, 4.0, 0.0));
+}
+
+#[test]
+fn reads_animations() {
+    let model = load_flag("", "").unwrap();
+    let names: Vec<_> = model.rig.clips.iter().map(|clip| clip.name()).collect();
+    assert_eq!(names, ["wave", "1"]);
+    let clip = model.rig.clip("wave").unwrap();
+    assert_eq!(clip.duration(), 2.0);
+
+    let top = model.rig.skeleton.find("top").unwrap();
+    let mut pose = model.rig.skeleton.rest_pose();
+    clip.sample(1.0, &mut pose);
+    let quarter = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+    assert!(pose.0[top].rotation.abs_diff_eq(quarter, 1e-4));
+    let bones = model.rig.place(&pose);
+    let tip = model.rig.skins[0].matrices(&bones)[1].transform_point3(Vec3::Y * 2.0);
+    assert!(tip.abs_diff_eq(Vec3::new(4.0, 1.0, 0.0), 1e-3), "{tip}");
+    clip.sample(2.0, &mut pose);
+    let bottom = model.rig.skeleton.find("bottom").unwrap();
+    assert_eq!(pose.0[bottom].translation, Vec3::Z * 7.0);
+}
+
+#[test]
+fn malformed_animations_give_errors_instead_of_panics() {
+    let cases = [
+        // Two parents.
+        (
+            "\"name\": \"flag\",",
+            "\"name\": \"flag\", \"children\": [0],",
+        ),
+        // Vertices follow a bone that is not there.
+        ("\"joints\": [1, 0]", "\"joints\": [1]"),
+        ("\"joints\": [1, 0]", "\"joints\": [1, 0, 2]"),
+        // The matrices and keys of something else.
+        ("\"inverseBindMatrices\": 3", "\"inverseBindMatrices\": 0"),
+        ("\"input\": 4, \"output\": 5", "\"input\": 1, \"output\": 5"),
+        ("\"input\": 4, \"output\": 5", "\"input\": 4, \"output\": 6"),
+        ("\"input\": 4, \"output\": 6", "\"input\": 4, \"output\": 0"),
+        // Three values per key are missing.
+        ("STEP", "CUBICSPLINE"),
+        ("\"WEIGHTS_0\": 2", "\"WEIGHTS_0\": 0"),
+        ("\"JOINTS_0\": 1", "\"JOINTS_0\": 5"),
+    ];
+    for (from, to) in cases {
+        assert!(load_flag(from, to).is_err(), "accepted {to}");
     }
 }

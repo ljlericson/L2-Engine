@@ -1440,12 +1440,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "l2_animation"
+version = "0.1.0"
+dependencies = [
+ "glam 0.34.4",
+ "thiserror 2.0.27",
+]
+
+[[package]]
 name = "l2_assets"
 version = "0.1.0"
 dependencies = [
  "glam 0.34.4",
  "gltf",
  "image",
+ "l2_animation",
  "l2_render",
  "log",
  "thiserror 2.0.27",
@@ -1473,6 +1482,7 @@ dependencies = [
  "egui",
  "egui-winit",
  "glam 0.34.4",
+ "l2_animation",
  "l2_assets",
  "l2_audio",
  "l2_ecs",

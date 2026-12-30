@@ -16,6 +16,7 @@ use fly_camera::FlyCamera;
 use l2_engine::{
     BoxError, Engine, Game, KeyCode, Light, MeshRenderer, Model, ModelRenderer, MouseButton,
     SoundSource, Transform, WindowConfig,
+    animation::Animator,
     assets::{LoadError, ModelData, load_model},
     audio::{Group, Playback, Sound},
     ecs::{Commands, Entity},
@@ -70,7 +71,7 @@ struct Sandbox {
     level: Level,
     scene: SceneId,
     /// The model named on the command line, instead of what the scene shows.
-    exhibit: Option<(ModelRenderer, Collider)>,
+    exhibit: Option<Exhibit>,
     throw_sound: Sound,
     click_sound: Sound,
     camera: FlyCamera,
@@ -82,6 +83,8 @@ struct Sandbox {
     menu_open: bool,
     notice: Option<Notice>,
 }
+
+type Exhibit = (ModelRenderer, Collider, Animator);
 
 /// A short message that disappears by itself.
 struct Notice {
@@ -124,6 +127,7 @@ impl Game for Sandbox {
     fn fixed_update(&mut self, engine: &mut Engine) {
         let dt = engine.time.fixed_delta();
         systems::spin(&engine.world, dt);
+        systems::stroll(&engine.world, self.camera.position(), dt);
         systems::expire(&mut engine.world, dt);
         systems::play_impacts(engine);
     }
@@ -224,12 +228,16 @@ fn draw_crosshair(engine: &Engine, canvas: &mut Canvas) {
 }
 
 /// Loads a model to be shown instead of the usual one.
-fn load_exhibit(engine: &mut Engine, path: &Path) -> Result<(ModelRenderer, Collider), LoadError> {
+fn load_exhibit(engine: &mut Engine, path: &Path) -> Result<Exhibit, LoadError> {
     let mut data = load_model(path)?;
     fit(&mut data, 1.0);
     let outline = Shape::ConvexHull(Geometry::from_model(&data));
     let model = Model::upload(&data, &mut engine.renderer);
-    Ok((ModelRenderer(model), Collider::new(outline)))
+    let animator = match data.rig.clips.first() {
+        Some(clip) => Animator::new(clip.name()),
+        None => Animator::default(),
+    };
+    Ok((ModelRenderer(model), Collider::new(outline), animator))
 }
 
 /// Centers a model on the origin and scales it to a given size.

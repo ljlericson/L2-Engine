@@ -52,7 +52,7 @@ pub use shape::{Geometry, Shape};
 
 use crate::{
     PreviousTransform, Transform,
-    hierarchy::{Parent, lineage, local_transform, world_transform},
+    hierarchy::{Parent, lineage, local_transform, origin, place_in_parent, world_transform},
 };
 
 /// Makes an entity solid. Without a [`RigidBody`] it stands still, like a wall.
@@ -607,12 +607,11 @@ impl Physics {
             if !simulated.is_dynamic() || !simulated.is_enabled() {
                 continue;
             }
-            let parent = world.get::<Parent>(entity).map(|parent| parent.0);
-            let Some(parent) = parent.and_then(|parent| world_transform(world, parent)) else {
+            let Some(origin) = origin(world, entity) else {
                 continue;
             };
             body.read_simulated(simulated);
-            let local = body.transform.relative_to(&parent);
+            let local = body.transform.relative_to(&origin);
             if let Some(mut transform) = world.get_mut::<Transform>(entity) {
                 transform.translation = local.translation;
                 transform.rotation = local.rotation;
@@ -725,7 +724,7 @@ fn find_body(world: &World, entity: Entity) -> Option<(BodyComponents, Transform
         missing_previous: missing.then(|| local_transform(world, owner)),
     };
     let below = lineage(world, entity).take_while(|e| *e != owner);
-    let below: Vec<_> = below.map(|entity| local_transform(world, entity)).collect();
+    let below: Vec<_> = below.map(|entity| place_in_parent(world, entity)).collect();
     let placement = below
         .into_iter()
         .rev()

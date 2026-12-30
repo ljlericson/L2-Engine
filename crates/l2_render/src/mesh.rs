@@ -30,10 +30,22 @@ impl Bounds {
                 min: point,
                 max: point,
             })
-            .reduce(|a, b| Self {
-                min: a.min.min(b.min),
-                max: a.max.max(b.max),
-            })
+            .reduce(|a, b| a.union(b))
+    }
+
+    /// The smallest box around both.
+    pub fn union(&self, other: Self) -> Self {
+        Self {
+            min: self.min.min(other.min),
+            max: self.max.max(other.max),
+        }
+    }
+
+    pub fn corners(&self) -> [Vec3; 8] {
+        std::array::from_fn(|i| {
+            let upper = glam::BVec3::new(i & 1 != 0, i & 2 != 0, i & 4 != 0);
+            Vec3::select(upper, self.max, self.min)
+        })
     }
 
     pub fn center(&self) -> Vec3 {
@@ -45,11 +57,23 @@ impl Bounds {
     }
 }
 
+/// Which bones a vertex follows, and how much each of them matters.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct VertexSkin {
+    /// Indices into the list given to [`Scene::add_skin`](crate::Scene::add_skin).
+    pub bones: [u16; 4],
+    /// These add up to 1.
+    pub weights: [f32; 4],
+}
+
 /// Triangle mesh data on the CPU, ready to be uploaded to a renderer.
 #[derive(Clone, Debug, Default)]
 pub struct MeshData {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
+    /// One for each vertex, or empty if the mesh does not bend.
+    pub skin: Vec<VertexSkin>,
 }
 
 impl MeshData {

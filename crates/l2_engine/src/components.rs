@@ -1,12 +1,13 @@
 use std::ops::Mul;
 
-use glam::{Mat4, Quat, Vec3};
+use glam::{Affine3A, Mat4, Quat, Vec3};
 use l2_ecs::{Component, Entity, World};
 use l2_render::{MaterialHandle, MeshHandle, PointLight, Scene};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     Model,
+    animation::{drawn_bone, drawn_bones},
     hierarchy::{Parent, combine, local_transform},
 };
 
@@ -104,6 +105,8 @@ pub struct MeshRenderer {
 impl Component for MeshRenderer {}
 
 /// Draws a whole model at the entity's [`Transform`]. Entities can share one.
+///
+/// To play the model's animations, add an [`Animator`](crate::animation::Animator).
 #[derive(Clone, Debug)]
 pub struct ModelRenderer(pub Model);
 
@@ -127,14 +130,19 @@ pub(crate) fn store_previous_transforms(world: &World) {
 /// Adds every entity with a [`MeshRenderer`], [`ModelRenderer`] or [`Light`] to
 /// the scene.
 pub(crate) fn draw_entities(world: &World, alpha: f32, scene: &mut Scene) {
+    let bones = drawn_bones(world, alpha);
     // The place between the latest two fixed updates.
     let drawn = |entity, transform: &Transform, previous: Option<&PreviousTransform>, parent| {
         let parent: Option<&Parent> = parent;
         if parent.is_some() {
             return combine(world, entity, &|entity| {
                 let transform = local_transform(world, entity);
-                match world.get::<PreviousTransform>(entity) {
+                let transform = match world.get::<PreviousTransform>(entity) {
                     Some(previous) => previous.0.interpolate(&transform, alpha),
+                    None => transform,
+                };
+                match drawn_bone(world, &bones, entity) {
+                    Some(bone) => bone * transform,
                     None => transform,
                 }
             });
@@ -160,16 +168,32 @@ pub(crate) fn draw_entities(world: &World, alpha: f32, scene: &mut Scene) {
     let mut models = world.query::<(&ModelRenderer, Place)>();
     for (model, (entity, transform, previous, parent)) in models.iter() {
         if let Some(place) = drawn(entity, transform, previous, parent) {
-            let matrix = place.matrix();
-            for part in model.0.parts().iter() {
-                scene.draw(part.mesh, part.material, matrix * part.transform);
-            }
+            let bones = bones.get(&entity);
+            draw_model(&model.0, bones.map(Vec::as_slice), place.matrix(), scene);
         }
     }
     let mut lights = world.query::<(&Light, Place)>();
     for (light, (entity, transform, previous, parent)) in lights.iter() {
         if let Some(place) = drawn(entity, transform, previous, parent) {
             scene.add_light(light.0, place.translation);
+        }
+    }
+}
+
+/// Without `bones`, nothing in the model moves.
+fn draw_model(model: &Model, bones: Option<&[Affine3A]>, place: Mat4, scene: &mut Scene) {
+    let model = model.contents();
+    // The model may have been replaced since the bones were moved.
+    let bones = bones.filter(|bones| bones.len() == model.rest.len());
+    let skins = model.rig.skins.iter();
+    let skins = skins.map(|skin| scene.add_skin(&skin.matrices(bones.unwrap_or(&model.rest))));
+    let skins: Vec<_> = skins.collect();
+    for part in model.parts.iter() {
+        let (mesh, material) = (part.mesh, part.material);
+        match (part.skin, bones) {
+            (Some(skin), _) => scene.draw_skinned(mesh, material, place, skins[skin]),
+            (None, Some(bones)) => scene.draw(mesh, material, place * bones[part.bone]),
+            (None, None) => scene.draw(mesh, material, place * part.transform),
         }
     }
 }

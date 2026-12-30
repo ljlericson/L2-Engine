@@ -332,6 +332,7 @@ impl Profiler {
             only_shadows,
             draw_calls,
             triangles,
+            size: (width, height),
         } = stats;
         ui.label(format!(
             "{in_view} of {objects} objects in view, {only_shadows} only for shadows"
@@ -340,6 +341,7 @@ impl Profiler {
             "{draw_calls} draw calls, {:.2} million triangles",
             triangles as f64 / 1e6
         ));
+        ui.label(format!("{width} × {height} pixels"));
         if !self.enabled {
             return;
         }

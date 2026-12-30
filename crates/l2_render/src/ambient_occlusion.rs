@@ -3,18 +3,23 @@
 use crate::gpu_util::{bind_group, fullscreen_pass, fullscreen_pipeline, render_target, shader};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
+/// The blur needs the depth, too, and finds it faster in the same texture.
+const WITH_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
 
 pub(crate) struct AmbientOcclusion {
+    depth: wgpu::RenderPipeline,
     occlusion: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
+    enlarge: wgpu::RenderPipeline,
 }
 
 /// The textures for one screen size.
 pub(crate) struct AmbientOcclusionTargets {
-    noisy: wgpu::TextureView,
+    /// Each draws into a texture for the next, and the last one into `result`.
+    passes: [(wgpu::TextureView, wgpu::BindGroup); 3],
+    enlarge: wgpu::BindGroup,
     pub result: wgpu::TextureView,
-    occlusion_bind_group: wgpu::BindGroup,
-    blur_bind_group: wgpu::BindGroup,
 }
 
 impl AmbientOcclusion {
@@ -27,11 +32,14 @@ impl AmbientOcclusion {
                 include_str!("shaders/ambient_occlusion.wgsl"),
             ],
         );
-        let pipeline =
-            |entry_point| fullscreen_pipeline(device, &module, entry_point, FORMAT.into());
+        let pipeline = |entry_point, format: wgpu::TextureFormat| {
+            fullscreen_pipeline(device, &module, entry_point, format.into())
+        };
         Self {
-            occlusion: pipeline("fs_occlusion"),
-            blur: pipeline("fs_blur"),
+            depth: pipeline("fs_depth", DEPTH_FORMAT),
+            occlusion: pipeline("fs_occlusion", WITH_DEPTH_FORMAT),
+            blur: pipeline("fs_blur", WITH_DEPTH_FORMAT),
+            enlarge: pipeline("fs_enlarge", FORMAT),
         }
     }
 
@@ -40,47 +48,91 @@ impl AmbientOcclusion {
         device: &wgpu::Device,
         size: (u32, u32),
         frame: &wgpu::Buffer,
-        depth: &wgpu::TextureView,
+        full_depth: &wgpu::TextureView,
     ) -> AmbientOcclusionTargets {
         use wgpu::BindingResource::TextureView;
-        let target =
-            |label| render_target(device, label, size, 1, FORMAT).create_view(&Default::default());
-        let noisy = target("ambient occlusion with noise");
+        let target = |label, size, format| {
+            render_target(device, label, size, 1, format).create_view(&Default::default())
+        };
+        let group = |pipeline: &wgpu::RenderPipeline, resources: &[_]| {
+            let layout = pipeline.get_bind_group_layout(0);
+            bind_group(device, "ambient occlusion", &layout, resources)
+        };
+        let half = (size.0.div_ceil(2), size.1.div_ceil(2));
+        let depth = target("half of the depth", half, DEPTH_FORMAT);
+        let noisy = target("ambient occlusion with noise", half, WITH_DEPTH_FORMAT);
+        let smooth = target("smooth ambient occlusion", half, WITH_DEPTH_FORMAT);
+        let from_full = group(&self.depth, &[(1, TextureView(full_depth))]);
+        let from_depth = group(
+            &self.occlusion,
+            &[(0, frame.as_entire_binding()), (2, TextureView(&depth))],
+        );
+        let from_noisy = group(&self.blur, &[(3, TextureView(&noisy))]);
         AmbientOcclusionTargets {
-            occlusion_bind_group: bind_group(
-                device,
-                "ambient occlusion",
-                &self.occlusion.get_bind_group_layout(0),
-                &[(0, frame.as_entire_binding()), (1, TextureView(depth))],
+            enlarge: group(
+                &self.enlarge,
+                &[(1, TextureView(full_depth)), (3, TextureView(&smooth))],
             ),
-            blur_bind_group: bind_group(
-                device,
-                "ambient occlusion blur",
-                &self.blur.get_bind_group_layout(0),
-                &[(1, TextureView(depth)), (2, TextureView(&noisy))],
-            ),
-            result: target("ambient occlusion"),
-            noisy,
+            passes: [
+                (depth, from_full),
+                (noisy, from_depth),
+                (smooth, from_noisy),
+            ],
+            result: target("ambient occlusion", size, FORMAT),
         }
     }
 
-    pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, targets: &AmbientOcclusionTargets) {
-        let load = wgpu::LoadOp::Clear(wgpu::Color::WHITE);
+    /// If it is not `enabled`, nothing is dark.
+    pub fn draw(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        targets: &AmbientOcclusionTargets,
+        enabled: bool,
+    ) {
+        let clear = wgpu::LoadOp::Clear(wgpu::Color::WHITE);
+        if !enabled {
+            clear_pass(encoder, "no ambient occlusion", &targets.result, clear);
+            return;
+        }
+        let pipelines = [&self.depth, &self.occlusion, &self.blur];
+        for (pipeline, (target, bind_group)) in pipelines.into_iter().zip(&targets.passes) {
+            fullscreen_pass(
+                encoder,
+                "ambient occlusion",
+                target,
+                clear,
+                pipeline,
+                bind_group,
+            );
+        }
         fullscreen_pass(
             encoder,
             "ambient occlusion",
-            &targets.noisy,
-            load,
-            &self.occlusion,
-            &targets.occlusion_bind_group,
-        );
-        fullscreen_pass(
-            encoder,
-            "ambient occlusion blur",
             &targets.result,
-            load,
-            &self.blur,
-            &targets.blur_bind_group,
+            clear,
+            &self.enlarge,
+            &targets.enlarge,
         );
     }
+}
+
+fn clear_pass(
+    encoder: &mut wgpu::CommandEncoder,
+    label: &str,
+    target: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+) {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    });
 }

@@ -6,7 +6,7 @@ use l2_engine::{
     audio::Room,
     egui::{self, Slider},
     math::Vec3,
-    render::Clouds,
+    render::{Clouds, Quality},
 };
 
 use crate::{Level, Sandbox, bullets, enemies::thoughts, systems};
@@ -108,6 +108,7 @@ impl Sandbox {
             ));
             ui.checkbox(&mut settings.culling, "Leave out what is not visible");
         });
+        section(ui, "Graphics", |ui| graphics(engine, ui));
         section(ui, "Sound", |ui| {
             let audio = &mut engine.audio;
             ui.checkbox(&mut engine.acoustics.rooms, "Echoes and reverberation");
@@ -300,6 +301,39 @@ fn show_exhibit_clips(engine: &mut Engine, ui: &mut egui::Ui) {
         }
         ui.add(Slider::new(&mut animator.speed, -2.0..=2.0).text("Speed"));
     });
+}
+
+pub const PRESETS: [(&str, Quality); 3] = [
+    ("Low", Quality::LOW),
+    ("Medium", Quality::MEDIUM),
+    ("High", Quality::HIGH),
+];
+
+fn graphics(engine: &mut Engine, ui: &mut egui::Ui) {
+    let mut quality = engine.renderer.quality();
+    ui.horizontal(|ui| {
+        for (name, preset) in PRESETS {
+            ui.selectable_value(&mut quality, preset, name);
+        }
+    });
+    let auto = &mut engine.auto_resolution;
+    ui.checkbox(&mut auto.enabled, "Fewer pixels if the GPU is too slow");
+    ui.add_enabled_ui(auto.enabled, |ui| {
+        let rate = Slider::new(&mut auto.frame_rate, 30.0..=165.0).step_by(1.0);
+        ui.add(rate.text("Frames per second"));
+    });
+    ui.add(Slider::new(&mut quality.resolution, 0.25..=1.0).text("Resolution"));
+    let samples = Slider::new(&mut quality.shadow_samples, 4..=64);
+    ui.add(samples.text("Samples of shadows"));
+    let lamps = Slider::new(&mut quality.lamp_shadows, 0..=Quality::MAX_LAMP_SHADOWS);
+    ui.add(lamps.text("Lamps with shadows"));
+    ui.checkbox(&mut quality.ambient_occlusion, "Darker corners");
+    ui.add(Slider::new(&mut quality.cloud_steps, 8..=128).text("Steps through clouds"));
+    ui.add(Slider::new(&mut quality.glass_layers, 1..=16).text("Glass behind glass"));
+    ui.add(Slider::new(&mut quality.mesh_error, 0.0..=20.0).text("Error of meshes (pixels)"));
+    if quality != engine.renderer.quality() {
+        engine.renderer.set_quality(quality);
+    }
 }
 
 fn section(ui: &mut egui::Ui, title: &str, contents: impl FnOnce(&mut egui::Ui)) {

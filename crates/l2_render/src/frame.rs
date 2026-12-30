@@ -28,6 +28,7 @@ pub(crate) struct FrameRaw {
     cloud_shadow: [f32; 4],
     cloud_slope: [f32; 4],
     post: [f32; 4],
+    screen: [f32; 4],
 }
 
 pub(crate) struct FrameInputs<'a> {
@@ -42,6 +43,11 @@ pub(crate) struct FrameInputs<'a> {
     /// For each cascade, whether some of the light goes through glass.
     pub tinted: [bool; CASCADES],
     pub cloud_shadow: Option<&'a CloudShadow>,
+    /// Of the scene in pixels.
+    pub size: (u32, u32),
+    /// Whether the screen has more pixels than that.
+    pub enlarged: bool,
+    pub shadow_samples: u32,
     /// Counts up, to vary noise between frames.
     pub number: u32,
 }
@@ -71,6 +77,12 @@ impl FrameRaw {
                     ToneMapping::None => 0.0,
                     ToneMapping::Filmic => 1.0,
                 },
+                f32::from(inputs.enlarged),
+            ],
+            screen: [
+                inputs.size.0 as f32,
+                inputs.size.1 as f32,
+                inputs.shadow_samples as f32,
                 0.0,
             ],
             ..Zeroable::zeroed()

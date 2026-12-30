@@ -8,7 +8,11 @@ use l2_engine::{
 };
 
 use crate::{
-    BALLS, Sandbox, debug_panel::clock, enemies::is_fight, health::Health, pistol::MAGAZINE,
+    BALLS, Sandbox,
+    debug_panel::{PRESETS, clock},
+    enemies::is_fight,
+    health::Health,
+    pistol::MAGAZINE,
 };
 
 const HINTS: [(&str, &str); 11] = [
@@ -207,7 +211,7 @@ impl Sandbox {
             ..Default::default()
         };
         let panel = Style {
-            width: 340.0.into(),
+            width: 620.0.into(),
             max_width: Length::Fraction(0.9),
             padding: Edges::all(24.0),
             align: Align::Stretch,
@@ -225,19 +229,33 @@ impl Sandbox {
             ui.container(panel, |ui| {
                 ui.text("Paused", title);
                 let settings = &mut self.settings;
-                let time = clock(settings.time_of_day.into());
-                setting(ui, "Time of day", time, |ui| {
-                    ui.slider("time", &mut settings.time_of_day, 5.5..=18.5);
-                });
-                setting(ui, "Clouds", percent(settings.clouds.coverage), |ui| {
-                    ui.slider("clouds", &mut settings.clouds.coverage, 0.0..=1.0);
-                });
-                volume_sliders(ui, &mut engine.audio);
                 let mut clicked = false;
-                let size = format!("{:.1}", engine.ui_scale);
-                setting(ui, "Interface size", size, |ui| {
-                    clicked = size_buttons(ui, &mut engine.ui_scale);
+                let row = Style::row(24.0);
+                ui.container(row, |ui| {
+                    let time = clock(settings.time_of_day.into());
+                    setting(ui, "Time of day", time, |ui| {
+                        ui.slider("time", &mut settings.time_of_day, 5.5..=18.5);
+                    });
+                    setting(ui, "Clouds", percent(settings.clouds.coverage), |ui| {
+                        ui.slider("clouds", &mut settings.clouds.coverage, 0.0..=1.0);
+                    });
                 });
+                ui.container(row, |ui| volume_sliders(ui, &mut engine.audio));
+                ui.container(row, |ui| {
+                    let quality = engine.renderer.quality();
+                    let preset = PRESETS.iter().find(|(_, preset)| *preset == quality);
+                    let preset = preset.map_or("custom", |(name, _)| name).to_lowercase();
+                    setting(ui, "Graphics", preset, |ui| {
+                        clicked |= graphics_buttons(ui, engine);
+                    });
+                    let size = format!("{:.1}", engine.ui_scale);
+                    setting(ui, "Interface size", size, |ui| {
+                        clicked |= size_buttons(ui, &mut engine.ui_scale);
+                    });
+                });
+                let auto = &mut engine.auto_resolution;
+                let label = format!("Fewer pixels to keep {:.0} FPS", auto.frame_rate);
+                clicked |= ui.checkbox(&label, &mut auto.enabled);
                 clicked |= ui.checkbox("Debug window (F1)", &mut settings.panel_open);
                 ui.container(Style::row(8.0), |ui| {
                     if wide_button(ui, "Resume") {
@@ -281,9 +299,11 @@ fn show_defeat(ui: &mut Ui) {
     });
 }
 
-/// The name of a setting on the left and its value on the right, above its control.
+/// The name of a setting on the left and its value on the right, above its control. It
+/// shares its row evenly with another one.
 fn setting(ui: &mut Ui, name: &str, value: String, control: impl FnOnce(&mut Ui)) {
     let group = Style {
+        width: Length::Fraction(0.5),
         align: Align::Stretch,
         ..Style::column(2.0)
     };
@@ -329,6 +349,20 @@ fn wide_button(ui: &mut Ui, label: &str) -> bool {
         ..Default::default()
     };
     ui.container(cell, |ui| clicked = ui.button(label));
+    clicked
+}
+
+/// Returns whether one was clicked.
+fn graphics_buttons(ui: &mut Ui, engine: &mut Engine) -> bool {
+    let mut clicked = false;
+    ui.container(Style::row(8.0), |ui| {
+        for (name, preset) in PRESETS {
+            if ui.button(name) {
+                engine.renderer.set_quality(preset);
+                clicked = true;
+            }
+        }
+    });
     clicked
 }
 

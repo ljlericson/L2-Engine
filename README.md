@@ -8,10 +8,15 @@ On Linux, building needs the development files of ALSA: `alsa-lib-devel` on Fedo
 or `libasound2-dev` on Debian and Ubuntu.
 
 ```sh
-cargo run                 # open the sandbox scene
+cargo run --release       # open the sandbox scene
+cargo run                 # the same, faster to build but slower to play
 cargo run -- model.glb    # show your own glTF model in it, with its animations
 cargo test --workspace    # needs a GPU, or a software Vulkan driver like llvmpipe
 ```
+
+The sandbox chooses low quality for graphics that are built into a processor, and high
+quality for graphics cards. The menu can change that. If the GPU still cannot keep up with 60
+frames per second, the scene is drawn with fewer pixels until it can.
 
 Sandbox controls: click to look around with the mouse, and Escape to get the cursor
 back with the menu. WASD to walk, Shift to run, Space to jump, C to crouch, and V to
@@ -61,7 +66,7 @@ change log levels.
 | `crates/l2_audio` | Sound: a mixer with positional effects for headphones and stereo speakers, sound that takes time to arrive (Doppler effect), echoes and reverberation, and streamed music. Uses [cpal](https://github.com/RustAudio/cpal) for the device and [symphonia](https://github.com/pdeljanov/Symphonia) to decode WAV, Ogg Vorbis, FLAC and MP3. |
 | `crates/l2_ecs` | Entity component system: worlds, components, queries and commands. |
 | `crates/l2_navigation` | Finds ways for people through a world with several floors. Independent of physics. |
-| `crates/l2_render` | Physically based renderer: materials, glass that tints, bends and blurs what is behind it, sun and point lights with soft shadows, sky, volumetric clouds, ambient occlusion, bloom, tone mapping and a 2D canvas on top. On the GPU, it also moves the surfaces of characters, particles such as smoke, sparks and fire, and liquids that flow, form pools and leave stains. Leaves out what cannot be seen, and measures how long the GPU takes. Independent of windowing. |
+| `crates/l2_render` | Physically based renderer: materials, glass that tints, bends and blurs what is behind it, sun and point lights with soft shadows, sky, volumetric clouds, ambient occlusion, bloom, tone mapping and a 2D canvas on top. On the GPU, it also moves the surfaces of characters, particles such as smoke, sparks and fire, and liquids that flow, form pools and leave stains. Leaves out what cannot be seen, shows simpler versions of distant meshes, has settings from low to high quality, and measures how long the GPU takes. Independent of windowing. |
 | `crates/l2_ui` | User interface for games: layout (using [taffy](https://github.com/DioxusLabs/taffy)), text (using [cosmic-text](https://github.com/pop-os/cosmic-text)), buttons, sliders and menus. Includes the font Open Sans under the [Apache License](crates/l2_ui/fonts/LICENSE-OpenSans.txt). |
-| `crates/l2_engine` | Main loop, window, input, timing, parent and child entities, animated characters and their physical bodies (ragdolls that keep their balance), a character controller, characters that find their way, see and hear, acoustics that follow from the surroundings, emitters for particles and liquids, scene files (using [RON](https://github.com/ron-rs/ron)) and live reloading, a profiler, physics (using [rapier](https://rapier.rs)), debug windows (using [egui](https://www.egui.rs)), the `Game` trait and built-in components. |
+| `crates/l2_engine` | Main loop, window, input, timing, parent and child entities, animated characters and their physical bodies (ragdolls that keep their balance), a character controller, characters that find their way, see and hear, acoustics that follow from the surroundings, emitters for particles and liquids, scene files (using [RON](https://github.com/ron-rs/ron)) and live reloading, a profiler, a resolution that adapts to the speed of the GPU, physics (using [rapier](https://rapier.rs)), debug windows (using [egui](https://www.egui.rs)), the `Game` trait and built-in components. |
 | `sandbox` | Small scene for trying out engine features. |

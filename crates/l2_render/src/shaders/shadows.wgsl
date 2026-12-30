@@ -51,6 +51,12 @@ fn find_in_sun_maps(position: vec3f, normal: vec3f, noise: f32) -> SunPlace {
     return place;
 }
 
+// How often to look at a shadow map within a radius in pixels of the map. Each time covers
+// 2x2 pixels, so small areas do not need many.
+fn enough_samples(radius: f32, most: u32) -> u32 {
+    return min(u32(6.0 + 4.0 * radius), most);
+}
+
 // How much sunlight gets past the objects of the scene, from 0 to 1.
 //
 // The blur grows with the distance between the point and whatever blocks the
@@ -81,9 +87,12 @@ fn sun_visibility(position: vec3f, normal: vec3f, pixel: vec2f) -> f32 {
     let search_radius = clamp(frame.to_sun.w * 20.0, 2.0 * texel, max_radius);
     var blocker_depth = 0.0;
     var blockers = 0.0;
-    const SEARCH_SAMPLES = 16u;
-    for (var i = 0u; i < SEARCH_SAMPLES; i++) {
-        let offset = disk_sample(i, SEARCH_SAMPLES, noise) * search_radius;
+    let most_samples = u32(frame.screen.z);
+    let search_samples = most_samples / 2u;
+    var direction = first_direction(noise);
+    for (var i = 0u; i < search_samples; i++) {
+        let offset = direction * disk_radius(i, search_samples) * search_radius;
+        direction = next_direction(direction);
         let sample_uv = uv + offset * vec2f(1.0, -1.0) / width;
         let sample = textureLoad(shadow_map, vec2i(sample_uv * map_size), cascade, 0);
         if sample < depth + dot(offset, slope) {
@@ -96,17 +105,23 @@ fn sun_visibility(position: vec3f, normal: vec3f, pixel: vec2f) -> f32 {
     }
     let distance = max(depth - blocker_depth / blockers, 0.0) * depth_range;
     let radius = clamp(distance * frame.to_sun.w, 1.25 * texel, max_radius);
+    // Everything around is in shadow, too.
+    if blockers == f32(search_samples) && radius <= search_radius {
+        return 0.0;
+    }
 
     var visibility = 0.0;
-    const FILTER_SAMPLES = 32u;
-    for (var i = 0u; i < FILTER_SAMPLES; i++) {
-        let offset = disk_sample(i, FILTER_SAMPLES, noise) * radius;
+    let samples = enough_samples(radius / texel, most_samples);
+    direction = first_direction(noise);
+    for (var i = 0u; i < samples; i++) {
+        let offset = direction * disk_radius(i, samples) * radius;
+        direction = next_direction(direction);
         let sample_uv = uv + offset * vec2f(1.0, -1.0) / width;
         visibility += textureSampleCompareLevel(
             shadow_map, shadow_sampler, sample_uv, cascade, depth + dot(offset, slope)
         );
     }
-    return visibility / f32(FILTER_SAMPLES);
+    return visibility / f32(samples);
 }
 
 // The color that sunlight takes on in glass and the like. Works like `sun_visibility`.
@@ -127,9 +142,9 @@ fn sun_tint(position: vec3f, normal: vec3f, pixel: vec2f) -> vec3f {
     let search_radius = clamp(frame.to_sun.w * 20.0, 1.5 * texel, max_radius);
     var glass_depth = 0.0;
     var glass = 0.0;
-    const SEARCH_SAMPLES = 8u;
-    for (var i = 0u; i < SEARCH_SAMPLES; i++) {
-        let offset = disk_sample(i, SEARCH_SAMPLES, noise) * search_radius;
+    let search_samples = u32(frame.screen.z) / 4u;
+    for (var i = 0u; i < search_samples; i++) {
+        let offset = disk_sample(i, search_samples, noise) * search_radius;
         let sample_uv = uv + offset * vec2f(1.0, -1.0) / info.x;
         let sample = textureLoad(sun_tint_map, vec2i(sample_uv * map_size), place.cascade, 0).a;
         if sample < depth {
@@ -143,13 +158,13 @@ fn sun_tint(position: vec3f, normal: vec3f, pixel: vec2f) -> vec3f {
     let distance = (depth - glass_depth / glass) * info.y;
     let radius = clamp(distance * frame.to_sun.w, texel, max_radius);
     var tint = vec3f(0.0);
-    const FILTER_SAMPLES = 16u;
-    for (var i = 0u; i < FILTER_SAMPLES; i++) {
-        let offset = disk_sample(i, FILTER_SAMPLES, noise) * radius;
+    let samples = u32(frame.screen.z) / 2u;
+    for (var i = 0u; i < samples; i++) {
+        let offset = disk_sample(i, samples, noise) * radius;
         let sample_uv = uv + offset * vec2f(1.0, -1.0) / info.x;
         tint += textureSampleLevel(sun_tint_map, linear_sampler, sample_uv, place.cascade, 0.0).rgb;
     }
-    return tint / f32(FILTER_SAMPLES);
+    return tint / f32(samples);
 }
 
 // How much sunlight gets through the clouds, from 0 to 1.
@@ -202,9 +217,11 @@ fn light_visibility(light: PointLight, position: vec3f, normal: vec3f, pixel: ve
     let search_radius = clamp(light.color.w * 4.0, 2.0 * texel, max(max_radius, 2.0 * texel));
     var penumbra = 0.0;
     var blockers = 0.0;
-    const SEARCH_SAMPLES = 12u;
-    for (var i = 0u; i < SEARCH_SAMPLES; i++) {
-        let offset = disk_sample(i, SEARCH_SAMPLES, noise) * search_radius;
+    let search_samples = u32(frame.screen.z * 0.375);
+    var turn = first_direction(noise);
+    for (var i = 0u; i < search_samples; i++) {
+        let offset = turn * disk_radius(i, search_samples) * search_radius;
+        turn = next_direction(turn);
         let direction = from_light + right * offset.x + up * offset.y;
         let surface = direction * facing / min(dot(direction, normal), 0.5 * facing);
         let depth = cube_depth(surface, near, bias);
@@ -220,16 +237,21 @@ fn light_visibility(light: PointLight, position: vec3f, normal: vec3f, pixel: ve
         return 1.0;
     }
     let radius = clamp(penumbra / blockers * light.color.w, 1.25 * texel, max(max_radius, 1.25 * texel));
+    if blockers == f32(search_samples) && radius <= search_radius {
+        return 0.0;
+    }
 
     var visibility = 0.0;
-    const FILTER_SAMPLES = 24u;
-    for (var i = 0u; i < FILTER_SAMPLES; i++) {
-        let offset = disk_sample(i, FILTER_SAMPLES, noise) * radius;
+    let samples = enough_samples(radius / texel, u32(frame.screen.z * 0.75));
+    turn = first_direction(noise);
+    for (var i = 0u; i < samples; i++) {
+        let offset = turn * disk_radius(i, samples) * radius;
+        turn = next_direction(turn);
         let direction = from_light + right * offset.x + up * offset.y;
         let surface = direction * facing / min(dot(direction, normal), 0.5 * facing);
         visibility += textureSampleCompareLevel(
             light_shadow_maps, shadow_sampler, direction, map, cube_depth(surface, near, bias)
         );
     }
-    return visibility / f32(FILTER_SAMPLES);
+    return visibility / f32(samples);
 }

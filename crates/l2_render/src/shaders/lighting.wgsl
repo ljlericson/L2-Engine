@@ -76,9 +76,13 @@ fn direct_light(surface: Surface, position: vec3f, normal: vec3f, pixel: vec2f) 
         // Falls to zero at the end of the range without a visible edge.
         let fade = 1.0 - fraction * fraction;
         let falloff = fade * fade / max(distance_squared, max(radius * radius, 1e-4));
+        let visibility = light_visibility(source, position, normal, pixel);
+        if visibility == 0.0 {
+            continue;
+        }
         let distance = sqrt(distance_squared);
         light += source.color.rgb * falloff
-            * light_visibility(source, position, normal, pixel)
+            * visibility
             * reflected_light(surface, offset / distance, normalize(highlight), radius / distance);
     }
     return light;

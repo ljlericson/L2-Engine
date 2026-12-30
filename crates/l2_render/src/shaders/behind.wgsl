@@ -3,6 +3,30 @@
 @group(0) @binding(1) var scene_texture: texture_2d<f32>;
 @group(0) @binding(2) var depth_texture: texture_depth_multisampled_2d;
 @group(0) @binding(3) var linear_sampler: sampler;
+// The scene together with the glass that was already drawn.
+@group(0) @binding(4) var samples: texture_multisampled_2d<f32>;
+
+fn average(pixel: vec2i) -> vec3f {
+    let count = i32(textureNumSamples(samples));
+    var sum = vec3f(0.0);
+    for (var i = 0; i < count; i++) {
+        sum += textureLoad(samples, pixel, i).rgb;
+    }
+    return sum / f32(count);
+}
+
+// Like `fs_copy`, but with that glass.
+@fragment
+fn fs_copy_samples(in: FullscreenOutput) -> @location(0) vec4f {
+    let pixel = vec2i(in.position.xy);
+    let depth = textureLoad(depth_texture, pixel, 0);
+    return vec4f(average(pixel), depth / frame.camera_forward.w);
+}
+
+@fragment
+fn fs_finish(in: FullscreenOutput) -> @location(0) vec4f {
+    return vec4f(average(vec2i(in.position.xy)), 1.0);
+}
 
 @fragment
 fn fs_copy(in: FullscreenOutput) -> @location(0) vec4f {

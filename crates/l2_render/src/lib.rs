@@ -25,10 +25,12 @@ mod mesh;
 mod particles;
 mod pipelines;
 mod post;
+mod quality;
 mod random;
 mod renderer;
 mod scene;
 mod shadows;
+mod simplify;
 mod skinning;
 mod solids;
 mod surface;
@@ -45,6 +47,7 @@ pub use liquid::{Liquid, LiquidBurst};
 pub use material::Material;
 pub use mesh::{Bounds, MeshData, Vertex, VertexSkin};
 pub use particles::{ParticleBurst, ParticleLook};
+pub use quality::Quality;
 pub use renderer::{FrameStats, MaterialHandle, MeshHandle, Renderer, TextureHandle};
 pub use scene::{
     Atmosphere, Clouds, LightInstance, MeshInstance, PointLight, Scene, SkinInstance, Sky, Sun,

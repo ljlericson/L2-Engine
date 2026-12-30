@@ -9,7 +9,6 @@ use crate::{Bounds, Camera, gpu_util::extent};
 
 pub(crate) const CASCADES: usize = 4;
 pub(crate) const MAP_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const MAP_SIZE: u32 = 2048;
 
 /// Shadows this close to the camera share the first cascade.
 const FIRST_SPLIT_NEAR: f32 = 1.0;
@@ -21,11 +20,13 @@ pub(crate) struct Cascade {
     /// The area covered, in meters.
     pub width: f32,
     pub depth_range: f32,
+    /// The size of the map in pixels.
+    map_size: u32,
 }
 
 impl Cascade {
     pub fn texel_size(&self) -> f32 {
-        self.width / MAP_SIZE as f32
+        self.width / self.map_size as f32
     }
 
     /// Whether any part of a sphere may be on the map. What is behind everything that is
@@ -47,13 +48,14 @@ pub(crate) struct Cascades {
 }
 
 impl Cascades {
-    /// Fits shadow maps to the view up to `distance`. `casters` holds a bounding
-    /// sphere for everything that casts shadows.
+    /// Fits shadow maps that are `map_size` pixels wide to the view up to `distance`.
+    /// `casters` holds a bounding sphere for everything that casts shadows.
     pub fn new(
         camera: &Camera,
         aspect: f32,
         to_sun: Vec3,
         distance: f32,
+        map_size: u32,
         casters: impl Iterator<Item = (Vec3, f32)>,
     ) -> Self {
         let forward = -to_sun;
@@ -89,7 +91,7 @@ impl Cascades {
             // Leave room for the blur, which reads beyond the edge.
             let width = 2.0 * radius * 1.15;
             // Moving in whole texels also prevents shimmering.
-            let texel = width / MAP_SIZE as f32;
+            let texel = width / map_size as f32;
             let snap = |axis: Vec3| (axis.dot(center) / texel).floor() * texel;
             let (x, y) = (snap(right), snap(up));
             let middle = forward.dot(center);
@@ -108,6 +110,7 @@ impl Cascades {
                 matrix,
                 width,
                 depth_range,
+                map_size,
             }
         });
         Self {
@@ -141,11 +144,11 @@ pub(crate) struct ShadowMaps {
 }
 
 impl ShadowMaps {
-    pub fn new(device: &wgpu::Device) -> Self {
+    pub fn new(device: &wgpu::Device, size: u32) -> Self {
         let texture = crate::gpu_util::texture(
             device,
             "shadow maps",
-            extent(MAP_SIZE, MAP_SIZE, CASCADES as u32),
+            extent(size, size, CASCADES as u32),
             1,
             MAP_FORMAT,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
@@ -190,7 +193,14 @@ mod tests {
         let aspect = 16.0 / 9.0;
         let to_sun = Vec3::new(0.3, 0.8, -0.2).normalize();
         let caster = camera.position + to_sun * 500.0;
-        let cascades = Cascades::new(&camera, aspect, to_sun, 100.0, [(caster, 2.0)].into_iter());
+        let cascades = Cascades::new(
+            &camera,
+            aspect,
+            to_sun,
+            100.0,
+            2048,
+            [(caster, 2.0)].into_iter(),
+        );
 
         let tan = (camera.fov_y / 2.0).tan();
         for depth in [0.1, 1.0, 5.0, 20.0, 60.0, 99.0] {
@@ -236,8 +246,8 @@ mod tests {
                 position: Vec3::X * x,
                 ..Default::default()
             };
-            let cascades = Cascades::new(&camera, 1.0, to_sun, 100.0, std::iter::empty());
-            cascades.cascades[0].matrix.project_point3(Vec3::ZERO).x * MAP_SIZE as f32 / 2.0
+            let cascades = Cascades::new(&camera, 1.0, to_sun, 100.0, 2048, std::iter::empty());
+            cascades.cascades[0].matrix.project_point3(Vec3::ZERO).x * 1024.0
         };
         let shift = origin_in_texels(0.0123) - origin_in_texels(0.0);
         assert!((shift - shift.round()).abs() < 0.01, "shifted by {shift}");

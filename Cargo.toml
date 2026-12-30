@@ -67,6 +67,11 @@ thiserror = "2.0"
 wgpu = "31.0"
 winit = "0.30"
 
+# A little optimization makes our own code several times faster, and it is still quick to
+# build and easy to debug.
+[profile.dev]
+opt-level = 1
+
 # Unoptimized dependencies make debug builds of a renderer painfully slow, and
 # they are only compiled once, so optimize them while keeping our own code fast
 # to rebuild and easy to debug.

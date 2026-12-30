@@ -7,7 +7,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 
 use crate::{
-    LightInstance,
+    LightInstance, Quality,
     camera::ViewVolume,
     gpu_util::{extent, texture},
     shadows::MAP_FORMAT,
@@ -16,10 +16,8 @@ use crate::{
 /// Lights in view. Must match the array in `shadows.wgsl`.
 pub(crate) const MAX_LIGHTS: usize = 256;
 /// Lights in view that cast shadows.
-pub(crate) const MAX_SHADOWED: usize = 8;
+pub(crate) const MAX_SHADOWED: usize = Quality::MAX_LAMP_SHADOWS as usize;
 pub(crate) const FACES: usize = 6;
-
-const MAP_SIZE: u32 = 512;
 
 /// Mirrors `PointLight` in `shadows.wgsl`, which explains the fields.
 #[repr(C)]
@@ -30,8 +28,7 @@ pub(crate) struct LightRaw {
     shadow: [f32; 4],
 }
 
-/// Chooses the lights to draw, most important first. Those that cast shadows are
-/// assigned consecutive shadow maps.
+/// Chooses the lights to draw, most important first.
 pub(crate) fn select<'a>(lights: &'a [LightInstance], view: &ViewVolume) -> Vec<&'a LightInstance> {
     let importance = |instance: &LightInstance| {
         let distance = instance.position.distance_squared(view.origin);
@@ -51,16 +48,18 @@ pub(crate) fn select<'a>(lights: &'a [LightInstance], view: &ViewVolume) -> Vec<
     visible
 }
 
-/// The lights of a selection that get a shadow map, in the order of the maps.
+/// The lights of a selection that get a shadow map, of which there are at most `count`.
 pub(crate) fn shadowed<'a>(
     selected: &'a [&'a LightInstance],
+    count: u32,
 ) -> impl Iterator<Item = &'a LightInstance> {
     let casts = selected.iter().filter(|instance| instance.light.shadows);
-    casts.take(MAX_SHADOWED).copied()
+    casts.take((count as usize).min(MAX_SHADOWED)).copied()
 }
 
-pub(crate) fn to_raw(selected: &[&LightInstance]) -> Vec<LightRaw> {
-    let mut maps = 0..MAX_SHADOWED;
+/// `maps` are the shadow maps of the first lights that cast shadows.
+pub(crate) fn to_raw(selected: &[&LightInstance], maps: &[usize]) -> Vec<LightRaw> {
+    let mut maps = maps.iter();
     selected
         .iter()
         .map(|instance| {
@@ -70,7 +69,7 @@ pub(crate) fn to_raw(selected: &[&LightInstance]) -> Vec<LightRaw> {
                 position: instance.position.extend(light.range).to_array(),
                 color: light.color.extend(light.radius.max(0.0)).to_array(),
                 shadow: [
-                    map.map_or(-1.0, |map| map as f32),
+                    map.map_or(-1.0, |map| *map as f32),
                     near_plane(instance),
                     0.0,
                     0.0,
@@ -117,7 +116,18 @@ pub(crate) fn sides(instance: &LightInstance) -> [(Mat4, ViewVolume); FACES] {
     })
 }
 
+/// What a shadow map shows depends on this part of a light.
+type Source = (Vec3, f32);
+
+/// The light and the objects that it sees.
+type Contents = (Source, u64);
+
 pub(crate) struct LightShadowMaps {
+    size: u32,
+    /// The light of each cube.
+    sources: Vec<Option<Source>>,
+    /// What was drawn onto each side.
+    contents: Vec<Option<Contents>>,
     /// One view per side of each cube.
     pub sides: Vec<wgpu::TextureView>,
     pub all: wgpu::TextureView,
@@ -126,10 +136,14 @@ pub(crate) struct LightShadowMaps {
 }
 
 impl LightShadowMaps {
-    pub fn new(device: &wgpu::Device) -> Self {
+    /// `size` is the width of each side in pixels.
+    pub fn new(device: &wgpu::Device, size: u32) -> Self {
         // Something has to be bound even if there are no lights.
         let (sides, all) = create_maps(device, 1, 1);
         Self {
+            size,
+            sources: Vec::new(),
+            contents: Vec::new(),
             sides,
             all,
             sampler: device.create_sampler(&wgpu::SamplerDescriptor {
@@ -141,13 +155,48 @@ impl LightShadowMaps {
 
     /// Makes room for a number of lights. Returns whether that replaced the maps.
     pub fn reserve(&mut self, device: &wgpu::Device, count: usize) -> bool {
-        let is_placeholder = self.all.texture().width() < MAP_SIZE;
-        if count == 0 || (!is_placeholder && count * FACES <= self.sides.len()) {
+        if count <= self.sources.len() {
             return false;
         }
         let count = count.next_power_of_two().min(MAX_SHADOWED);
-        (self.sides, self.all) = create_maps(device, MAP_SIZE, count as u32);
+        (self.sides, self.all) = create_maps(device, self.size, count as u32);
+        self.sources = vec![None; count];
+        self.contents = vec![None; count * FACES];
         true
+    }
+
+    /// Chooses a map for each light, which are no more than there is room for. A light keeps
+    /// its map for as long as it does not move, so that it may not have to be drawn again.
+    pub fn assign(&mut self, lights: &[&LightInstance]) -> Vec<usize> {
+        let sources = lights
+            .iter()
+            .map(|light| (light.position, near_plane(light)));
+        let sources: Vec<_> = sources.collect();
+        let mut free = vec![true; self.sources.len()];
+        let mut keep = |source: &Source| {
+            let is_same = |i: &usize| free[*i] && self.sources[*i] == Some(*source);
+            let map = (0..free.len()).find(is_same)?;
+            free[map] = false;
+            Some(map)
+        };
+        let maps: Vec<_> = sources.iter().map(&mut keep).collect();
+        let mut free = (0..free.len()).filter(|i| free[*i]);
+        let maps = maps.into_iter().zip(sources).map(|(map, source)| {
+            let map = map.or_else(|| free.next()).expect("there is enough room");
+            self.sources[map] = Some(source);
+            map
+        });
+        maps.collect()
+    }
+
+    /// Notes what is about to be drawn onto a side, or `None` if that changes all the time.
+    /// Returns `false` if it is already there.
+    pub fn needs(&mut self, side: usize, objects: Option<u64>) -> bool {
+        let source = self.sources[side / FACES];
+        let contents = source.zip(objects);
+        let is_known = contents.is_some() && contents == self.contents[side];
+        self.contents[side] = contents;
+        !is_known
     }
 }
 
@@ -215,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn a_limited_number_of_lights_get_consecutive_shadow_maps() {
+    fn a_limited_number_of_lights_get_shadow_maps() {
         let lights: Vec<_> = (0..20)
             .map(|i| {
                 let shadows = i % 2 == 0;
@@ -229,10 +278,31 @@ mod tests {
             })
             .collect();
         let selected: Vec<_> = lights.iter().collect();
-        let maps: Vec<_> = to_raw(&selected).iter().map(|raw| raw.shadow[0]).collect();
-        assert_eq!(maps[..5], [0.0, -1.0, 1.0, -1.0, 2.0]);
-        assert_eq!(maps[14..], [7.0, -1.0, -1.0, -1.0, -1.0, -1.0]);
-        assert_eq!(shadowed(&selected).count(), MAX_SHADOWED);
+        let raw = to_raw(&selected, &[2, 0, 1]);
+        let maps: Vec<_> = raw.iter().map(|raw| raw.shadow[0]).collect();
+        assert_eq!(maps[..5], [2.0, -1.0, 0.0, -1.0, 1.0]);
+        assert_eq!(maps[5..], [-1.0; 15]);
+        assert_eq!(shadowed(&selected, 3).count(), 3);
+        assert_eq!(shadowed(&selected, 100).count(), MAX_SHADOWED);
+    }
+
+    #[test]
+    fn shadow_maps_are_only_drawn_again_when_they_changed() {
+        let gpu = crate::GpuContext::headless().expect("this test needs a graphics adapter");
+        let mut maps = LightShadowMaps::new(&gpu.device, 16);
+        assert!(maps.reserve(&gpu.device, 3) && !maps.reserve(&gpu.device, 4));
+        let [a, b, c] = [1.0, 2.0, 3.0].map(|x| light(Vec3::X * x, PointLight::default()));
+        assert_eq!(maps.assign(&[&a, &b]), [0, 1]);
+        assert!(maps.needs(6, Some(7)) && !maps.needs(6, Some(7)));
+        // Another order, and a new light.
+        assert_eq!(maps.assign(&[&c, &b, &a]), [2, 1, 0]);
+        assert!(!maps.needs(6, Some(7)) && maps.needs(6, Some(8)));
+        // What always changes is always drawn, also once afterwards.
+        assert!(maps.needs(6, None) && maps.needs(6, None) && maps.needs(6, Some(8)));
+        // The map belongs to another light now.
+        let moved = light(Vec3::Y, PointLight::default());
+        assert_eq!(maps.assign(&[&a, &moved, &c]), [0, 1, 2]);
+        assert!(maps.needs(6, Some(8)));
     }
 
     #[test]

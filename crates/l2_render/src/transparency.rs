@@ -16,8 +16,8 @@ use crate::{
     Bounds, Material, TextureHandle,
     camera::ViewVolume,
     gpu_util::{
-        HDR_FORMAT, bind_group, extent, fullscreen_pass, fullscreen_pipeline, layout,
-        linear_sampler, render_target, shader, texture,
+        HDR_FORMAT, bind_group, extent, fullscreen_pipeline, layout, linear_sampler, render_target,
+        shader, texture,
     },
     pipelines::{DEPTH_FORMAT, MeshPipeline, Pipelines, SAMPLES, faces, multisample},
     shadows::CASCADES,
@@ -26,9 +26,9 @@ use crate::{
 /// The colors change slowly, so this is smaller than the shadow maps.
 const TINT_MAP_SIZE: u32 = 1024;
 
-/// How often the picture is copied in each frame. Beyond that, some glass is missing when it
-/// is seen through other glass.
-const MOST_COPIES: usize = 6;
+/// How far beyond a surface the picture is still up to date, relative to its size. Glass
+/// can bend light from there. Even farther away, only other glass is missing.
+const MARGIN: f32 = 0.15;
 
 /// Above this, glass visibly blurs what is behind it.
 const CLEAR_ROUGHNESS: f32 = 0.1;
@@ -63,20 +63,97 @@ fn has_metal_map(material: &Material<TextureHandle>) -> bool {
 }
 
 /// A part of the picture, from (-1, -1) to (1, 1).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Area {
     min: [f32; 2],
     max: [f32; 2],
 }
 
 impl Area {
+    pub const EMPTY: Self = Self {
+        min: [0.0; 2],
+        max: [0.0; 2],
+    };
+
+    /// Contains everything in a transformed box, which is itself within a sphere.
+    pub fn of_box(bounds: Bounds, transform: Mat4, sphere: (Vec3, f32), view: &ViewVolume) -> Self {
+        /// Closer than this, the position on the screen makes no sense.
+        const NEAR: f32 = 0.01;
+
+        let around = Self::of_sphere(sphere, view);
+        let mut area = Self {
+            min: [f32::INFINITY; 2],
+            max: [f32::NEG_INFINITY; 2],
+        };
+        for corner in bounds.corners() {
+            let offset = transform.transform_point3(corner) - view.origin;
+            let depth = offset.dot(view.forward);
+            if depth.is_nan() || depth < NEAR {
+                return around;
+            }
+            let place = [
+                offset.dot(view.right) / (depth * view.tan_x),
+                offset.dot(view.up) / (depth * view.tan_y),
+            ];
+            for (i, place) in place.into_iter().enumerate() {
+                area.min[i] = area.min[i].min(place);
+                area.max[i] = area.max[i].max(place);
+            }
+        }
+        for i in 0..2 {
+            area.min[i] = area.min[i].max(around.min[i]);
+            area.max[i] = area.max[i].min(around.max[i]);
+        }
+        match area.is_empty() {
+            true => Self::EMPTY,
+            false => area,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        (0..2).any(|i| self.min[i] >= self.max[i])
+    }
+
+    /// Contains both.
+    fn union(self, other: Self) -> Self {
+        match (self.is_empty(), other.is_empty()) {
+            (true, _) => other,
+            (_, true) => self,
+            _ => Self {
+                min: [0, 1].map(|i| self.min[i].min(other.min[i])),
+                max: [0, 1].map(|i| self.max[i].max(other.max[i])),
+            },
+        }
+    }
+
+    pub fn around(areas: impl IntoIterator<Item = Self>) -> Self {
+        areas.into_iter().fold(Self::EMPTY, Self::union)
+    }
+
+    /// The pixels of a picture that are in it or close to it: the position of the first one,
+    /// and the size.
+    fn pixels(&self, size: (u32, u32), margin: f32) -> Option<[u32; 4]> {
+        if self.is_empty() {
+            return None;
+        }
+        // Rows are counted from the top.
+        let sides = [
+            (self.min[0], self.max[0], size.0),
+            (-self.max[1], -self.min[1], size.1),
+        ];
+        let [x, y] = sides.map(|(min, max, size)| {
+            let place = |x: f32| (x / 2.0 + 0.5).clamp(0.0, 1.0) * size as f32;
+            // One more pixel for whatever is only partly in it.
+            let start = (place(min - margin) as u32).saturating_sub(1);
+            let end = (place(max + margin) as u32 + 2).min(size);
+            (start, end.saturating_sub(start))
+        });
+        (x.1 > 0 && y.1 > 0).then_some([x.0, y.0, x.1, y.1])
+    }
     /// Contains everything in a sphere. It is empty if none of it can be seen.
     pub fn of_sphere((center, radius): (Vec3, f32), view: &ViewVolume) -> Self {
         if !view.contains(center, radius) {
-            return Self {
-                min: [0.0; 2],
-                max: [0.0; 2],
-            };
+            return Self::EMPTY;
         }
         let offset = center - view.origin;
         let nearest = offset.dot(view.forward) - radius;
@@ -99,9 +176,8 @@ impl Area {
     }
 
     fn overlaps(&self, other: &Self) -> bool {
-        let is_empty = |area: &Self| area.min[0] >= area.max[0];
-        !is_empty(self)
-            && !is_empty(other)
+        !self.is_empty()
+            && !other.is_empty()
             && (0..2).all(|i| self.min[i] < other.max[i] && other.min[i] < self.max[i])
     }
 }
@@ -121,12 +197,14 @@ pub(crate) fn distance_to_box(point: Vec3, bounds: Bounds, transform: Mat4) -> f
 
 /// Splits things into steps, before each of which the picture has to be copied. `things` are
 /// where each one is, and whether it looks at the picture, from the farthest to the nearest.
-pub(crate) fn steps(things: &[(Area, bool)]) -> Vec<Range<usize>> {
+/// If there would be more than `most` steps, some glass is missing when it is seen through
+/// other glass.
+pub(crate) fn steps(things: &[(Area, bool)], most: usize) -> Vec<Range<usize>> {
     let mut steps = Vec::new();
     let mut start = 0;
     for (i, (area, looks)) in things.iter().enumerate() {
         let is_covered = |(other, _): &(Area, bool)| other.overlaps(area);
-        if *looks && steps.len() + 1 < MOST_COPIES && things[start..i].iter().any(is_covered) {
+        if *looks && steps.len() + 1 < most && things[start..i].iter().any(is_covered) {
             steps.push(start..i);
             start = i;
         }
@@ -147,6 +225,8 @@ pub(crate) struct TransparencyRenderer {
     clear: Passes,
     bending: Passes,
     copy: wgpu::RenderPipeline,
+    copy_samples: wgpu::RenderPipeline,
+    finish: wgpu::RenderPipeline,
     shrink: wgpu::RenderPipeline,
     fill: wgpu::RenderPipeline,
     pub sun_tint: wgpu::RenderPipeline,
@@ -162,7 +242,10 @@ pub(crate) struct TransparencyTargets {
     pub front: wgpu::TextureView,
     behind: wgpu::TextureView,
     mips: Vec<wgpu::TextureView>,
+    size: (u32, u32),
     copy: wgpu::BindGroup,
+    copy_samples: wgpu::BindGroup,
+    finish: wgpu::BindGroup,
     /// Each makes the next mip.
     shrink: Vec<wgpu::BindGroup>,
     fill: wgpu::BindGroup,
@@ -172,7 +255,7 @@ pub(crate) struct TransparencyTargets {
 #[derive(Clone, Copy)]
 pub(crate) struct Picture<'a> {
     pub scene: &'a wgpu::TextureView,
-    /// With several samples per pixel. Its contents do not matter.
+    /// With several samples per pixel. This is where glass is drawn.
     pub multisampled: &'a wgpu::TextureView,
     pub depth: &'a wgpu::TextureView,
 }
@@ -343,6 +426,13 @@ impl TransparencyRenderer {
                 vec![create("fs_refract", &covering, true, mirrored, cull)]
             }),
             copy: fullscreen_pipeline(device, &behind, "fs_copy", HDR_FORMAT.into()),
+            copy_samples: fullscreen_pipeline(
+                device,
+                &behind,
+                "fs_copy_samples",
+                HDR_FORMAT.into(),
+            ),
+            finish: fullscreen_pipeline(device, &behind, "fs_finish", HDR_FORMAT.into()),
             shrink: fullscreen_pipeline(device, &behind, "fs_shrink", HDR_FORMAT.into()),
             fill: create_fill_pipeline(device, &behind),
             sun_tint: MeshPipeline {
@@ -428,6 +518,16 @@ impl TransparencyRenderer {
                     (2, TextureView(picture.depth)),
                 ],
             ),
+            copy_samples: group(
+                &self.copy_samples,
+                &[
+                    (0, frame.as_entire_binding()),
+                    (2, TextureView(picture.depth)),
+                    (4, TextureView(picture.multisampled)),
+                ],
+            ),
+            finish: group(&self.finish, &[(4, TextureView(picture.multisampled))]),
+            size,
             shrink: shrink.collect(),
             fill: group(&self.fill, &[(1, TextureView(&mips[0]))]),
             behind: behind.create_view(&Default::default()),
@@ -449,39 +549,69 @@ impl TransparencyRenderer {
         bind_group(device, "behind glass", &self.behind_layout, &resources)
     }
 
-    /// Begins to draw on top of the picture, after copying it. `blurs` is whether anything
-    /// needs a blurred copy.
-    pub fn begin_step<'a>(
+    /// Copies the picture for glass that looks at it. The first time, all of it is copied, and
+    /// after that only what is close to `area`. `blurs` is whether anything needs a blurred
+    /// copy.
+    pub fn copy(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        targets: &TransparencyTargets,
+        is_first: bool,
+        area: Area,
+        blurs: bool,
+    ) {
+        let (width, height) = targets.size;
+        let part = match is_first {
+            true => Some([0, 0, width, height]),
+            false => area.pixels(targets.size, MARGIN),
+        };
+        let Some([x, y, width, height]) = part else {
+            return;
+        };
+        let (pipeline, source) = match is_first {
+            true => (&self.copy, &targets.copy),
+            false => (&self.copy_samples, &targets.copy_samples),
+        };
+        let mut pass = begin_pass(encoder, &targets.mips[0], is_first);
+        pass.set_scissor_rect(x, y, width, height);
+        draw_fullscreen(&mut pass, pipeline, source);
+        drop(pass);
+        let count = if blurs { targets.mips.len() } else { 1 };
+        for (i, source) in (1..count).zip(&targets.shrink) {
+            let size = targets.mips[i].texture().size();
+            let size = [size.width, size.height].map(|size| (size >> i).max(1));
+            let mut pass = begin_pass(encoder, &targets.mips[i], is_first);
+            // Every pixel that has any of the changed ones in it.
+            let [x, y] =
+                [(x, width, size[0]), (y, height, size[1])].map(|(start, length, size)| {
+                    let end = ((start + length) >> i).saturating_add(2).min(size);
+                    let start = (start >> i).saturating_sub(1).min(size - 1);
+                    (start, end - start)
+                });
+            pass.set_scissor_rect(x.0, y.0, x.1, y.1);
+            draw_fullscreen(&mut pass, &self.shrink, source);
+        }
+    }
+
+    /// Begins to draw on top of the picture, all of which is within `area`. The picture must
+    /// have been [copied](Self::copy) before the first time.
+    pub fn begin<'a>(
         &self,
         encoder: &'a mut wgpu::CommandEncoder,
         targets: &TransparencyTargets,
         picture: Picture,
         is_first: bool,
-        blurs: bool,
+        area: Area,
     ) -> wgpu::RenderPass<'a> {
-        let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
-        fullscreen_pass(
-            encoder,
-            "copy for glass",
-            &targets.mips[0],
-            clear,
-            &self.copy,
-            &targets.copy,
-        );
-        if blurs {
-            for (mip, source) in targets.mips[1..].iter().zip(&targets.shrink) {
-                fullscreen_pass(encoder, "blur for glass", mip, clear, &self.shrink, source);
-            }
-        }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("transparent"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: picture.multisampled,
                 depth_slice: None,
-                resolve_target: Some(picture.scene),
+                resolve_target: None,
                 ops: wgpu::Operations {
                     load: match is_first {
-                        true => clear,
+                        true => wgpu::LoadOp::Clear(wgpu::Color::BLACK),
                         false => wgpu::LoadOp::Load,
                     },
                     store: wgpu::StoreOp::Store,
@@ -497,13 +627,62 @@ impl TransparencyRenderer {
             }),
             ..Default::default()
         });
-        if is_first {
-            pass.set_pipeline(&self.fill);
-            pass.set_bind_group(0, &targets.fill, &[]);
-            pass.draw(0..3, 0..1);
+        if is_first && let Some([x, y, width, height]) = area.pixels(targets.size, MARGIN) {
+            pass.set_scissor_rect(x, y, width, height);
+            draw_fullscreen(&mut pass, &self.fill, &targets.fill);
+            pass.set_scissor_rect(0, 0, targets.size.0, targets.size.1);
         }
         pass
     }
+
+    /// Turns the samples of what was drawn within `area` into the picture.
+    pub fn finish(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        targets: &TransparencyTargets,
+        picture: Picture,
+        area: Area,
+    ) {
+        if let Some([x, y, width, height]) = area.pixels(targets.size, 0.0) {
+            let mut pass = begin_pass(encoder, picture.scene, false);
+            pass.set_scissor_rect(x, y, width, height);
+            draw_fullscreen(&mut pass, &self.finish, &targets.finish);
+        }
+    }
+}
+
+/// `clears` is whether all of it is going to be drawn.
+fn begin_pass<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
+    clears: bool,
+) -> wgpu::RenderPass<'a> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("copy for glass"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view: target,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: match clears {
+                    true => wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    false => wgpu::LoadOp::Load,
+                },
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        ..Default::default()
+    })
+}
+
+fn draw_fullscreen(
+    pass: &mut wgpu::RenderPass,
+    pipeline: &wgpu::RenderPipeline,
+    bind_group: &wgpu::BindGroup,
+) {
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, bind_group, &[]);
+    pass.draw(0..3, 0..1);
 }
 
 /// Copies the picture to all samples of each pixel.
@@ -552,6 +731,8 @@ mod tests {
             max: [max, 0.5],
         };
         let [left, middle, right] = [area(-1.0, -0.5), area(-0.6, 0.6), area(0.5, 1.0)];
+        const MOST: usize = 6;
+        let steps = |things: &[_]| steps(things, MOST);
         assert_eq!(steps(&[]), []);
         // Beside each other.
         assert_eq!(steps(&[(left, true), (right, true)]), [0..2]);
@@ -563,8 +744,8 @@ mod tests {
         assert_eq!(steps(&row), [0..1, 1..3, 3..4]);
         // There is a limit, but nothing is left out.
         let many = steps(&[(middle, true); 50]);
-        assert_eq!(many.len(), MOST_COPIES);
-        assert_eq!(many.last(), Some(&(MOST_COPIES - 1..50)));
+        assert_eq!(many.len(), MOST);
+        assert_eq!(many.last(), Some(&(MOST - 1..50)));
     }
 
     #[test]
@@ -591,6 +772,36 @@ mod tests {
         // What is behind it does not cover anything.
         let behind = Area::of_sphere((Vec3::Z * 5.0, 1.0), &view);
         assert!(!behind.overlaps(&around) && !around.overlaps(&behind));
+    }
+
+    #[test]
+    fn areas_of_boxes_are_tight() {
+        let camera = Camera::default();
+        let view = ViewVolume::of_camera(&camera, 1.0);
+        let bounds = Bounds {
+            min: Vec3::splat(-0.5),
+            max: Vec3::splat(0.5),
+        };
+        let area = |place: Vec3, size: Vec3| {
+            let transform = Mat4::from_translation(place) * Mat4::from_scale(size);
+            let sphere = crate::shadows::bounding_sphere(bounds, transform);
+            Area::of_box(bounds, transform, sphere, &view)
+        };
+        // A post that is as high as the picture, but not as wide.
+        let post = area(Vec3::Z * -4.0, Vec3::new(0.4, 5.0, 0.4));
+        assert!(post.min[0] > -0.1 && post.max[0] < 0.1 && post.max[1] >= 1.0);
+        let pixels = post.pixels((100, 50), 0.0).unwrap();
+        assert!(pixels[0] >= 44 && pixels[2] <= 12, "{pixels:?}");
+        assert_eq!((pixels[1], pixels[3]), (0, 50));
+        // The higher something is, the smaller are the numbers of its rows.
+        let high = area(Vec3::new(0.0, 1.0, -4.0), Vec3::splat(0.5));
+        let [_, y, _, height] = high.pixels((100, 100), 0.0).unwrap();
+        assert!(y > 5 && y + height < 45, "{y} {height}");
+        // The camera is inside, or it is behind the camera.
+        assert_eq!(area(Vec3::ZERO, Vec3::ONE).max, [1.0; 2]);
+        assert_eq!(area(Vec3::Z * 9.0, Vec3::ONE), Area::EMPTY);
+        assert_eq!(Area::EMPTY.pixels((100, 100), 0.5), None);
+        assert_eq!(Area::around([Area::EMPTY, post, Area::EMPTY]), post);
     }
 
     #[test]

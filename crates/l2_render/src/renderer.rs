@@ -4,16 +4,16 @@ use std::{mem, time::Duration};
 use wgpu::util::DeviceExt;
 
 use crate::{
-    Bounds, GpuContext, LightInstance, Material, MeshData, Scene, TextureData,
+    Bounds, GpuContext, LightInstance, Material, MeshData, Quality, Scene, TextureData,
     ambient_occlusion::{AmbientOcclusion, AmbientOcclusionTargets},
     camera::ViewVolume,
     canvas::CanvasRenderer,
-    clouds::{self, CloudRenderer, CloudShadow},
+    clouds::{self, CloudRenderer, LatestShadow},
     details::{DetailTargets, Details},
     environment::{Environment, sunlight},
     frame::{FrameInputs, FrameRaw},
     gpu_util::{HDR_FORMAT, bind_group, constant_buffer, extent, texture, uniform_buffer},
-    lights::{self, LightRaw, LightShadowMaps, MAX_LIGHTS},
+    lights::{self, FACES, LightRaw, LightShadowMaps, MAX_LIGHTS},
     liquid::LiquidSimulation,
     liquid_surface::LiquidSurface,
     particles::{Particles, Side},
@@ -21,6 +21,7 @@ use crate::{
     post::{PostProcessing, PostTargets},
     scene::SkinInstance,
     shadows::{CASCADES, Cascades, ShadowMaps, bounding_sphere},
+    simplify::simplify,
     skinning::{GpuSkin, Skinning},
     solids::Solids,
     texture::{GpuTexture, TextureUploader},
@@ -29,9 +30,7 @@ use crate::{
         Area, Picture, TintMaps, Transparency, TransparencyRenderer, TransparencyTargets,
         distance_to_box, steps,
     },
-    visibility::{
-        CAMERA_VIEW, FIRST_CASCADE_VIEW, FIRST_LIGHT_VIEW, LightViews, VIEWS, Views, Visibility,
-    },
+    visibility::{CAMERA_VIEW, FIRST_CASCADE_VIEW, LightViews, VIEWS, Views, Visibility},
 };
 
 /// Refers to a mesh uploaded with [`Renderer::add_mesh`]. Only valid for the
@@ -86,11 +85,27 @@ impl MaterialTexture {
 
 struct GpuMesh {
     vertices: wgpu::Buffer,
+    /// Those of all versions, one after the other.
     indices: wgpu::Buffer,
-    index_count: u32,
+    /// The first one is the original, and each further one is simpler.
+    versions: Vec<MeshVersion>,
     /// Without following any bones.
     bounds: Option<Bounds>,
     skin: Option<GpuSkin>,
+}
+
+struct MeshVersion {
+    indices: std::ops::Range<u32>,
+    /// How far it is from the original, in the units of the mesh.
+    error: f32,
+}
+
+impl GpuMesh {
+    /// The simplest version that is not off by more than `error`.
+    fn version(&self, error: f32) -> u8 {
+        let simpler = self.versions.iter().skip(1);
+        simpler.take_while(|version| version.error <= error).count() as u8
+    }
 }
 
 /// Mirrors `Material` in `mesh.wgsl`.
@@ -125,6 +140,8 @@ struct BatchKey {
     material: MaterialHandle,
     mesh: MeshHandle,
     skin: Option<SkinInstance>,
+    /// An index into those of the mesh.
+    version: u8,
 }
 
 struct Batch {
@@ -143,6 +160,9 @@ struct Object {
     visibility: Visibility,
     /// From the camera. Only needed for what can be seen through.
     distance: f32,
+    /// Where it is on the screen. Only known for what can be seen through.
+    area: Area,
+    scale: f32,
 }
 
 /// The objects that can be seen from anywhere, sorted into batches.
@@ -150,6 +170,13 @@ struct DrawList {
     batches: Vec<Batch>,
     /// Of each instance.
     visibility: Vec<Visibility>,
+    /// The sphere around each instance.
+    bounds: Vec<(Vec3, f32)>,
+    /// By how much each instance is larger than its mesh.
+    scales: Vec<f32>,
+    /// Stands for everything about each instance that matters for the shadows of lamps, or
+    /// `None` if it changes all the time.
+    contents: Vec<Option<u64>>,
     /// What the camera sees that can be seen through, from the farthest to the nearest.
     transparent: Vec<Transparent>,
 }
@@ -158,8 +185,7 @@ struct Transparent {
     /// An index into the batches.
     batch: usize,
     instance: u32,
-    /// The center and radius of a sphere around it.
-    bounds: (Vec3, f32),
+    area: Area,
 }
 
 /// What the renderer had to do for a frame. Returned by [`Renderer::stats`].
@@ -176,6 +202,9 @@ pub struct FrameStats {
     pub draw_calls: usize,
     /// How many triangles that were, all in all.
     pub triangles: u64,
+    /// The size of the scene in pixels, which may be smaller than the screen; see
+    /// [`Quality::resolution`].
+    pub size: (u32, u32),
 }
 
 /// What a pass over the scene's meshes writes.
@@ -189,6 +218,15 @@ enum MeshPass {
     /// The depth of what can be seen through.
     TransparentDepth,
     Color,
+}
+
+/// How much simpler the meshes on a shadow map may be.
+#[derive(Clone, Copy)]
+enum Tolerance {
+    /// In meters.
+    Everywhere(f32),
+    /// Per distance from a point.
+    From(Vec3, f32),
 }
 
 /// Everything whose size depends on the size of the screen.
@@ -235,10 +273,15 @@ pub struct Renderer {
     skinning: Skinning,
     lights: wgpu::Buffer,
 
+    quality: Quality,
+    /// Counts up when something changes that shadows depend on, and that is not in the scene.
+    generation: u64,
+
     environment: Environment,
     shadow_maps: ShadowMaps,
     light_shadow_maps: LightShadowMaps,
     cloud_shadow_map: wgpu::TextureView,
+    cloud_shadow: LatestShadow,
     ambient_occlusion: AmbientOcclusion,
     /// Created together with the first material that can be seen through.
     transparency: Option<TransparencyRenderer>,
@@ -266,6 +309,9 @@ pub struct Renderer {
     /// Whether to leave out what cannot be seen. This never changes the picture, so there
     /// is no reason to turn it off other than to see how much time it saves.
     pub culling: bool,
+    /// Multiplies the [resolution](Quality::resolution), to be able to react to how long
+    /// frames take. By default, this is 1.
+    pub resolution_scale: f32,
     stats: FrameStats,
     timer: Option<GpuTimer>,
 }
@@ -320,6 +366,7 @@ impl Renderer {
             )
             .create_view(&Default::default());
 
+        let quality = Quality::default();
         let solids = Solids::new(&device);
         let particles = Particles::new(
             &device,
@@ -345,10 +392,13 @@ impl Renderer {
                 "lights",
                 LIGHTS_OFFSET + (MAX_LIGHTS * size_of::<LightRaw>()) as u64,
             ),
+            quality,
+            generation: 0,
             environment: Environment::new(&device),
-            shadow_maps: ShadowMaps::new(&device),
-            light_shadow_maps: LightShadowMaps::new(&device),
+            shadow_maps: ShadowMaps::new(&device, quality.sun_shadow_size),
+            light_shadow_maps: LightShadowMaps::new(&device, quality.lamp_shadow_size),
             cloud_shadow_map: clouds::create_shadow_map(&device),
+            cloud_shadow: LatestShadow::default(),
             ambient_occlusion: AmbientOcclusion::new(&device),
             transparency: None,
             no_tint: TintMaps::none(&device),
@@ -366,6 +416,7 @@ impl Renderer {
             frame_number: 0,
             time: None,
             culling: true,
+            resolution_scale: 1.0,
             stats: FrameStats::default(),
             timer: None,
             pipelines,
@@ -373,6 +424,29 @@ impl Renderer {
         }
     }
 
+    /// How much work is put into the picture. By default, this is [`Quality::HIGH`].
+    pub fn quality(&self) -> Quality {
+        self.quality
+    }
+
+    /// This can change at any time, but some changes make the next frame take longer.
+    pub fn set_quality(&mut self, quality: Quality) {
+        let quality = quality.valid();
+        let old = mem::replace(&mut self.quality, quality);
+        let device = &self.device;
+        if quality.sun_shadow_size != old.sun_shadow_size {
+            self.shadow_maps = ShadowMaps::new(device, quality.sun_shadow_size);
+            self.lighting_changed = true;
+        }
+        if quality.lamp_shadow_size != old.lamp_shadow_size {
+            self.light_shadow_maps = LightShadowMaps::new(device, quality.lamp_shadow_size);
+            self.lighting_changed = true;
+        }
+    }
+
+    /// Uploads a mesh. If it has many triangles, simpler versions are made that will be shown
+    /// when it is far away; see [`Quality::mesh_error`].
+    ///
     /// # Panics
     ///
     /// If the mesh has a skin whose length does not match the number of vertices.
@@ -388,6 +462,7 @@ impl Renderer {
     /// Like [`add_mesh`](Self::add_mesh).
     pub fn replace_mesh(&mut self, handle: MeshHandle, mesh: &MeshData) {
         self.meshes[handle.0 as usize] = self.upload_mesh(mesh);
+        self.generation += 1;
     }
 
     fn upload_mesh(&self, mesh: &MeshData) -> GpuMesh {
@@ -411,15 +486,28 @@ impl Renderer {
             self.skinning
                 .create_skin(&self.device, mesh, &vertices, &skin)
         });
+        let mut indices = mesh.indices.clone();
+        let mut versions = vec![MeshVersion {
+            indices: 0..indices.len() as u32,
+            error: 0.0,
+        }];
+        for simpler in simplify(mesh) {
+            let start = indices.len() as u32;
+            indices.extend(simpler.indices);
+            versions.push(MeshVersion {
+                indices: start..indices.len() as u32,
+                error: simpler.error,
+            });
+        }
         GpuMesh {
             vertices,
             skin,
+            versions,
             indices: buffer(
                 "mesh indices",
-                bytemuck::cast_slice(&mesh.indices),
+                bytemuck::cast_slice(&indices),
                 wgpu::BufferUsages::INDEX,
             ),
-            index_count: mesh.indices.len() as u32,
             bounds: mesh.bounds(),
         }
     }
@@ -451,6 +539,11 @@ impl Renderer {
         position: (u32, u32),
         data: &TextureData,
     ) {
+        let has_holes = |m: &GpuMaterial| m.cutout || m.transparency.is_some();
+        let uses_it = |m: &GpuMaterial| m.textures.iter().any(|t| t.handle == Some(texture));
+        if self.materials.iter().any(|m| has_holes(m) && uses_it(m)) {
+            self.generation += 1;
+        }
         let target = get_texture(&self.textures, texture);
         self.texture_uploader
             .write(&self.device, &self.queue, target, position, data);
@@ -483,6 +576,7 @@ impl Renderer {
             }
         }
         *slot = Some(texture);
+        self.generation += 1;
     }
 
     /// Frees a texture. Materials that already use it keep it; anything else that
@@ -504,7 +598,14 @@ impl Renderer {
 
     /// Changes the look of everything that uses a material.
     pub fn update_material(&mut self, handle: MaterialHandle, material: &Material) {
-        self.materials[handle.0 as usize] = self.create_material(material);
+        let material = self.create_material(material);
+        let old = mem::replace(&mut self.materials[handle.0 as usize], material);
+        let new = &self.materials[handle.0 as usize];
+        // Lamps that only change their color are common.
+        let has_holes = |m: &GpuMaterial| m.cutout || m.transparency.is_some();
+        if has_holes(&old) || has_holes(new) {
+            self.generation += 1;
+        }
     }
 
     fn create_material(&mut self, material: &Material) -> GpuMaterial {
@@ -646,11 +747,14 @@ impl Renderer {
 
     /// Draws `scene` into `target`, whose size in pixels must be `size`.
     pub fn render(&mut self, target: &wgpu::TextureView, size: (u32, u32), scene: &Scene) {
-        let mut objects = self.collect_objects(scene);
-        let aspect = size.0 as f32 / size.1 as f32;
+        let screen_size = size;
+        // Everything but the canvas is drawn at this size.
+        let size = self.quality.scale(screen_size, self.resolution_scale);
+        let aspect = screen_size.0 as f32 / screen_size.1 as f32;
         let camera = ViewVolume::of_camera(&scene.camera, aspect);
+        let mut objects = self.collect_objects(scene, &camera, size.1);
         let selected = lights::select(&scene.lights, &camera);
-        let shadowed: Vec<_> = lights::shadowed(&selected).map(LightViews::new).collect();
+        let shadowed: Vec<_> = lights::shadowed(&selected, self.quality.lamp_shadows).collect();
         let maps_replaced = self.light_shadow_maps.reserve(&self.device, shadowed.len())
             | mem::take(&mut self.lighting_changed);
         let mut targets = match self.targets.take() {
@@ -663,6 +767,11 @@ impl Renderer {
             }
             _ => self.create_targets(size),
         };
+        let maps = self.light_shadow_maps.assign(&shadowed);
+        let shadowed = maps.iter().zip(shadowed);
+        let shadowed: Vec<_> = shadowed
+            .map(|(map, light)| LightViews::new(*map, light))
+            .collect();
 
         let to_sun = -scene.sun.direction.normalize_or(Vec3::NEG_Y);
         // Saves the work for shadows that nobody can see.
@@ -675,7 +784,8 @@ impl Renderer {
             let casters = objects.iter().filter(|object| object.key.casts_shadow);
             let casters = casters.map(|object| object.bounds);
             let distance = scene.shadow_distance.max(1.0);
-            Cascades::new(&scene.camera, aspect, to_sun, distance, casters)
+            let size = self.quality.sun_shadow_size;
+            Cascades::new(&scene.camera, aspect, to_sun, distance, size, casters)
         });
         let views = Views {
             camera: &camera,
@@ -687,6 +797,7 @@ impl Renderer {
         }
         let mut stats = FrameStats {
             objects: objects.len(),
+            size,
             ..Default::default()
         };
         objects.retain(|object| object.visibility.is_seen());
@@ -703,8 +814,15 @@ impl Renderer {
                 .any(|object| is_glass(object) && object.visibility.is_seen_by(view))
         });
         let list = self.upload_objects(scene, objects);
-        self.write_uniforms(scene, aspect, to_sun, sun_color, cascades.as_ref(), tinted);
-        self.write_lights(&selected);
+        let clouds_moved = self.write_uniforms(
+            scene,
+            (size, screen_size),
+            to_sun,
+            sun_color,
+            cascades.as_ref(),
+            tinted,
+        );
+        self.write_lights(&selected, &maps);
 
         let mut encoder = self
             .device
@@ -735,26 +853,39 @@ impl Renderer {
             scene.clouds.as_ref(),
         );
         end_part(&mut encoder, "light of the sky");
-        if cascades.is_some() {
+        if let Some(cascades) = &cascades {
             for (i, layer) in self.shadow_maps.layers.iter().enumerate() {
                 let view = FIRST_CASCADE_VIEW + i;
+                // Smaller differences would hardly show on the map.
+                let error = Tolerance::Everywhere(cascades.cascades[i].texel_size() * 0.5);
                 let mut pass = begin_shadow_pass(&mut encoder, layer);
-                self.draw_batches(&mut pass, MeshPass::SunShadow, view, &list, &mut stats);
+                let kind = MeshPass::SunShadow;
+                self.draw_batches(&mut pass, kind, view, Some(error), &list, &mut stats);
                 drop(pass);
                 if let Some(transparency) = self.transparency.as_ref().filter(|_| tinted[i]) {
                     let layer = &transparency.tint_maps.layers[i];
                     let mut pass = begin_tint_pass(&mut encoder, layer);
-                    self.draw_batches(&mut pass, MeshPass::SunTint, view, &list, &mut stats);
+                    let kind = MeshPass::SunTint;
+                    self.draw_batches(&mut pass, kind, view, Some(error), &list, &mut stats);
                 }
             }
         }
         end_part(&mut encoder, "shadows of the sun");
-        let sides = shadowed.iter().flat_map(|light| &light.sides);
-        for (i, (matrix, _)) in sides.enumerate() {
-            let view = FIRST_LIGHT_VIEW + i;
-            self.write_view(view, matrix);
-            let mut pass = begin_shadow_pass(&mut encoder, &self.light_shadow_maps.sides[i]);
-            self.draw_batches(&mut pass, MeshPass::LampShadow, view, &list, &mut stats);
+        for light in &shadowed {
+            // Half as wide as a pixel of the map at this distance.
+            let error = Tolerance::From(light.position, 1.0 / self.quality.lamp_shadow_size as f32);
+            for (side, (matrix, _)) in light.sides.iter().enumerate() {
+                let view = light.view(side);
+                let side = light.map * FACES + side;
+                let contents = list.contents_of(view, self.generation);
+                if !self.light_shadow_maps.needs(side, contents) {
+                    continue;
+                }
+                self.write_view(view, matrix);
+                let mut pass = begin_shadow_pass(&mut encoder, &self.light_shadow_maps.sides[side]);
+                let kind = MeshPass::LampShadow;
+                self.draw_batches(&mut pass, kind, view, Some(error), &list, &mut stats);
+            }
         }
         end_part(&mut encoder, "shadows of lamps");
         {
@@ -768,11 +899,15 @@ impl Renderer {
                 )),
                 ..Default::default()
             });
-            self.draw_batches(&mut pass, MeshPass::Depth, CAMERA_VIEW, &list, &mut stats);
+            let kind = MeshPass::Depth;
+            self.draw_batches(&mut pass, kind, CAMERA_VIEW, None, &list, &mut stats);
         }
         end_part(&mut encoder, "depth");
-        self.ambient_occlusion
-            .draw(&mut encoder, &targets.ambient_occlusion);
+        self.ambient_occlusion.draw(
+            &mut encoder,
+            &targets.ambient_occlusion,
+            self.quality.ambient_occlusion,
+        );
         end_part(&mut encoder, "ambient occlusion");
 
         let liquid = self.liquid.as_ref().map(|(liquid, _)| liquid);
@@ -799,7 +934,7 @@ impl Renderer {
                 let renderer = self
                     .clouds
                     .get_or_insert_with(|| CloudRenderer::new(&self.device, &self.queue));
-                if cascades.is_some() {
+                if clouds_moved {
                     let target = &self.cloud_shadow_map;
                     renderer.draw_shadows(&self.device, &mut encoder, &self.frame, target);
                 }
@@ -813,6 +948,7 @@ impl Renderer {
                     clouds,
                     sunlight(&scene.sky, &scene.sun, to_sun, clouds.middle()),
                     scene.time,
+                    self.quality.cloud_steps,
                 )
             }
             None => {
@@ -855,7 +991,8 @@ impl Renderer {
                 ..Default::default()
             });
             pass.set_bind_group(2, &targets.lighting, &[]);
-            self.draw_batches(&mut pass, MeshPass::Color, CAMERA_VIEW, &list, &mut stats);
+            let kind = MeshPass::Color;
+            self.draw_batches(&mut pass, kind, CAMERA_VIEW, None, &list, &mut stats);
             pass.set_pipeline(&self.pipelines.sky);
             pass.set_bind_group(0, &sky_bind_group, &[]);
             pass.draw(0..3, 0..1);
@@ -878,14 +1015,7 @@ impl Renderer {
         end_part(&mut encoder, "liquids");
         let has_glass = !list.transparent.is_empty();
         if has_glass {
-            self.draw_transparent(
-                &mut encoder,
-                &mut targets,
-                &list,
-                &camera,
-                scene.time,
-                &mut stats,
-            );
+            self.draw_transparent(&mut encoder, &mut targets, &list, scene.time, &mut stats);
         }
         end_part(&mut encoder, "glass");
         let glass = targets.transparency.as_ref().filter(|_| has_glass);
@@ -907,7 +1037,7 @@ impl Renderer {
             &self.queue,
             &mut encoder,
             target,
-            size,
+            screen_size,
             &scene.canvas,
             |texture| match texture {
                 Some(handle) => get_texture(&self.textures, handle),
@@ -935,7 +1065,6 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         targets: &mut Targets,
         list: &DrawList,
-        camera: &ViewVolume,
         time: f32,
         stats: &mut FrameStats,
     ) {
@@ -964,6 +1093,7 @@ impl Renderer {
                 &mut pass,
                 MeshPass::TransparentDepth,
                 CAMERA_VIEW,
+                None,
                 list,
                 stats,
             );
@@ -986,12 +1116,22 @@ impl Renderer {
         let kind = |thing: &Transparent| list.batches[thing.batch].key.transparency;
         let bends = |thing| matches!(kind(thing), Some(Transparency::Bending { .. }));
         let blurs = |thing| matches!(kind(thing), Some(Transparency::Bending { blurs: true }));
-        let areas = list.transparent.iter();
-        let areas = areas.map(|thing| (Area::of_sphere(thing.bounds, camera), bends(thing)));
-        for step in steps(&areas.collect::<Vec<_>>()) {
+        let things = list.transparent.iter();
+        let areas: Vec<_> = things.map(|thing| (thing.area, bends(thing))).collect();
+        let whole = Area::around(areas.iter().map(|(area, _)| *area));
+        let any_blurs = list.transparent.iter().any(blurs);
+        for step in steps(&areas, self.quality.glass_layers as usize) {
             let (is_first, things) = (step.start == 0, &list.transparent[step]);
-            let blurred = things.iter().any(blurs);
-            let mut pass = renderer.begin_step(encoder, glass, picture, is_first, blurred);
+            let looking = things.iter().filter(|thing| bends(thing));
+            let looking = Area::around(looking.map(|thing| thing.area));
+            // Later copies replace only a part of the first one.
+            let blurred = if is_first {
+                any_blurs
+            } else {
+                things.iter().any(blurs)
+            };
+            renderer.copy(encoder, glass, is_first, looking, blurred);
+            let mut pass = renderer.begin(encoder, glass, picture, is_first, whole);
             pass.set_bind_group(0, &self.frame_bind_group, &[0]);
             pass.set_bind_group(2, &targets.lighting, &[]);
             pass.set_bind_group(3, &behind, &[]);
@@ -1006,29 +1146,43 @@ impl Renderer {
                 self.bind_batch(&mut pass, batch);
                 for pipeline in renderer.passes(transparency, key.mirrored, key.double_sided) {
                     pass.set_pipeline(pipeline);
-                    self.draw_instances(&mut pass, batch, instances.clone(), stats);
+                    let version = key.version;
+                    self.draw_instances(&mut pass, batch, version, instances.clone(), stats);
                 }
             }
         }
+        renderer.finish(encoder, glass, picture, whole);
     }
 
-    /// Writes the data for all shaders. Without `cascades`, the sun does not shine. `tinted`
-    /// is whether some of its light goes through glass.
+    /// Writes the data for all shaders. The sizes are those of the scene and the screen.
+    /// Without `cascades`, the sun does not shine. `tinted` is whether some of its light goes
+    /// through glass. Returns whether the shadows of the clouds have to be drawn again.
     fn write_uniforms(
         &mut self,
         scene: &Scene,
-        aspect: f32,
+        (size, screen_size): ((u32, u32), (u32, u32)),
         to_sun: Vec3,
         sun_color: Vec3,
         cascades: Option<&Cascades>,
         tinted: [bool; CASCADES],
-    ) {
-        let cloud_shadow = scene
-            .clouds
-            .as_ref()
-            .filter(|_| cascades.is_some())
-            .map(|clouds| CloudShadow::new(clouds, scene.camera.position, to_sun));
+    ) -> bool {
+        let position = scene.camera.position;
+        let clouds = scene.clouds.as_ref().filter(|_| cascades.is_some());
+        let cloud_shadow = match clouds {
+            Some(clouds) => {
+                let latest = self
+                    .cloud_shadow
+                    .update(clouds, position, to_sun, scene.time);
+                Some(latest)
+            }
+            None => {
+                self.cloud_shadow.reset();
+                None
+            }
+        };
+        let clouds_moved = matches!(cloud_shadow, Some((_, true)));
 
+        let aspect = screen_size.0 as f32 / screen_size.1 as f32;
         let view_projection = scene.camera.view_projection(aspect);
         let raw = FrameRaw::new(&FrameInputs {
             scene,
@@ -1038,7 +1192,10 @@ impl Renderer {
             sun_color,
             cascades,
             tinted,
-            cloud_shadow: cloud_shadow.as_ref(),
+            cloud_shadow: cloud_shadow.map(|(shadow, _)| shadow),
+            size,
+            enlarged: size != screen_size,
+            shadow_samples: self.quality.shadow_samples,
             number: self.frame_number,
         });
         self.previous_view_projection = view_projection;
@@ -1054,6 +1211,7 @@ impl Renderer {
         {
             self.write_view(CAMERA_VIEW + i, &view);
         }
+        clouds_moved
     }
 
     fn write_view(&self, index: usize, view_projection: &Mat4) {
@@ -1062,30 +1220,41 @@ impl Renderer {
             .write_buffer(&self.views, offset, bytemuck::bytes_of(view_projection));
     }
 
-    fn write_lights(&self, selected: &[&LightInstance]) {
+    fn write_lights(&self, selected: &[&LightInstance], maps: &[usize]) {
         let count = [selected.len() as u32, 0, 0, 0];
         self.queue
             .write_buffer(&self.lights, 0, bytemuck::bytes_of(&count));
-        let raw = lights::to_raw(selected);
+        let raw = lights::to_raw(selected, maps);
         self.queue
             .write_buffer(&self.lights, LIGHTS_OFFSET, bytemuck::cast_slice(&raw));
     }
 
-    /// Finds out where the scene's instances are and what they need.
-    fn collect_objects(&self, scene: &Scene) -> Vec<Object> {
+    /// Finds out where the scene's instances are and what they need. `height` is that of the
+    /// picture in pixels.
+    fn collect_objects(&self, scene: &Scene, camera: &ViewVolume, height: u32) -> Vec<Object> {
+        // How large something is that has the allowed error at a distance of one meter.
+        let error = self.quality.mesh_error * 2.0 * camera.tan_y / height as f32;
         let instances = scene.instances.iter().map(|instance| {
             let material = &self.materials[instance.material.0 as usize];
             let mesh = &self.meshes[instance.mesh.0 as usize];
             let skin = instance.skin.filter(|skin| skin.count > 0);
             let moved = skin.zip(mesh.skin.as_ref());
+            let transform = instance.transform;
+            let mut scale = largest_scale(transform);
             let bounds = match moved {
                 Some((bones, skin)) => {
                     let range = bones.first as usize..(bones.first + bones.count) as usize;
-                    skin.bounds(&scene.bones[range])
+                    let bones = &scene.bones[range];
+                    scale *= bones.iter().copied().map(largest_scale).fold(0.0, f32::max);
+                    skin.bounds(bones)
                 }
                 None => mesh.bounds,
             };
-            let transform = instance.transform;
+            let sphere = match bounds {
+                Some(bounds) => bounding_sphere(bounds, transform),
+                None => (transform.w_axis.truncate(), 0.0),
+            };
+            let nearest = (sphere.0.distance(camera.origin) - sphere.1).max(0.0);
             Object {
                 key: BatchKey {
                     transparency: material.transparency,
@@ -1096,11 +1265,14 @@ impl Renderer {
                     material: instance.material,
                     mesh: instance.mesh,
                     skin: moved.map(|(bones, _)| bones),
+                    version: mesh.version(error * nearest / scale),
                 },
                 transform,
-                bounds: match bounds {
-                    Some(bounds) => bounding_sphere(bounds, transform),
-                    None => (transform.w_axis.truncate(), 0.0),
+                bounds: sphere,
+                scale,
+                area: match (material.transparency, bounds) {
+                    (Some(_), Some(bounds)) => Area::of_box(bounds, transform, sphere, camera),
+                    _ => Area::EMPTY,
                 },
                 visibility: Visibility::default(),
                 distance: match (material.transparency, bounds) {
@@ -1146,7 +1318,7 @@ impl Renderer {
             end += batch.len() as u32;
             let key = batch[0].key;
             let mesh = &self.meshes[key.mesh.0 as usize];
-            if mesh.index_count == 0 {
+            if mesh.versions[0].indices.is_empty() {
                 continue;
             }
             let moved_vertices = match key.skin.zip(mesh.skin.as_ref()) {
@@ -1163,7 +1335,7 @@ impl Renderer {
                 transparent.extend(seen.map(|(instance, thing)| Transparent {
                     batch: batches.len(),
                     instance,
-                    bounds: thing.bounds,
+                    area: thing.area,
                 }));
             }
             batches.push(Batch {
@@ -1174,20 +1346,25 @@ impl Renderer {
         }
         self.skinning
             .upload(&self.device, &self.queue, &scene.bones);
-        let visibility = objects.iter().map(|object| object.visibility).collect();
         DrawList {
             batches,
-            visibility,
+            visibility: objects.iter().map(|object| object.visibility).collect(),
+            bounds: objects.iter().map(|object| object.bounds).collect(),
+            scales: objects.iter().map(|object| object.scale).collect(),
+            contents: objects.iter().map(Object::contents).collect(),
             transparent,
         }
     }
 
-    /// Draws what is visible in a view.
+    /// Draws what is visible in a view. With a `tolerance`, simpler versions of meshes are
+    /// used that are not off by more than that. Otherwise, it depends on how they look to the
+    /// camera.
     fn draw_batches(
         &self,
         pass: &mut wgpu::RenderPass,
         kind: MeshPass,
         view: usize,
+        tolerance: Option<Tolerance>,
         list: &DrawList,
         stats: &mut FrameStats,
     ) {
@@ -1217,11 +1394,25 @@ impl Renderer {
             };
             pass.set_pipeline(pipeline);
             self.bind_batch(pass, batch);
+            let mesh = &self.meshes[key.mesh.0 as usize];
+            let version = |i: u32| match tolerance {
+                Some(tolerance) => {
+                    let sphere = list.bounds[i as usize];
+                    mesh.version(tolerance.at(sphere) / list.scales[i as usize])
+                }
+                None => key.version,
+            };
             // Neighbors that are visible are still drawn together.
-            let mut rest = instances.clone();
-            while let Some(start) = rest.find(is_visible) {
-                let end = rest.find(|i| !is_visible(i)).unwrap_or(instances.end);
-                self.draw_instances(pass, batch, start..end, stats);
+            let mut next = instances.clone().filter(is_visible).peekable();
+            while let Some(start) = next.next() {
+                let (mut end, version_here) = (start + 1, version(start));
+                while next
+                    .next_if(|i| *i == end && version(*i) == version_here)
+                    .is_some()
+                {
+                    end += 1;
+                }
+                self.draw_instances(pass, batch, version_here, start..end, stats);
             }
         }
     }
@@ -1243,14 +1434,16 @@ impl Renderer {
         &self,
         pass: &mut wgpu::RenderPass,
         batch: &Batch,
+        version: u8,
         instances: std::ops::Range<u32>,
         stats: &mut FrameStats,
     ) {
-        let index_count = self.meshes[batch.key.mesh.0 as usize].index_count;
+        let mesh = &self.meshes[batch.key.mesh.0 as usize];
+        let indices = mesh.versions[usize::from(version)].indices.clone();
         let base_vertex = batch.moved_vertices.unwrap_or(0);
         stats.draw_calls += 1;
-        stats.triangles += u64::from(index_count / 3) * u64::from(instances.end - instances.start);
-        pass.draw_indexed(0..index_count, base_vertex, instances);
+        stats.triangles += (indices.len() as u64 / 3) * u64::from(instances.end - instances.start);
+        pass.draw_indexed(indices, base_vertex, instances);
     }
 
     fn create_targets(&self, size: (u32, u32)) -> Targets {
@@ -1298,7 +1491,7 @@ impl Renderer {
             multisampled: multisampled(
                 "multisampled scene",
                 HDR_FORMAT,
-                wgpu::TextureUsages::empty(),
+                wgpu::TextureUsages::TEXTURE_BINDING,
             ),
             lighting: self.create_lighting(&ambient_occlusion.result, &details),
             post: self
@@ -1344,6 +1537,60 @@ impl Renderer {
             ],
         )
     }
+}
+
+impl Object {
+    /// See [`DrawList::contents`].
+    fn contents(&self) -> Option<u64> {
+        if !self.visibility.is_seen_by_lights() {
+            return Some(0);
+        }
+        if self.key.skin.is_some() {
+            return None;
+        }
+        let key = [self.key.mesh.0, self.key.material.0].into_iter();
+        let transform = self.transform.to_cols_array().map(f32::to_bits);
+        Some(key.chain(transform).fold(0, mix))
+    }
+}
+
+/// Combines numbers in a way that other numbers would most likely have another result
+/// (the finalizer of SplitMix64).
+fn mix(hash: u64, value: u32) -> u64 {
+    let mut x = (hash ^ u64::from(value)).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+impl DrawList {
+    /// Stands for everything that a view sees, or `None` if that changes all the time.
+    fn contents_of(&self, view: usize, generation: u64) -> Option<u64> {
+        let objects = self.visibility.iter().zip(&self.contents);
+        let mut seen = objects.filter(|(visibility, _)| visibility.is_seen_by(view));
+        // The order does not matter.
+        seen.try_fold(generation, |sum, (_, contents)| {
+            Some(sum.wrapping_add((*contents)?))
+        })
+    }
+}
+
+impl Tolerance {
+    /// For something within a sphere.
+    fn at(self, (center, radius): (Vec3, f32)) -> f32 {
+        match self {
+            Self::Everywhere(error) => error,
+            Self::From(point, error) => (center.distance(point) - radius).max(0.0) * error,
+        }
+    }
+}
+
+/// By how much a transform makes something longer at most, unless it shears.
+fn largest_scale(transform: Mat4) -> f32 {
+    let axes = [transform.x_axis, transform.y_axis, transform.z_axis];
+    let longest = axes.map(|axis| axis.length_squared()).into_iter();
+    // Never zero, so that dividing by it works.
+    longest.fold(1e-12, f32::max).sqrt()
 }
 
 /// The lights follow after their number.

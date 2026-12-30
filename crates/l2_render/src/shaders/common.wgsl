@@ -27,8 +27,11 @@ struct Frame {
     cloud_shadow: vec4f,
     // xy: how far the sun's rays move sideways per distance upwards.
     cloud_slope: vec4f,
-    // x: exposure, y: bloom, z: tone mapping mode.
+    // x: exposure, y: bloom, z: tone mapping mode, w: 1 if the scene has fewer pixels than
+    // the screen.
     post: vec4f,
+    // xy: the size of the scene in pixels, z: how often shadow maps are looked at.
+    screen: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -73,4 +76,21 @@ fn disk_sample(index: u32, count: u32, rotation: f32) -> vec2f {
     let radius = sqrt((f32(index) + 0.5) / f32(count));
     let angle = f32(index) * 2.39996323 + rotation * 2.0 * PI;
     return radius * vec2f(cos(angle), sin(angle));
+}
+
+// The same points one after the other are faster. The first direction is
+// `first_direction(rotation)`, and each further one is `next_direction` of the one before.
+fn first_direction(rotation: f32) -> vec2f {
+    return vec2f(cos(rotation * 2.0 * PI), sin(rotation * 2.0 * PI));
+}
+
+fn next_direction(direction: vec2f) -> vec2f {
+    return vec2f(
+        dot(direction, vec2f(-0.73736888, -0.67549029)),
+        dot(direction, vec2f(0.67549029, -0.73736888)),
+    );
+}
+
+fn disk_radius(index: u32, count: u32) -> f32 {
+    return sqrt((f32(index) + 0.5) / f32(count));
 }

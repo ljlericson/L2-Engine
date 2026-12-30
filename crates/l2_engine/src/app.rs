@@ -13,7 +13,7 @@ use l2_assets::LoadError;
 use l2_audio::{Audio, Group, Music, Sound};
 use l2_ecs::{Bundle, Entity, World};
 use l2_render::{
-    Acquired, ColorSpace, GpuContext, GpuError, Renderer, Sampling, Scene, TextureHandle,
+    Acquired, ColorSpace, GpuContext, GpuError, Quality, Renderer, Sampling, Scene, TextureHandle,
     WindowSurface, wgpu,
 };
 use l2_ui::{Font, Interface, Theme, Ui};
@@ -26,7 +26,7 @@ use winit::{
 };
 
 use crate::{
-    Acoustics, Input, KeyCode, Model, Time,
+    Acoustics, AutoResolution, Input, KeyCode, Model, Time,
     animation::Animations,
     components::{self, Drawn},
     effects::Effects,
@@ -122,7 +122,9 @@ pub struct Engine {
     pub noises: Noises,
     pub input: Input,
     pub time: Time,
+    /// Its [quality](Renderer::quality) starts with what [fits the GPU](Quality::for_gpu).
     pub renderer: Renderer,
+    pub auto_resolution: AutoResolution,
     pub audio: Audio,
     pub acoustics: Acoustics,
     pub effects: Effects,
@@ -473,6 +475,8 @@ impl<G: Game> Running<G> {
         let (gpu, surface) =
             GpuContext::for_window(instance, window.clone(), window.inner_size().into())?;
 
+        let mut renderer = Renderer::new(&gpu, surface.format());
+        renderer.set_quality(Quality::for_gpu(&gpu));
         let mut engine = Engine {
             world: World::new(),
             physics: Physics::new(),
@@ -480,7 +484,8 @@ impl<G: Game> Running<G> {
             noises: Noises::default(),
             input: Input::default(),
             time: Time::new(),
-            renderer: Renderer::new(&gpu, surface.format()),
+            renderer,
+            auto_resolution: AutoResolution::default(),
             audio: Audio::new(),
             acoustics: Acoustics::default(),
             effects: Effects::default(),
@@ -519,12 +524,17 @@ impl<G: Game> Running<G> {
         let steps = self.engine.time.advance(delta);
         self.last_frame = now;
         let Engine {
-            profiler, renderer, ..
+            profiler,
+            renderer,
+            auto_resolution,
+            ..
         } = &mut self.engine;
-        renderer.set_gpu_timing(profiler.enabled);
+        renderer.set_gpu_timing(profiler.enabled || auto_resolution.enabled);
         while let Some(times) = renderer.take_gpu_times() {
+            auto_resolution.add_frame(delta, times.iter().map(|(_, time)| *time).sum());
             profiler.add_gpu_frame(times);
         }
+        renderer.resolution_scale = auto_resolution.scale();
         profiler.start_frame(delta);
         let result = self.run_frame(steps);
         self.engine.profiler.end_frame();
@@ -671,8 +681,10 @@ impl<G: Game> Running<G> {
                         .render(&view, surface.size(), &self.scene);
                 }
                 let _scope = scope(profiler::WAITING);
-                // Lets winit pace redraws to the compositor on Wayland.
-                self.engine.window.pre_present_notify();
+                // This does not call `pre_present_notify`, with which winit would wait until
+                // the compositor shows this frame before starting the next one. The processor
+                // and the GPU would take turns instead of working at the same time, and their
+                // times would add up. The surface already limits how many frames are pending.
                 self.gpu.queue.present(texture);
             }
             // Without a frame there is no vsync wait, so avoid spinning a core.

@@ -37,6 +37,11 @@ impl Visibility {
         self.0 >> (63 - view) & 1 != 0
     }
 
+    /// Whether it is on any shadow map of a point light.
+    pub fn is_seen_by_lights(self) -> bool {
+        self.0 << FIRST_LIGHT_VIEW != 0
+    }
+
     pub fn is_seen(self) -> bool {
         self.0 != 0
     }
@@ -44,18 +49,25 @@ impl Visibility {
 
 /// A point light that casts shadows.
 pub(crate) struct LightViews {
-    position: Vec3,
+    /// The shadow map that it draws onto.
+    pub map: usize,
+    pub position: Vec3,
     range: f32,
     pub sides: [(Mat4, ViewVolume); FACES],
 }
 
 impl LightViews {
-    pub fn new(instance: &LightInstance) -> Self {
+    pub fn new(map: usize, instance: &LightInstance) -> Self {
         Self {
+            map,
             position: instance.position,
             range: instance.light.range,
             sides: sides(instance),
         }
+    }
+
+    pub fn view(&self, side: usize) -> usize {
+        FIRST_LIGHT_VIEW + self.map * FACES + side
     }
 }
 
@@ -88,14 +100,14 @@ impl Views<'_> {
                 seen.add(FIRST_CASCADE_VIEW + i);
             }
         }
-        for (i, light) in self.lights.iter().enumerate() {
+        for light in self.lights {
             let reach = light.range + radius;
             if culling && center.distance_squared(light.position) >= reach * reach {
                 continue;
             }
             for (side, (_, volume)) in light.sides.iter().enumerate() {
                 if !culling || volume.contains(center, radius) {
-                    seen.add(FIRST_LIGHT_VIEW + i * FACES + side);
+                    seen.add(light.view(side));
                 }
             }
         }
@@ -119,8 +131,8 @@ mod tests {
             },
         };
         let to_sun = Vec3::Y;
-        let cascades = Cascades::new(&camera, 1.0, to_sun, 30.0, std::iter::empty());
-        let lights = [LightViews::new(&light)];
+        let cascades = Cascades::new(&camera, 1.0, to_sun, 30.0, 2048, std::iter::empty());
+        let lights = [LightViews::new(1, &light)];
         let views = Views {
             camera: &ViewVolume::of_camera(&camera, 1.0),
             cascades: Some(&cascades),
@@ -139,7 +151,7 @@ mod tests {
         assert_eq!(seen(0.0, 40.0, -25.0, true), in_front[1..]);
         assert_eq!(seen(0.0, 0.0, 200.0, true), []);
         // The first side looks along X.
-        assert_eq!(seen(53.0, 0.0, 0.0, true), [FIRST_LIGHT_VIEW]);
+        assert_eq!(seen(53.0, 0.0, 0.0, true), [FIRST_LIGHT_VIEW + FACES]);
         assert_eq!(seen(56.0, 0.0, 0.0, true), []);
 
         let all = views.of((Vec3::Z * 200.0, 0.5), true, false);

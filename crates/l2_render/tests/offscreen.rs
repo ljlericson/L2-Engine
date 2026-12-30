@@ -5,7 +5,7 @@ use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use l2_render::{
     Atmosphere, Camera, Canvas, CanvasVertex, Clouds, ColorSpace, Decal, GpuContext, Liquid,
     LiquidBurst, Material, MaterialHandle, MeshData, Paint, ParticleBurst, ParticleLook,
-    PointLight, Rect, Renderer, Sampling, Scene, Sky, Solid, SolidShape, Sun, TextureData,
+    PointLight, Quality, Rect, Renderer, Sampling, Scene, Sky, Solid, SolidShape, Sun, TextureData,
     TextureHandle, ToneMapping, VertexSkin, wgpu,
 };
 
@@ -583,8 +583,9 @@ fn nearby_surfaces_block_skylight() {
     let open = pixel(4, 4)[0];
     // Just beside the slab, which covers about 16 pixels to each side.
     let corner = pixel(CENTER + 17, CENTER)[0];
+    // The effect works with every second pixel, which are quite large in such a small picture.
     assert!(
-        f32::from(corner) < 0.9 * f32::from(open),
+        f32::from(corner) < 0.93 * f32::from(open),
         "{corner} beside the cube, {open} in the open"
     );
     assert!(
@@ -1792,4 +1793,99 @@ fn particles_are_tinted_only_behind_glass() {
     assert!(behind[0] > 100 && behind[1] < 5, "{behind:?}");
     let in_front = look(1.0);
     assert!(in_front[0] > 100 && in_front[1] > 100, "{in_front:?}");
+}
+
+#[test]
+fn shadow_maps_of_lamps_are_only_drawn_when_something_moves() {
+    let mut harness = Harness::new();
+    let mut scene = dark_floor_scene(&mut harness);
+    let light = PointLight {
+        color: Vec3::splat(20.0),
+        range: 100.0,
+        ..Default::default()
+    };
+    scene.add_light(light, Vec3::Y * 4.0);
+    let cube = harness.renderer.add_mesh(&MeshData::cube(1.0));
+    let white = harness.renderer.add_material(&Material::default());
+    let at = |x: f32| Mat4::from_translation(Vec3::new(x, 1.0, 0.0));
+    scene.draw(cube, white, at(1.5));
+    let shaded = |pixel: &dyn Fn(u32, u32) -> [u8; 3]| {
+        // Where the shadow falls next to the cube.
+        [CENTER - 15, CENTER + 15].map(|x| pixel(x, CENTER)[0] < 10)
+    };
+
+    assert_eq!(shaded(&harness.render(&scene)), [false, true]);
+    let first = harness.renderer.stats().draw_calls;
+    assert_eq!(shaded(&harness.render(&scene)), [false, true]);
+    assert!(harness.renderer.stats().draw_calls < first);
+    // Everything looks right immediately when something changes.
+    scene.instances[1].transform = at(-1.5);
+    assert_eq!(shaded(&harness.render(&scene)), [true, false]);
+    harness.renderer.replace_mesh(cube, &MeshData::cube(0.01));
+    assert_eq!(shaded(&harness.render(&scene)), [false, false]);
+    harness.renderer.replace_mesh(cube, &MeshData::cube(1.0));
+    scene.lights[0].position.x = -4.0;
+    scene.instances[1].transform = at(0.0);
+    assert_eq!(shaded(&harness.render(&scene)), [false, true]);
+}
+
+#[test]
+fn with_fewer_pixels_the_scene_looks_the_same_and_the_canvas_stays_sharp() {
+    let mut harness = Harness::new();
+    let cube = harness.renderer.add_mesh(&MeshData::cube(2.0));
+    let mut scene = scene();
+    scene.draw(cube, harness.color(Vec3::X), Mat4::IDENTITY);
+    let full = harness.render(&scene);
+    harness.renderer.set_quality(Quality {
+        resolution: 0.5,
+        ..Quality::LOW
+    });
+    let small = harness.render(&scene);
+    assert_eq!(harness.renderer.stats().size, (SIZE / 2, SIZE / 2));
+    let mut different = 0;
+    for (x, y) in (0..SIZE * SIZE).map(|i| (i % SIZE, i / SIZE)) {
+        let (a, b) = (full(x, y), small(x, y));
+        different += u32::from((0..3).any(|i| a[i].abs_diff(b[i]) > 8));
+    }
+    // Only the edges of the cube, which are about 100 pixels long.
+    assert!(different < 220, "{different} pixels differ");
+
+    harness.renderer.resolution_scale = 0.5;
+    scene.canvas.rect(
+        Rect {
+            min: Vec2::new(10.0, 10.0),
+            max: Vec2::new(11.0, 11.0),
+        },
+        Vec4::ONE,
+    );
+    let pixel = harness.render(&scene);
+    assert_eq!(harness.renderer.stats().size, (SIZE / 4, SIZE / 4));
+    assert_eq!((pixel(10, 10), pixel(11, 10)), ([255; 3], full(11, 10)));
+}
+
+#[test]
+fn distant_meshes_become_simpler_without_looking_different() {
+    let mut harness = Harness::new();
+    let ball = harness.renderer.add_mesh(&MeshData::sphere(1.0));
+    let red = harness.color(Vec3::X);
+    let mut render = |mesh_error, distance: f32| {
+        harness.renderer.set_quality(Quality {
+            mesh_error,
+            ..Quality::HIGH
+        });
+        let mut scene = scene();
+        scene.draw(ball, red, Mat4::from_translation(Vec3::Z * -distance));
+        let pixel = harness.render(&scene);
+        (pixel, harness.renderer.stats().triangles)
+    };
+    let (exact, all) = render(0.0, 3.0);
+    let (simple, fewer) = render(0.4, 3.0);
+    assert!(fewer < all / 4, "{fewer} of {all} triangles");
+    for (x, y) in (0..SIZE * SIZE).map(|i| (i % SIZE, i / SIZE)) {
+        // At most half of an edge pixel, in sRGB.
+        let (a, b) = (exact(x, y)[0], simple(x, y)[0]);
+        assert!(a.abs_diff(b) <= 140, "{x} {y}: {a} {b}");
+    }
+    let (_, farther) = render(0.4, 30.0);
+    assert!(farther < fewer);
 }

@@ -1,14 +1,18 @@
 // Follows view rays through a layer of clouds and adds up the light that is
 // scattered towards the camera. All distances are in kilometers.
 //
-// The result is drawn at half resolution with random step offsets, and averaged
-// with previous frames to remove the noise.
+// The result has half the resolution of the scene. Each frame only follows the ray of every
+// second pixel in both directions, with random step offsets, and takes turns between the four
+// ways to do that. Averaging this with previous frames removes the noise.
 
 struct Clouds {
     // x: bottom, y: thickness, z: coverage, w: extinction per kilometer.
     layer: vec4f,
-    // xy: distance moved by the wind, z: 1 if there is a previous frame.
+    // xy: distance moved by the wind, z: how much new rays count, or 1 if there is no
+    // previous frame, w: number of steps.
     motion: vec4f,
+    // xy: which pixels it is the turn of, zw: size of the result.
+    grid: vec4f,
     // Sunlight at the height of the clouds.
     sun_color: vec4f,
 }
@@ -21,6 +25,7 @@ struct Clouds {
 @group(0) @binding(6) var sky_diffuse: texture_cube<f32>;
 @group(0) @binding(7) var linear_sampler: sampler;
 @group(0) @binding(8) var history: texture_2d<f32>;
+@group(0) @binding(9) var latest: texture_2d<f32>;
 
 fn remap(value: f32, low: f32, high: f32) -> f32 {
     return saturate((value - low) / (high - low));
@@ -109,11 +114,11 @@ fn march(direction: vec3f, noise: f32) -> vec4f {
     let sky_above = textureSampleLevel(sky_diffuse, linear_sampler, vec3f(0.0, 1.0, 0.0), 0.0).rgb;
     let sky_below = textureSampleLevel(sky_diffuse, linear_sampler, vec3f(0.0, -1.0, 0.0), 0.0).rgb;
 
-    const STEPS = 72;
-    let step = (end - start) / f32(STEPS);
+    let steps = i32(clouds.motion.w);
+    let step = (end - start) / f32(steps);
     var light = vec3f(0.0);
     var transmittance = 1.0;
-    for (var i = 0; i < STEPS; i++) {
+    for (var i = 0; i < steps; i++) {
         let t = start + (f32(i) + noise) * step;
         let h = (height_along_ray(height, direction.y, t) - bottom) / thickness;
         let horizontal = (origin + direction * t).xz;
@@ -141,17 +146,28 @@ fn march(direction: vec3f, noise: f32) -> vec4f {
 
 @fragment
 fn fs_clouds(in: FullscreenOutput) -> @location(0) vec4f {
-    let direction = view_direction(in.uv);
-    let noise = fract(pixel_noise(in.position.xy) + frame.camera_position.w * 0.61803399);
-    let current = march(direction, noise);
+    let pixel = floor(in.position.xy) * 2.0 + clouds.grid.xy + 0.5;
+    let noise = fract(pixel_noise(pixel) + frame.camera_position.w * 0.61803399);
+    return march(view_direction(pixel / clouds.grid.zw), noise);
+}
 
+// Adds the latest rays to the previous frame.
+@fragment
+fn fs_combine(in: FullscreenOutput) -> @location(0) vec4f {
+    let direction = view_direction(in.uv);
     // Clouds are so far away that only turning the camera moves them on screen.
     let previous = frame.previous_view_projection * vec4f(direction, 0.0);
     let uv = previous.xy / previous.w * vec2f(0.5, -0.5) + 0.5;
-    if clouds.motion.z == 0.0 || previous.w <= 0.0 || any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) {
-        return current;
+    if clouds.motion.z == 1.0 || previous.w <= 0.0 || any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) {
+        let place = (in.position.xy - clouds.grid.xy - 0.5) / 2.0 + 0.5;
+        return textureSampleLevel(latest, linear_sampler, place / vec2f(textureDimensions(latest)), 0.0);
     }
-    return mix(textureSampleLevel(history, linear_sampler, uv, 0.0), current, 0.07);
+    let old = textureSampleLevel(history, linear_sampler, uv, 0.0);
+    let pixel = vec2i(in.position.xy);
+    if any((pixel & vec2i(1)) != vec2i(clouds.grid.xy)) {
+        return old;
+    }
+    return mix(old, textureLoad(latest, pixel / 2, 0), clouds.motion.z);
 }
 
 // How much sunlight passes through the clouds, by where it leaves them.

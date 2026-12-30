@@ -9,5 +9,6 @@ bytemuck.workspace = true
 glam.workspace = true
 log.workspace = true
 pollster.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 wgpu.workspace = true

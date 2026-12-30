@@ -29,7 +29,7 @@ cosmic-text = { version = "0.19", default-features = false, features = [
     "std",
     "swash",
 ] }
-glam = { version = "0.34", features = ["bytemuck"] }
+glam = { version = "0.34", features = ["bytemuck", "serde"] }
 gltf = { version = "1.4", default-features = false, features = [
     "guess_mime_type",
     "import",
@@ -41,6 +41,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 log = "0.4"
 pollster = "1.0"
 rapier3d = "0.36"
+ron = "0.12"
+serde = { version = "1.0", features = ["derive"] }
 symphonia = { version = "0.6", default-features = false, features = [
     "all-meta",
     "flac",

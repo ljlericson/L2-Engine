@@ -1,15 +1,33 @@
 //! The sandbox's components and the systems that act on them.
 
 use l2_engine::{
-    Engine, Transform,
+    BoxError, Engine, Transform,
     audio::{Place, Playback, Sound},
     ecs::{Commands, Component, Entity, World},
     math::{Quat, Vec3},
+    scene::{LoadContext, Name, SaveContext, SceneComponent},
 };
+use serde::{Deserialize, Serialize};
 
-/// Marks the lamps that the debug panel controls.
-#[derive(Clone, Copy)]
-pub struct Lamp;
+/// Makes these components available in scene files.
+pub fn register(engine: &mut Engine) {
+    engine.register_component::<Lamp>("lamp");
+    engine.register_component::<ImpactSound>("impact_sound");
+    engine.register_component::<Spin>("spin");
+    engine.register_component::<Lifetime>("lifetime");
+}
+
+/// A lamp that the debug panel controls. This is how it shines with the panel's usual
+/// settings.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lamp {
+    pub color: Vec3,
+    /// In meters.
+    pub radius: f32,
+    /// The volume of its [`SoundSource`](l2_engine::SoundSource).
+    pub hum: f32,
+}
 impl Component for Lamp {}
 
 /// What the entity sounds like when something hits it.
@@ -21,13 +39,59 @@ pub struct ImpactSound {
 }
 impl Component for ImpactSound {}
 
+/// How an [`ImpactSound`] is written in scene files.
+#[derive(Serialize, Deserialize)]
+#[serde(rename = "ImpactSound", deny_unknown_fields)]
+pub struct ImpactSoundData {
+    /// A path.
+    sound: String,
+    #[serde(default = "one")]
+    volume: f32,
+    #[serde(default = "one")]
+    speed: f32,
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+impl SceneComponent for ImpactSound {
+    type Data = ImpactSoundData;
+
+    fn load(data: ImpactSoundData, context: &mut LoadContext) -> Result<Self, BoxError> {
+        Ok(Self {
+            sound: context.sound(&data.sound)?,
+            volume: data.volume,
+            speed: data.speed,
+        })
+    }
+
+    fn save(&self, context: &SaveContext) -> Option<ImpactSoundData> {
+        Some(ImpactSoundData {
+            sound: context.sound_path(&self.sound)?,
+            volume: self.volume,
+            speed: self.speed,
+        })
+    }
+}
+
 /// Rotation around each world axis, in radians per second.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Spin(pub Vec3);
 impl Component for Spin {}
 
 /// Seconds until the entity is despawned.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Lifetime(pub f32);
 impl Component for Lifetime {}
+
+/// The entity with this name in the scene file.
+pub fn find(world: &World, name: &str) -> Option<Entity> {
+    let mut entities = world.query::<(Entity, &Name)>();
+    let mut entities = entities.iter();
+    let (entity, _) = entities.find(|(_, known)| known.0 == name)?;
+    Some(entity)
+}
 
 pub fn spin(world: &World, dt: f32) {
     for (transform, spin) in world.query::<(&mut Transform, &Spin)>().iter() {

@@ -269,6 +269,9 @@ name = "bitflags"
 version = "2.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b5a669bcc736fea33ebf6dd91582933f8a3a409fec6b08e0a36d401736a86a6"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "block2"
@@ -1033,6 +1036,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b93da4f759d49f7398a60c73c09a2a417115ca8056950037a3a7a8fa236ae73c"
 dependencies = [
  "bytemuck",
+ "serde_core",
 ]
 
 [[package]]
@@ -1476,6 +1480,8 @@ dependencies = [
  "l2_ui",
  "log",
  "rapier3d",
+ "ron",
+ "serde",
  "thiserror 2.0.27",
  "winit",
 ]
@@ -1488,6 +1494,7 @@ dependencies = [
  "glam 0.34.4",
  "log",
  "pollster",
+ "serde",
  "thiserror 2.0.27",
  "wgpu",
 ]
@@ -2706,6 +2713,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e27ee8bb91ca0adcf0ecb116293afa12d393f9c2b9b9cd54d33e8078fe19839"
 
 [[package]]
+name = "ron"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "97b3fe97c18ff24299ea56f802c5693eb34266fb0bc8317f4e101debc8a3ceaf"
+dependencies = [
+ "bitflags 2.13.3",
+ "serde",
+ "serde_derive",
+ "typeid",
+ "unicode-ident",
+]
+
+[[package]]
 name = "rstar"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2789,6 +2809,7 @@ version = "0.1.0"
 dependencies = [
  "env_logger",
  "l2_engine",
+ "serde",
 ]
 
 [[package]]
@@ -3455,6 +3476,12 @@ checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 dependencies = [
  "core_maths",
 ]
+
+[[package]]
+name = "typeid"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc7d623258602320d5c55d1bc22793b57daff0ec7efc270ea7d55ce1d5f5471c"
 
 [[package]]
 name = "typenum"

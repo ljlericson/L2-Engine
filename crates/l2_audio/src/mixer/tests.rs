@@ -49,7 +49,7 @@ impl Harness {
 }
 
 fn track(id: u64, sound: &Sound) -> Track {
-    let source = Source::Sound(sound.data.clone());
+    let source = Source::Sound(sound.data());
     Track::new(id, source, Group::Effects, false, 1.0, None)
 }
 
@@ -98,7 +98,8 @@ fn other_sample_rates_and_speeds_keep_their_shape() {
         let output = harness.fill(RATE as usize / 2);
         let expected = sine(frequency, RATE, 0.5);
         // The tone starts with a sharp bend, which has no exact shape in between.
-        let pairs = output.iter().zip(&expected.data.frames).skip(10);
+        let expected = expected.data();
+        let pairs = output.iter().zip(&expected.frames).skip(10);
         let error = pairs.map(|(a, b)| (a[0] - b[0]).abs()).fold(0.0, f32::max);
         assert!(error < 0.003, "{rate} Hz at speed {speed}: {error}");
         harness.fill(RATE as usize / 5);

@@ -34,12 +34,13 @@ mod tests;
 use std::{
     collections::{BTreeMap, HashMap},
     mem,
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use glam::{Quat, Vec3};
 use l2_ecs::{Commands, Component, Entity, With, World};
 use rapier3d::prelude as rapier;
+use serde::{Deserialize, Serialize};
 
 pub use shape::{Geometry, Shape};
 
@@ -88,7 +89,8 @@ impl Collider {
 
 /// Lets an entity with a [`Collider`] move. Such entities are given a
 /// [`PreviousTransform`], so that they are drawn smoothly.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct RigidBody {
     pub kind: BodyKind,
     /// Multiplies gravity: 0 floats, negative values rise.
@@ -106,7 +108,7 @@ pub struct RigidBody {
 
 impl Component for RigidBody {}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BodyKind {
     /// Moved by gravity, collisions and impulses.
     Dynamic,
@@ -114,6 +116,12 @@ pub enum BodyKind {
     /// [`fixed_update`](crate::Game::fixed_update). Pushes dynamic bodies and is
     /// never pushed back, like an elevator.
     Kinematic,
+}
+
+impl Default for RigidBody {
+    fn default() -> Self {
+        Self::dynamic()
+    }
 }
 
 impl RigidBody {
@@ -139,7 +147,8 @@ impl RigidBody {
 
 /// How a dynamic body moves. Optional; the simulation updates it, and
 /// changing it changes the movement.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Velocity {
     /// In meters per second.
     pub linear: Vec3,
@@ -211,6 +220,8 @@ struct Body {
     transform: Transform,
     velocity: Velocity,
     collider: Collider,
+    /// What the collider's geometry contained.
+    geometry: Option<Arc<shape::Data>>,
     rigid_body: Option<RigidBody>,
     asleep: bool,
     /// The last step in which the entity had all required components.
@@ -348,6 +359,7 @@ impl Physics {
                 commands.insert(entity, PreviousTransform(*transform));
             }
 
+            let geometry = collider.shape.geometry().map(Geometry::data);
             let simulation = &mut self.simulation;
             let mut is_new = false;
             let body = self.bodies.entry(entity).or_insert_with(|| {
@@ -365,6 +377,7 @@ impl Physics {
                     transform: *transform,
                     velocity: Velocity::default(),
                     collider: collider.clone(),
+                    geometry: geometry.clone(),
                     rigid_body: rigid_body.copied(),
                     asleep: false,
                     seen: 0,
@@ -374,10 +387,12 @@ impl Physics {
 
             let reconfigured = is_new
                 || body.collider != *collider
+                || body.geometry.as_ref().map(Arc::as_ptr) != geometry.as_ref().map(Arc::as_ptr)
                 || body.rigid_body.as_ref() != rigid_body
                 || body.transform.scale != transform.scale;
             if reconfigured {
                 body.collider = collider.clone();
+                body.geometry = geometry;
                 body.rigid_body = rigid_body.copied();
                 if let Err(reason) = configure(simulation, body, transform.scale) {
                     log::error!("entity {entity:?} is left out of the physics: {reason}");

@@ -1,15 +1,16 @@
 use std::{
+    collections::BTreeMap,
     error::Error,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
 use glam::Vec2;
-use l2_assets::{LoadError, LoadErrorKind, load_model, load_texture};
+use l2_assets::LoadError;
 use l2_audio::{Audio, Group, Music, Sound};
-use l2_ecs::World;
+use l2_ecs::{Bundle, Entity, World};
 use l2_render::{
     Acquired, ColorSpace, GpuContext, GpuError, Renderer, Sampling, Scene, TextureHandle,
     WindowSurface, wgpu,
@@ -24,7 +25,12 @@ use winit::{
 };
 
 use crate::{
-    Input, KeyCode, Model, Time, components, gui::Gui, physics::Physics, sound::SoundSources,
+    Input, KeyCode, Model, Time, components,
+    gui::Gui,
+    library::{Library, read_file},
+    physics::{Geometry, Physics},
+    scene::{Resources, SaveError, SceneComponent, SceneId, Scenes},
+    sound::SoundSources,
     ui_input,
 };
 
@@ -110,6 +116,11 @@ pub struct Engine {
     /// Makes the user interface larger, in addition to the
     /// [`scale_factor`](Self::scale_factor).
     pub ui_scale: f32,
+    library: Library,
+    scenes: Scenes,
+    reloaded: Vec<PathBuf>,
+    /// By file.
+    reload_errors: BTreeMap<PathBuf, String>,
     interface: Interface,
     pub(crate) window: Arc<Window>,
     pub(crate) cursor_captured: bool,
@@ -122,47 +133,169 @@ impl Engine {
         self.exit = true;
     }
 
-    /// Loads a glTF model (`.gltf` or `.glb`) and uploads it. Load each file once
-    /// and share the result between entities.
+    /// Loads a glTF model (`.gltf` or `.glb`) and uploads it. Loading the same file
+    /// again returns the same model; this is true for textures and sounds as well.
     ///
     /// Relative paths start at the current directory. The game is blocked while
     /// loading.
-    pub fn load_model(&mut self, path: impl AsRef<Path>) -> Result<Arc<Model>, LoadError> {
-        let data = load_model(path)?;
-        Ok(Arc::new(Model::upload(&data, &mut self.renderer)))
+    pub fn load_model(&mut self, path: impl AsRef<Path>) -> Result<Model, LoadError> {
+        self.library.model(path.as_ref(), &mut self.renderer)
     }
 
-    /// Loads a PNG or JPEG image and uploads it. See also
-    /// [`load_model`](Self::load_model).
+    /// Loads the triangles of a glTF model for a [`Collider`](crate::physics::Collider).
+    pub fn load_geometry(&mut self, path: impl AsRef<Path>) -> Result<Geometry, LoadError> {
+        self.library.geometry(path.as_ref(), &self.renderer)
+    }
+
+    /// Loads a PNG or JPEG image and uploads it.
     pub fn load_texture(
         &mut self,
         path: impl AsRef<Path>,
         color_space: ColorSpace,
         sampling: Sampling,
     ) -> Result<TextureHandle, LoadError> {
-        Ok(self
-            .renderer
-            .add_texture(&load_texture(path, color_space, sampling)?))
+        self.library
+            .texture(path.as_ref(), color_space, sampling, &mut self.renderer)
     }
 
     /// Loads a TrueType or OpenType font for the user interface. Load each weight of
     /// a family from its own file; all of them give the same font.
     pub fn load_font(&mut self, path: impl AsRef<Path>) -> Result<Font, LoadError> {
-        load(path, |data| {
+        read_file(path.as_ref(), |data| {
             let font = self.interface.add_font(data);
             font.ok_or("this is not a font")
         })
     }
 
-    /// Loads a sound effect from a WAV, Ogg Vorbis, FLAC or MP3 file. Load each file
-    /// once, and clone the result.
-    pub fn load_sound(&self, path: impl AsRef<Path>) -> Result<Sound, LoadError> {
-        load(path, Sound::decode)
+    /// Loads a sound effect from a WAV, Ogg Vorbis, FLAC or MP3 file.
+    pub fn load_sound(&mut self, path: impl AsRef<Path>) -> Result<Sound, LoadError> {
+        self.library.sound(path.as_ref())
     }
 
     /// Loads music from an Ogg Vorbis, FLAC, MP3 or WAV file.
     pub fn load_music(&self, path: impl AsRef<Path>) -> Result<Music, LoadError> {
-        load(path, Music::decode)
+        read_file(path.as_ref(), Music::decode)
+    }
+
+    /// Lets [scene files](crate::scene) contain a component of the game, under the
+    /// given name. Do this before loading them.
+    ///
+    /// # Panics
+    ///
+    /// If another component already has that name.
+    pub fn register_component<T: SceneComponent>(&mut self, name: &str) {
+        self.scenes.register::<T>(name);
+    }
+
+    /// Spawns the entities in a [scene file](crate::scene). If anything is wrong with
+    /// it, nothing is spawned.
+    pub fn load_scene(&mut self, path: impl AsRef<Path>) -> Result<SceneId, LoadError> {
+        let resources = Resources {
+            library: &mut self.library,
+            renderer: &mut self.renderer,
+        };
+        self.scenes.load(path.as_ref(), &mut self.world, resources)
+    }
+
+    /// Despawns all entities that came from a scene, including those spawned from its
+    /// prefabs.
+    pub fn unload_scene(&mut self, scene: SceneId) {
+        if let Some(path) = self.scenes.unload(scene, &mut self.world) {
+            self.reload_errors.remove(&path);
+        }
+    }
+
+    /// Writes a scene to a file, with everything the way it is right now. Missing
+    /// directories are created.
+    ///
+    /// The file contains the entities that came from the scene, including those
+    /// spawned from its prefabs, but not what the game spawned in other ways. Of their
+    /// components, it has those that are [registered](Self::register_component).
+    pub fn save_scene(&mut self, scene: SceneId, path: impl AsRef<Path>) -> Result<(), SaveError> {
+        let resources = Resources {
+            library: &mut self.library,
+            renderer: &mut self.renderer,
+        };
+        self.scenes
+            .save(scene, path.as_ref(), &self.world, resources)
+    }
+
+    /// Spawns an entity with the components of a scene's prefab and those in `bundle`,
+    /// which take precedence.
+    ///
+    /// Returns `None` and logs an error if the scene does not have the prefab.
+    pub fn spawn_prefab(
+        &mut self,
+        scene: SceneId,
+        name: &str,
+        bundle: impl Bundle,
+    ) -> Option<Entity> {
+        let entity = self
+            .scenes
+            .spawn_prefab(scene, name, bundle, &mut self.world);
+        if entity.is_none() {
+            log::error!("the scene has no prefab `{name}`");
+        }
+        entity
+    }
+
+    /// Whether to load scenes, models, textures and sounds again when their files
+    /// change. By default, only debug builds do this.
+    ///
+    /// Whoever uses them sees the new version, without having to do anything. Music and
+    /// fonts are not reloaded.
+    pub fn set_live_reload(&mut self, enabled: bool) {
+        self.library.watcher.set_paused(!enabled);
+    }
+
+    /// The files that were reloaded in this frame.
+    pub fn reloaded(&self) -> &[PathBuf] {
+        &self.reloaded
+    }
+
+    /// Why files that have changed could not be reloaded. Each problem stays here until
+    /// it is fixed. Meanwhile, the previous version is used.
+    pub fn reload_errors(&self) -> impl Iterator<Item = &str> {
+        self.reload_errors.values().map(String::as_str)
+    }
+
+    /// Loads files again that have changed.
+    fn reload_changed(&mut self) {
+        self.reloaded.clear();
+        let changed = self.library.watcher.take_changed();
+        if changed.is_empty() {
+            return;
+        }
+        for path in &changed {
+            let result = self.library.reload(path, &mut self.renderer);
+            if let Some(result) = result.map(|used| used.then_some(())).transpose() {
+                self.finish_reload(path, result);
+            }
+        }
+        // These may need the files above.
+        for (scene, path) in self.scenes.affected(&changed) {
+            let resources = Resources {
+                library: &mut self.library,
+                renderer: &mut self.renderer,
+            };
+            let result = self.scenes.reload(scene, &mut self.world, resources);
+            self.finish_reload(&path, result);
+        }
+    }
+
+    fn finish_reload(&mut self, path: &Path, result: Result<(), LoadError>) {
+        match result {
+            Ok(()) => {
+                log::info!("reloaded {}", path.display());
+                self.reload_errors.remove(path);
+                self.reloaded.push(path.to_owned());
+            }
+            Err(error) => {
+                log::error!("{error}");
+                self.reload_errors
+                    .insert(path.to_owned(), error.to_string());
+            }
+        }
     }
 
     /// Changes the look of the user interface's widgets.
@@ -201,19 +334,6 @@ impl Engine {
         }
         self.window.set_cursor_visible(!captured);
     }
-}
-
-fn load<T, E: ToString>(
-    path: impl AsRef<Path>,
-    decode: impl FnOnce(Vec<u8>) -> Result<T, E>,
-) -> Result<T, LoadError> {
-    let path = path.as_ref();
-    let error = |kind| LoadError {
-        path: path.to_owned(),
-        kind,
-    };
-    let data = std::fs::read(path).map_err(|e| error(e.into()))?;
-    decode(data).map_err(|e| error(LoadErrorKind::Invalid(e.to_string())))
 }
 
 /// Opens a window and runs the game until it exits.
@@ -335,11 +455,16 @@ impl<G: Game> Running<G> {
             renderer: Renderer::new(&gpu, surface.format()),
             audio: Audio::new(),
             ui_scale: 1.0,
+            library: Library::default(),
+            scenes: Scenes::default(),
+            reloaded: Vec::new(),
+            reload_errors: BTreeMap::new(),
             interface: Interface::new(),
             window,
             cursor_captured: false,
             exit: false,
         };
+        engine.set_live_reload(cfg!(debug_assertions));
         let gui = Gui::new(&engine.window, &engine.renderer);
         let game = G::new(&mut engine).map_err(EngineError::Game)?;
         engine.window.request_redraw();
@@ -360,6 +485,7 @@ impl<G: Game> Running<G> {
         let now = Instant::now();
         let steps = self.engine.time.advance(now - self.last_frame);
         self.last_frame = now;
+        self.engine.reload_changed();
 
         for _ in 0..steps {
             components::store_previous_transforms(&self.engine.world);

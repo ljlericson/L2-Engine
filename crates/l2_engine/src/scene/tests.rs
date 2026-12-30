@@ -1,0 +1,493 @@
+//! These need a GPU or a software Vulkan driver such as llvmpipe.
+
+use std::sync::OnceLock;
+
+use glam::{Quat, Vec3};
+use l2_render::{GpuContext, wgpu};
+
+use super::*;
+use crate::{
+    Light, MeshRenderer, ModelRenderer, SoundSource,
+    physics::{BodyKind, Collider, RigidBody, Shape, Velocity},
+    test_util::TestDirectory,
+};
+
+struct Test {
+    directory: TestDirectory,
+    world: World,
+    library: Library,
+    renderer: Renderer,
+    scenes: Scenes,
+}
+
+/// A component of a game.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Health(u32);
+impl Component for Health {}
+
+impl Test {
+    fn new(name: &str) -> Self {
+        static GPU: OnceLock<GpuContext> = OnceLock::new();
+        let gpu = GPU
+            .get_or_init(|| GpuContext::headless().expect("these tests need a graphics adapter"));
+        let mut scenes = Scenes::default();
+        scenes.register::<Health>("health");
+        Self {
+            directory: TestDirectory::new(name),
+            world: World::new(),
+            library: Library::default(),
+            renderer: Renderer::new(gpu, wgpu::TextureFormat::Rgba8UnormSrgb),
+            scenes,
+        }
+    }
+
+    /// Writes and loads a scene.
+    fn load(&mut self, text: &str) -> Result<SceneId, String> {
+        self.directory.write("main.ron", text);
+        self.load_file("main.ron")
+    }
+
+    fn load_file(&mut self, name: &str) -> Result<SceneId, String> {
+        let resources = Resources {
+            library: &mut self.library,
+            renderer: &mut self.renderer,
+        };
+        let path = self.directory.path().join(name);
+        self.scenes
+            .load(&path, &mut self.world, resources)
+            .map_err(|error| error.kind.to_string())
+    }
+
+    fn reload(&mut self, id: SceneId, text: &str) -> Result<(), String> {
+        self.directory.write("main.ron", text);
+        self.reload_unchanged(id)
+    }
+
+    fn reload_unchanged(&mut self, id: SceneId) -> Result<(), String> {
+        let resources = Resources {
+            library: &mut self.library,
+            renderer: &mut self.renderer,
+        };
+        self.scenes
+            .reload(id, &mut self.world, resources)
+            .map_err(|error| error.kind.to_string())
+    }
+
+    fn save(&mut self, id: SceneId, name: &str) -> String {
+        let resources = Resources {
+            library: &mut self.library,
+            renderer: &mut self.renderer,
+        };
+        let path = self.directory.path().join(name);
+        self.scenes.save(id, &path, &self.world, resources).unwrap();
+        fs::read_to_string(path).unwrap()
+    }
+
+    fn find(&self, name: &str) -> Option<Entity> {
+        let mut query = self.world.query::<(Entity, &Name)>();
+        let mut entities = query.iter();
+        entities
+            .find(|(_, n)| n.0 == name)
+            .map(|(entity, _)| entity)
+    }
+
+    #[track_caller]
+    fn get<T: Component + Clone>(&self, name: &str) -> T {
+        let entity = self.find(name).expect("no such entity");
+        self.world
+            .get::<T>(entity)
+            .expect("no such component")
+            .clone()
+    }
+
+    #[track_caller]
+    fn move_to(&self, name: &str, position: Vec3) {
+        let entity = self.find(name).expect("no such entity");
+        let mut transform = self.world.get_mut::<Transform>(entity).unwrap();
+        transform.translation = position;
+    }
+
+    /// The heights of all entities, sorted.
+    fn heights(&self) -> Vec<f32> {
+        let mut query = self.world.query::<&Transform>();
+        let mut heights: Vec<_> = query.iter().map(|t| t.translation.y).collect();
+        heights.sort_by(f32::total_cmp);
+        heights
+    }
+}
+
+/// Half a second of silence.
+fn wav(samples: u32) -> Vec<u8> {
+    let mut file = b"RIFF".to_vec();
+    file.extend((36 + samples * 2).to_le_bytes());
+    file.extend(b"WAVEfmt ");
+    file.extend(16_u32.to_le_bytes());
+    file.extend([1_u16, 1].map(u16::to_le_bytes).as_flattened());
+    file.extend([8000_u32, 16000].map(u32::to_le_bytes).as_flattened());
+    file.extend([2_u16, 16].map(u16::to_le_bytes).as_flattened());
+    file.extend(b"data");
+    file.extend((samples * 2).to_le_bytes());
+    file.resize(file.len() + samples as usize * 2, 0);
+    file
+}
+
+/// A tetrahedron whose vertices are in `shape.bin`.
+const MODEL: &str = r#"{
+    "asset": {"version": "2.0"},
+    "scenes": [{"nodes": [0]}],
+    "nodes": [{"mesh": 0}],
+    "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+    "accessors": [{"bufferView": 0, "componentType": 5126, "count": 12, "type": "VEC3",
+                   "min": [0, 0, 0], "max": [1, 1, 1]}],
+    "bufferViews": [{"buffer": 0, "byteLength": 144}],
+    "buffers": [{"byteLength": 144, "uri": "shape.bin"}]
+}"#;
+
+fn tetrahedron(size: f32) -> Vec<u8> {
+    let [o, x, y, z] = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z].map(|v| (v * size).to_array());
+    let triangles = [o, y, x, o, z, y, o, x, z, x, y, z];
+    let numbers = triangles.as_flattened().iter();
+    numbers.flat_map(|number| number.to_le_bytes()).collect()
+}
+
+const LEVEL: &str = r#"
+// Comments are allowed.
+(
+    materials: {
+        "red": (base_color: (1, 0, 0), roughness: 0.25),
+    },
+    prefabs: {
+        "crate": (
+            mesh: (shape: Cube(size: 1), material: "red"),
+            collider: (),
+            rigid_body: (),
+            health: 3,
+        ),
+    },
+    entities: [
+        (name: "lamp", transform: (translation: (0, 3, 0)), light: (color: (20, 11, 5))),
+        (name: "box", prefab: "crate", transform: (translation: (2, 0.5, 0), scale: 2)),
+        (
+            name: "lift",
+            prefab: "crate",
+            transform: (rotation: (0, 90, 0), scale: (1, 2, 3)),
+            rigid_body: (kind: Kinematic),
+        ),
+    ],
+)
+"#;
+
+#[test]
+fn scenes_describe_entities() {
+    let mut test = Test::new("describe");
+    let id = test.load(LEVEL).unwrap();
+
+    let light = test.get::<Light>("lamp").0;
+    assert_eq!(light.color, Vec3::new(20.0, 11.0, 5.0));
+    assert_eq!(light.range, Light::default().0.range);
+    let transform = test.get::<Transform>("box");
+    assert_eq!(transform.translation, Vec3::new(2.0, 0.5, 0.0));
+    assert_eq!(transform.scale, Vec3::splat(2.0));
+    let transform = test.get::<Transform>("lift");
+    assert_eq!(transform.scale, Vec3::new(1.0, 2.0, 3.0));
+    let turn = Quat::from_rotation_y(90_f32.to_radians());
+    assert!(transform.rotation.abs_diff_eq(turn, 1e-6));
+
+    // From the prefab, except for what the entity says itself.
+    assert_eq!(test.get::<Health>("lift"), Health(3));
+    assert_eq!(test.get::<Collider>("lift"), Collider::cuboid(Vec3::ONE));
+    assert_eq!(test.get::<RigidBody>("box"), RigidBody::dynamic());
+    assert_eq!(test.get::<RigidBody>("lift").kind, BodyKind::Kinematic);
+    let meshes = ["box", "lift"].map(|name| test.get::<MeshRenderer>(name));
+    assert_eq!(meshes[0].mesh, meshes[1].mesh);
+    assert_eq!(meshes[0].material, meshes[1].material);
+    let red = &test.scenes.loaded[&id].contents.materials["red"];
+    assert_eq!(red.base_color.to_array(), [1.0, 0.0, 0.0, 1.0]);
+
+    test.scenes.unload(id, &mut test.world);
+    assert_eq!(test.world.query::<Entity>().iter().count(), 0);
+}
+
+#[test]
+fn mistakes_are_explained_and_change_nothing() {
+    let mistakes = [
+        (
+            "(entities: [(health 3)])",
+            "line 1, column 20: Expected colon",
+        ),
+        (
+            "(\n  entities: [\n    (helth: 3),\n  ],\n)",
+            "line 3, column 13: unknown component `helth`; there are name, transform",
+        ),
+        (
+            "(\n entities: [(transform: (\n  scal: 3,\n ))],\n)",
+            "line 3, column 3: transform: Unexpected field named `scal`",
+        ),
+        (
+            "(entities: [(health: -3)])",
+            "line 1, column 23: health: Integer is out of bounds",
+        ),
+        (
+            "(entities: [(health: 1, health: 2)])",
+            "`health` occurs twice",
+        ),
+        (
+            "(entities: [(prefab: \"tree\")])",
+            "line 1, column 22: there is no prefab `tree`",
+        ),
+        (
+            "(prefabs: {\"a\": (), \"b\": (prefab: \"a\")})",
+            "line 1, column 35: a prefab cannot use another prefab",
+        ),
+        (
+            "(entities: [(mesh: (shape: Cube(size: 1), material: \"blue\"))])",
+            "line 1, column 20: mesh: there is no material `blue`",
+        ),
+        (
+            "(entities: [(), (model: \"none.glb\")])",
+            "line 1, column 25: model: could not load",
+        ),
+        (
+            "(materials: {\"wood\": (base_color_texture: \"none.png\")})",
+            "material `wood`: could not load",
+        ),
+    ];
+    let mut test = Test::new("mistakes");
+    let id = test.load(LEVEL).unwrap();
+    for (text, expected) in mistakes {
+        let error = test.reload(id, text).unwrap_err();
+        assert!(error.contains(expected), "{text}\n{error}");
+        assert!(test.load_file("main.ron").is_err());
+        assert_eq!(test.world.query::<&Name>().iter().count(), 3);
+    }
+    test.reload(id, "()").unwrap();
+    assert_eq!(test.world.query::<Entity>().iter().count(), 0);
+}
+
+#[test]
+fn reloading_changes_only_what_is_different() {
+    let mut test = Test::new("differences");
+    let id = test.load(LEVEL).unwrap();
+    let entities = ["lamp", "box", "lift"].map(|name| test.find(name));
+    let fallen = Vec3::new(9.0, 8.0, 7.0);
+    test.move_to("box", fallen);
+    test.move_to("lamp", fallen);
+
+    // Comments, order and formatting do not matter, nor how a number is written.
+    let lamp =
+        r#"(name: "lamp", transform: (translation: (0, 3, 0)), light: (color: (20, 11, 5))),"#;
+    let moved = LEVEL.replace(lamp, "").replace(
+        "    ],\n)",
+        "(light: (color: (20, 11, 5)), /* here */ name: \"lamp\", transform: (translation: (0.0, 3., 0))),    ],\n)",
+    );
+    test.reload(id, &moved).unwrap();
+    assert_eq!(test.get::<Transform>("lamp").translation, fallen);
+
+    // A changed prefab affects its entities, but they stay where they are.
+    let changed = LEVEL
+        .replace("health: 3", "health: 5")
+        .replace("rigid_body: (),", "velocity: (linear: (1, 0, 0)),")
+        .replace("(0, 3, 0)", "(0, 4, 0)");
+    test.reload(id, &changed).unwrap();
+    assert_eq!(["lamp", "box", "lift"].map(|n| test.find(n)), entities);
+    assert_eq!(test.get::<Health>("box"), Health(5));
+    assert_eq!(test.get::<Velocity>("box").linear, Vec3::X);
+    assert!(test.world.get::<RigidBody>(entities[1].unwrap()).is_none());
+    assert_eq!(test.get::<RigidBody>("lift").kind, BodyKind::Kinematic);
+    assert_eq!(test.get::<Transform>("box").translation, fallen);
+    assert_eq!(test.get::<Transform>("lamp").translation, Vec3::Y * 4.0);
+}
+
+#[test]
+fn moved_entities_do_not_slide_to_their_new_place() {
+    let mut test = Test::new("jump");
+    let id = test.load(LEVEL).unwrap();
+    let entity = test.find("box").unwrap();
+    let previous = PreviousTransform(test.get("box"));
+    test.world.insert(entity, previous).unwrap();
+    test.reload(id, &LEVEL.replace("(2, 0.5, 0)", "(2, 6, 0)"))
+        .unwrap();
+    let previous = test.get::<PreviousTransform>("box").0;
+    assert_eq!(previous.translation.y, 6.0);
+}
+
+#[test]
+fn entities_that_the_game_removed_stay_away_until_edited() {
+    let mut test = Test::new("removed");
+    let id = test.load(LEVEL).unwrap();
+    let entity = test.find("box").unwrap();
+    test.world.despawn(entity).unwrap();
+    test.reload(id, &LEVEL.replace("20, 11, 5", "1, 1, 1"))
+        .unwrap();
+    assert_eq!(test.find("box"), None);
+    test.reload(id, &LEVEL.replace("(2, 0.5, 0)", "(2, 6, 0)"))
+        .unwrap();
+    assert_eq!(test.get::<Transform>("box").translation.y, 6.0);
+    assert_eq!(test.get::<Health>("box"), Health(3));
+}
+
+#[test]
+fn entities_without_a_name_are_recognized() {
+    let mut test = Test::new("unnamed");
+    let level = |heights: &[f32]| {
+        let entity = |y| format!("(transform: (translation: (0, {y}, 0)), health: 1),");
+        let entities: String = heights.iter().map(entity).collect();
+        format!("(entities: [{entities}])")
+    };
+    let id = test.load(&level(&[1.0, 2.0, 3.0])).unwrap();
+    for (transform, health) in test.world.query::<(&Transform, &mut Health)>().iter() {
+        health.0 = transform.translation.y as u32 * 10;
+    }
+
+    // The first is gone, the last was edited and one is new. The health shows which
+    // entities these were.
+    test.reload(id, &level(&[2.0, 4.0])).unwrap();
+    let mut entities: Vec<_> = test
+        .world
+        .query::<(&Transform, &Health)>()
+        .iter()
+        .map(|(transform, health)| (transform.translation.y, health.0))
+        .collect();
+    entities.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(entities[0], (2.0, 20));
+    assert_eq!(entities[1].0, 4.0);
+    assert_ne!(entities[1].1, 1);
+
+    test.reload(id, &level(&[5.0, 2.0, 4.0])).unwrap();
+    assert_eq!(test.heights(), [2.0, 4.0, 5.0]);
+    let query = &mut test.world.query::<&Health>();
+    assert_eq!(query.iter().filter(|health| health.0 == 1).count(), 1);
+}
+
+#[test]
+fn saved_scenes_can_be_loaded_again() {
+    let mut test = Test::new("save");
+    test.directory.write("shape.gltf", MODEL);
+    test.directory.write("shape.bin", tetrahedron(1.0));
+    test.directory.write("hum.wav", wav(4000));
+    let level = LEVEL.replace(
+        "    ],\n)",
+        r#"(
+            name: "bell",
+            model: "shape.gltf",
+            collider: (shape: ConvexHull("shape.gltf"), sensor: true),
+            sound_source: (sound: "hum.wav", volume: 0.5),
+        ),
+    ],
+)"#,
+    );
+    let id = test.load(&level).unwrap();
+    test.move_to("box", Vec3::new(9.0, 0.1, 7.0));
+    let resting = Transform {
+        rotation: Quat::from_rotation_x(1.5),
+        ..Default::default()
+    };
+    let thrown = (resting, Health(1), Name("thrown".into()));
+    let world = &mut test.world;
+    let thrown = test
+        .scenes
+        .spawn_prefab(id, "crate", thrown, world)
+        .unwrap();
+    test.world.remove::<RigidBody>(thrown);
+    // Not part of the scene.
+    test.world.spawn((Name("player".into()), resting));
+
+    let text = test.save(id, "saves/one.ron");
+    assert!(text.contains("\"../hum.wav\""), "{text}");
+    test.scenes.unload(id, &mut test.world);
+    assert_eq!(test.world.query::<&Name>().iter().count(), 1);
+    let id = test.load_file("saves/one.ron").unwrap();
+
+    assert_eq!(test.world.query::<&Name>().iter().count(), 6);
+    assert_eq!(
+        test.get::<Transform>("box").translation,
+        Vec3::new(9.0, 0.1, 7.0)
+    );
+    let rotation = test.get::<Transform>("thrown").rotation;
+    assert!(rotation.abs_diff_eq(resting.rotation, 1e-6), "{rotation}");
+    assert_eq!(test.get::<Health>("thrown"), Health(1));
+    let thrown = test.find("thrown").unwrap();
+    assert!(test.world.get::<RigidBody>(thrown).is_none());
+    assert_eq!(test.get::<Light>("lamp").0.color.y, 11.0);
+    assert_eq!(test.get::<SoundSource>("bell").volume, 0.5);
+    assert!(test.get::<Collider>("bell").sensor);
+    assert_eq!(test.get::<ModelRenderer>("bell").0.parts().len(), 1);
+
+    // Saving what was just loaded gives the same file.
+    assert_eq!(test.save(id, "saves/two.ron"), text);
+}
+
+#[test]
+fn saving_over_the_file_of_a_scene_is_not_a_change() {
+    let mut test = Test::new("save_over");
+    let id = test.load(LEVEL).unwrap();
+    test.scenes
+        .spawn_prefab(id, "crate", Name("new".into()), &mut test.world)
+        .unwrap();
+    test.move_to("box", Vec3::ONE);
+    let text = test.save(id, "main.ron");
+    test.move_to("box", Vec3::ZERO);
+    let entities: Vec<_> = test.world.query::<Entity>().iter().collect();
+    test.reload_unchanged(id).unwrap();
+    assert_eq!(test.get::<Transform>("box").translation, Vec3::ZERO);
+    assert_eq!(
+        test.world.query::<Entity>().iter().collect::<Vec<_>>(),
+        entities
+    );
+
+    test.reload(id, &text.replace("health: 3", "health: 4"))
+        .unwrap();
+    assert_eq!(test.get::<Health>("new"), Health(4));
+}
+
+#[test]
+fn replaced_files_change_whatever_uses_them() {
+    let mut test = Test::new("assets");
+    test.directory.write("shape.gltf", MODEL);
+    let shape = test.directory.write("shape.bin", tetrahedron(1.0));
+    let hum = test.directory.write("hum.wav", wav(4000));
+    let level = r#"(entities: [(
+        name: "bell",
+        model: "shape.gltf",
+        collider: (shape: ConvexHull("shape.gltf")),
+        sound_source: (sound: "hum.wav"),
+    )])"#;
+    test.load(level).unwrap();
+    // The game can hold on to these as well.
+    let sound = test.get::<SoundSource>("bell").sound;
+    let Shape::ConvexHull(geometry) = test.get::<Collider>("bell").shape else {
+        panic!("wrong shape");
+    };
+    let before = format!("{geometry:?}");
+
+    test.directory.write("hum.wav", wav(8000));
+    assert!(test.library.reload(&hum, &mut test.renderer).unwrap());
+    assert_eq!(sound.duration().as_secs_f32(), 1.0);
+    // The model consists of two files.
+    test.directory.write("shape.bin", tetrahedron(2.0));
+    assert!(test.library.reload(&shape, &mut test.renderer).unwrap());
+    assert_ne!(format!("{geometry:?}"), before);
+
+    test.directory.write("hum.wav", "noise");
+    assert!(test.library.reload(&hum, &mut test.renderer).is_err());
+    assert_eq!(sound.duration().as_secs_f32(), 1.0);
+    let other = test.directory.write("other.wav", wav(1));
+    assert!(!test.library.reload(&other, &mut test.renderer).unwrap());
+}
+
+#[test]
+fn scenes_wait_for_missing_files() {
+    let mut test = Test::new("missing");
+    let id = test.load(LEVEL).unwrap();
+    let hum = test.directory.path().join("hum.wav");
+    let changed = [hum.clone()];
+    assert!(test.scenes.affected(&changed).is_empty());
+
+    let level = r#"(entities: [(name: "bell", sound_source: (sound: "hum.wav"))])"#;
+    test.reload(id, level).unwrap_err();
+    test.directory.write("hum.wav", wav(4000));
+    assert_eq!(test.scenes.affected(&changed).len(), 1);
+    test.reload_unchanged(id).unwrap();
+    assert!(test.find("bell").is_some());
+    assert!(test.scenes.affected(&changed).is_empty());
+}

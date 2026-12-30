@@ -877,6 +877,44 @@ fn textures_can_be_updated_in_place_and_removed() {
 }
 
 #[test]
+fn replaced_meshes_and_textures_show_up_everywhere() {
+    let mut harness = Harness::new();
+    let mut scene = scene();
+    let image = |size: u32, pixel: [u8; 4]| TextureData {
+        width: size,
+        height: size,
+        pixels: pixel.repeat((size * size) as usize),
+        color_space: ColorSpace::Srgb,
+        sampling: Sampling::default(),
+    };
+    let texture = harness.renderer.add_texture(&image(1, [255, 0, 0, 255]));
+    let other = harness.renderer.add_texture(&image(1, [255; 4]));
+    let material = Material {
+        base_color_texture: Some(other),
+        ..glowing(Vec3::ONE, Some(texture))
+    };
+    let material = harness.renderer.add_material(&material);
+    let cube = harness.renderer.add_mesh(&MeshData::cube(1.0));
+    scene.draw(cube, material, Mat4::IDENTITY);
+    let pixel = harness.render(&scene);
+    assert_eq!(pixel(CENTER, CENTER), [255, 0, 0]);
+    assert_eq!(pixel(2, 2), [0; 3]);
+
+    // This must not need the other texture.
+    harness.renderer.remove_texture(other);
+    let blue = image(8, [0, 0, 255, 255]);
+    harness.renderer.replace_texture(texture, &blue);
+    harness.renderer.replace_mesh(cube, &MeshData::cube(8.0));
+    scene.instances[0].transform = Mat4::from_translation(Vec3::Z * -4.0);
+    let pixel = harness.render(&scene);
+    assert_eq!(pixel(CENTER, CENTER), [0, 0, 255]);
+    assert_eq!(pixel(2, 2), [0, 0, 255]);
+
+    harness.renderer.replace_mesh(cube, &MeshData::default());
+    assert_eq!(harness.render(&scene)(CENTER, CENTER), [0; 3]);
+}
+
+#[test]
 fn targets_can_change_size_and_be_tiny() {
     let mut harness = Harness::new();
     let mut scene = scene();

@@ -1,8 +1,7 @@
-use std::sync::Arc;
-
 use glam::{Mat4, Quat, Vec3};
 use l2_ecs::{Component, World};
 use l2_render::{MaterialHandle, MeshHandle, PointLight, Scene};
+use serde::{Deserialize, Serialize};
 
 use crate::Model;
 
@@ -69,12 +68,13 @@ impl Component for MeshRenderer {}
 
 /// Draws a whole model at the entity's [`Transform`]. Entities can share one.
 #[derive(Clone, Debug)]
-pub struct ModelRenderer(pub Arc<Model>);
+pub struct ModelRenderer(pub Model);
 
 impl Component for ModelRenderer {}
 
 /// Shines from the entity's [`Transform`]. The scale has no effect.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct Light(pub PointLight);
 
 impl Component for Light {}
@@ -103,7 +103,7 @@ pub(crate) fn draw_entities(world: &World, alpha: f32, scene: &mut Scene) {
     let mut models = world.query::<(&ModelRenderer, &Transform, Option<&PreviousTransform>)>();
     for (model, transform, previous) in models.iter() {
         let matrix = matrix(transform, previous);
-        for part in &model.0.parts {
+        for part in model.0.parts().iter() {
             scene.draw(part.mesh, part.material, matrix * part.transform);
         }
     }

@@ -41,9 +41,30 @@ impl TextureHandle {
 pub struct MaterialHandle(u32);
 
 struct GpuMaterial {
+    uniform: wgpu::Buffer,
+    /// In the order of the bindings in `mesh.wgsl`.
+    textures: [MaterialTexture; 5],
     bind_group: wgpu::BindGroup,
     cutout: bool,
     double_sided: bool,
+}
+
+/// Keeps a texture alive for as long as a material uses it.
+struct MaterialTexture {
+    /// `None` for the white placeholder.
+    handle: Option<TextureHandle>,
+    view: wgpu::TextureView,
+    sampler: wgpu::Sampler,
+}
+
+impl MaterialTexture {
+    fn new(handle: Option<TextureHandle>, texture: &GpuTexture) -> Self {
+        Self {
+            handle,
+            view: texture.view.clone(),
+            sampler: texture.sampler.clone(),
+        }
+    }
 }
 
 struct GpuMesh {
@@ -240,6 +261,16 @@ impl Renderer {
     }
 
     pub fn add_mesh(&mut self, mesh: &MeshData) -> MeshHandle {
+        self.meshes.push(self.upload_mesh(mesh));
+        MeshHandle(self.meshes.len() as u32 - 1)
+    }
+
+    /// Changes the shape of everything that uses a mesh.
+    pub fn replace_mesh(&mut self, handle: MeshHandle, mesh: &MeshData) {
+        self.meshes[handle.0 as usize] = self.upload_mesh(mesh);
+    }
+
+    fn upload_mesh(&self, mesh: &MeshData) -> GpuMesh {
         let buffer = |label, contents, usage| {
             self.device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -248,7 +279,7 @@ impl Renderer {
                     usage,
                 })
         };
-        let gpu_mesh = GpuMesh {
+        GpuMesh {
             vertices: buffer(
                 "mesh vertices",
                 bytemuck::cast_slice(&mesh.vertices),
@@ -261,9 +292,7 @@ impl Renderer {
             ),
             index_count: mesh.indices.len() as u32,
             bounds: mesh.bounds(),
-        };
-        self.meshes.push(gpu_mesh);
-        MeshHandle(self.meshes.len() as u32 - 1)
+        }
     }
 
     /// Uploads a texture and generates its mipmaps.
@@ -296,6 +325,35 @@ impl Renderer {
         let target = get_texture(&self.textures, texture);
         self.texture_uploader
             .write(&self.device, &self.queue, target, position, data);
+    }
+
+    /// Exchanges a texture for another, which may have a different size, color space
+    /// and sampling. Materials that use it show the new one.
+    ///
+    /// # Panics
+    ///
+    /// Like [`add_texture`](Self::add_texture), and if the texture was removed.
+    pub fn replace_texture(&mut self, handle: TextureHandle, data: &TextureData) {
+        let slot = &mut self.textures[handle.0 as usize];
+        assert!(slot.is_some(), "the texture was removed");
+        let texture = self
+            .texture_uploader
+            .upload(&self.device, &self.queue, data);
+        for material in &mut self.materials {
+            let mut uses_it = false;
+            for used in &mut material.textures {
+                if used.handle == Some(handle) {
+                    *used = MaterialTexture::new(Some(handle), &texture);
+                    uses_it = true;
+                }
+            }
+            if uses_it {
+                let layout = &self.pipelines.material_layout;
+                material.bind_group =
+                    bind_material(&self.device, layout, &material.uniform, &material.textures);
+            }
+        }
+        *slot = Some(texture);
     }
 
     /// Frees a texture. Materials that already use it keep it; anything else that
@@ -336,33 +394,25 @@ impl Renderer {
         };
         let uniform = constant_buffer(&self.device, "material", &raw);
 
-        let mut resources = vec![(0, uniform.as_entire_binding())];
-        // In the order of the bindings in `mesh.wgsl`.
-        for texture in [
+        let textures = [
             material.base_color_texture,
             material.metallic_roughness_texture,
             material.normal_texture,
             material.occlusion_texture,
             material.emissive_texture,
-        ] {
-            let texture = match texture {
+        ]
+        .map(|handle| {
+            let texture = match handle {
                 Some(handle) => get_texture(&self.textures, handle),
                 None => &self.white,
             };
-            let binding = resources.len() as u32;
-            resources.push((binding, wgpu::BindingResource::TextureView(&texture.view)));
-            resources.push((
-                binding + 1,
-                wgpu::BindingResource::Sampler(&texture.sampler),
-            ));
-        }
+            MaterialTexture::new(handle, texture)
+        });
+        let layout = &self.pipelines.material_layout;
         GpuMaterial {
-            bind_group: bind_group(
-                &self.device,
-                "material",
-                &self.pipelines.material_layout,
-                &resources,
-            ),
+            bind_group: bind_material(&self.device, layout, &uniform, &textures),
+            uniform,
+            textures,
             cutout: material.alpha_cutoff.is_some(),
             double_sided: material.double_sided,
         }
@@ -773,6 +823,24 @@ fn begin_shadow_pass<'a>(
         )),
         ..Default::default()
     })
+}
+
+fn bind_material(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniform: &wgpu::Buffer,
+    textures: &[MaterialTexture; 5],
+) -> wgpu::BindGroup {
+    let mut resources = vec![(0, uniform.as_entire_binding())];
+    for texture in textures {
+        let binding = resources.len() as u32;
+        resources.push((binding, wgpu::BindingResource::TextureView(&texture.view)));
+        resources.push((
+            binding + 1,
+            wgpu::BindingResource::Sampler(&texture.sampler),
+        ));
+    }
+    bind_group(device, "material", layout, &resources)
 }
 
 fn get_texture(textures: &[Option<GpuTexture>], handle: TextureHandle) -> &GpuTexture {

@@ -1,15 +1,21 @@
-//! L2-Engine's main loop: window, input, timing, [`physics`], the [`Game`] trait,
-//! and the components the engine itself understands.
+//! L2-Engine's main loop: window, input, timing, [`physics`], [scene files](scene),
+//! the [`Game`] trait, and the components the engine itself understands.
 
 mod app;
 mod components;
 mod gui;
 mod input;
+mod library;
 mod model;
 pub mod physics;
+pub mod scene;
+mod shared;
 mod sound;
+#[cfg(test)]
+mod test_util;
 mod time;
 mod ui_input;
+mod watcher;
 
 pub use app::{BoxError, Engine, EngineError, Game, WindowConfig, run};
 pub use components::{Light, MeshRenderer, ModelRenderer, PreviousTransform, Transform};

@@ -6,10 +6,9 @@ mod game_ui;
 mod systems;
 
 use std::{
-    f32::consts::{PI, TAU},
-    path::PathBuf,
+    f32::consts::PI,
+    path::{Path, PathBuf},
     process::ExitCode,
-    sync::Arc,
 };
 
 use debug_panel::{FrameTime, LampSettings, Settings};
@@ -19,124 +18,107 @@ use l2_engine::{
     SoundSource, Transform, WindowConfig,
     assets::{LoadError, ModelData, load_model},
     audio::{Group, Playback, Sound},
-    ecs::With,
+    ecs::{Commands, Entity},
     egui,
-    math::{Mat4, Quat, Vec2, Vec3, Vec4},
-    physics::{Collider, Geometry, RigidBody, Shape, Velocity},
-    render::{
-        Atmosphere, Canvas, ColorSpace, Material, MaterialHandle, MeshData, PointLight, Rect,
-        Sampling, Scene, Sky,
-    },
+    math::{Mat4, Vec2, Vec3, Vec4},
+    physics::{Collider, Geometry, Shape, Velocity},
+    render::{Atmosphere, Canvas, Material, PointLight, Rect, Scene, Sky},
+    scene::SceneId,
     ui::Ui,
 };
-use systems::{ImpactSound, Lamp, Lifetime, Spin};
+use systems::Lamp;
 
 /// Meters per second.
 const THROW_SPEED: f32 = 14.0;
 const SHOVE_SPEED: f32 = 4.0;
-/// In meters.
-const BALL_RADIUS: f32 = 0.12;
 
 const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets");
 
 /// Hours per second while an arrow key is held.
 const TIME_SPEED: f32 = 2.0;
 
-struct Sounds {
-    hit_wood: Sound,
-    hit_ball: Sound,
-    throw: Sound,
-    click: Sound,
-    /// Of electricity.
-    hum: Sound,
+/// The files that the sandbox can show.
+#[derive(Clone, Copy, PartialEq)]
+enum Level {
+    Main,
+    Saved,
 }
 
-impl Sounds {
-    fn load(engine: &Engine) -> Result<Self, LoadError> {
-        let load = |name| engine.load_sound(format!("{ASSETS}/sounds/{name}.wav"));
-        Ok(Self {
-            hit_wood: load("hit_wood")?,
-            hit_ball: load("hit_ball")?,
-            throw: load("throw")?,
-            click: load("click")?,
-            hum: load("hum")?,
-        })
+impl Level {
+    fn path(self) -> PathBuf {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR"));
+        directory.join(self.name())
     }
 
-    fn crate_impact(&self) -> ImpactSound {
-        ImpactSound {
-            sound: self.hit_wood.clone(),
-            volume: 1.0,
-            speed: 1.0,
+    fn name(self) -> &'static str {
+        match self {
+            Self::Main => "assets/main.scene.ron",
+            Self::Saved => "saves/saved.scene.ron",
         }
     }
 }
 
+/// The balls to throw, in turn: their prefabs, and roughly what they look like.
+const BALLS: [(&str, Vec3); 4] = [
+    ("red ball", Vec3::new(1.0, 0.12, 0.08)),
+    ("green ball", Vec3::new(0.1, 1.0, 0.25)),
+    ("blue ball", Vec3::new(0.1, 0.23, 1.0)),
+    ("violet ball", Vec3::new(0.9, 0.18, 1.0)),
+];
+
 struct Sandbox {
-    sounds: Sounds,
+    level: Level,
+    scene: SceneId,
+    /// The model named on the command line, instead of what the scene shows.
+    exhibit: Option<(ModelRenderer, Collider)>,
+    throw_sound: Sound,
+    click_sound: Sound,
     camera: FlyCamera,
-    crate_model: Arc<Model>,
-    /// Glowing balls in several colors, thrown in turn.
-    balls: Vec<(MeshRenderer, Light)>,
+    /// An index into [`BALLS`].
     next_ball: usize,
-    lamp_material: MaterialHandle,
     settings: Settings,
     frame_time: FrameTime,
     /// The game stands still while the menu is open.
     menu_open: bool,
+    notice: Option<Notice>,
+}
+
+/// A short message that disappears by itself.
+struct Notice {
+    text: String,
+    /// Seconds.
+    remaining: f32,
 }
 
 impl Game for Sandbox {
     fn new(engine: &mut Engine) -> Result<Self, BoxError> {
-        let crate_path = PathBuf::from(ASSETS).join("crate.glb");
-        let crate_model = engine.load_model(&crate_path)?;
+        systems::register(engine);
+        let exhibit = match std::env::args_os().nth(1) {
+            Some(path) => Some(load_exhibit(engine, path.as_ref())?),
+            None => None,
+        };
+        let level = Level::Main;
+        let scene = engine.load_scene(level.path())?;
 
-        // Show the model named on the command line, or else a crate.
-        let shown_path = std::env::args_os().nth(1).map_or(crate_path, PathBuf::from);
-        let mut shown = load_model(shown_path)?;
-        fit(&mut shown, 2.0);
-        let outline = Geometry::from_model(&shown);
-        let shown = Arc::new(Model::upload(&shown, &mut engine.renderer));
-        engine.world.spawn((
-            Transform::from_translation(Vec3::Y * 1.2),
-            Spin(Vec3::Y * 0.5),
-            RigidBody::kinematic(),
-            Collider::new(Shape::ConvexHull(outline)),
-            ModelRenderer(shown),
-        ));
-
-        let sounds = Sounds::load(engine)?;
         let music = engine.load_music(format!("{ASSETS}/sounds/music.ogg"))?;
         engine.audio.set_group_volume(Group::Music, 0.36);
         engine.audio.play_music(&music, 3.0);
 
-        spawn_ground(engine)?;
-        spawn_blocks(engine);
-        spawn_material_samples(engine, &sounds);
-        spawn_pyramid(engine, &crate_model, &sounds);
-        let settings = Settings::default();
-        let lamp_material = spawn_lamps(engine, &settings.lamps, &sounds);
-        let balls = [
-            Vec3::new(25.0, 3.0, 2.0),
-            Vec3::new(2.0, 20.0, 5.0),
-            Vec3::new(3.0, 7.0, 30.0),
-            Vec3::new(20.0, 4.0, 22.0),
-        ];
-        let balls = balls
-            .map(|color| glowing_ball(engine, color, BALL_RADIUS))
-            .to_vec();
-
-        Ok(Self {
-            sounds,
+        let mut sandbox = Self {
+            level,
+            scene,
+            exhibit,
+            throw_sound: engine.load_sound(format!("{ASSETS}/sounds/throw.wav"))?,
+            click_sound: engine.load_sound(format!("{ASSETS}/sounds/click.wav"))?,
             camera: FlyCamera::looking_at(Vec3::new(2.0, 2.2, 10.0), Vec3::new(1.0, 1.6, 0.0)),
-            crate_model,
-            balls,
             next_ball: 0,
-            lamp_material,
-            settings,
+            settings: Settings::default(),
             frame_time: FrameTime::default(),
             menu_open: false,
-        })
+            notice: None,
+        };
+        sandbox.prepare_scene(engine);
+        Ok(sandbox)
     }
 
     fn fixed_update(&mut self, engine: &mut Engine) {
@@ -154,6 +136,13 @@ impl Game for Sandbox {
             self.settings.panel_open = !self.settings.panel_open;
         }
         self.frame_time.add(engine.time.delta());
+        self.update_notice(engine);
+        if engine.input.key_just_pressed(KeyCode::F5) {
+            self.save(engine);
+        }
+        if engine.input.key_just_pressed(KeyCode::F9) {
+            self.open(engine, Level::Saved);
+        }
         if self.menu_open {
             return;
         }
@@ -183,6 +172,7 @@ impl Game for Sandbox {
         } else {
             self.show_hud(ui);
         }
+        self.show_messages(engine, ui);
     }
 
     fn debug_ui(&mut self, engine: &mut Engine, ui: &mut egui::Ui) {
@@ -191,7 +181,7 @@ impl Game for Sandbox {
             self.show_panel(engine, ui.ctx());
         }
         if self.settings.lamps != lamps {
-            update_lamps(engine, self.lamp_material, &self.settings.lamps);
+            update_lamps(engine, &self.settings.lamps);
         }
     }
 
@@ -233,95 +223,60 @@ fn draw_crosshair(engine: &Engine, canvas: &mut Canvas) {
     }
 }
 
-fn spawn_ground(engine: &mut Engine) -> Result<(), BoxError> {
-    let texture = engine.load_texture(
-        format!("{ASSETS}/ground.png"),
-        ColorSpace::Srgb,
-        Sampling::default(),
-    )?;
-    let material = engine.renderer.add_material(&Material {
-        roughness: 0.95,
-        ..Material::textured(texture)
-    });
-    let mesh = engine
-        .renderer
-        .add_mesh(&MeshData::plane(Vec2::splat(400.0)));
-    engine.world.spawn((
-        Transform::default(),
-        Collider::new(Shape::HalfSpace),
-        MeshRenderer { mesh, material },
-    ));
-    Ok(())
+/// Loads a model to be shown instead of the usual one.
+fn load_exhibit(engine: &mut Engine, path: &Path) -> Result<(ModelRenderer, Collider), LoadError> {
+    let mut data = load_model(path)?;
+    fit(&mut data, 1.0);
+    let outline = Shape::ConvexHull(Geometry::from_model(&data));
+    let model = Model::upload(&data, &mut engine.renderer);
+    Ok((ModelRenderer(model), Collider::new(outline)))
 }
 
-/// A ring of blocks of increasing height.
-fn spawn_blocks(engine: &mut Engine) {
-    let mesh = engine.renderer.add_mesh(&MeshData::cube(1.0));
-    let material = engine
-        .renderer
-        .add_material(&Material::colored(Vec3::new(0.1, 0.3, 0.6)));
-    for i in 0..8 {
-        let around = i as f32 / 8.0 * TAU;
-        let height = 0.5 + 0.5 * i as f32;
-        engine.world.spawn((
-            Transform {
-                translation: Vec3::new(around.cos() * 5.0, height / 2.0, around.sin() * 5.0),
-                rotation: Quat::from_rotation_y(-around),
-                scale: Vec3::new(0.8, height, 0.8),
-            },
-            Collider::cuboid(Vec3::ONE),
-            MeshRenderer { mesh, material },
-        ));
+/// Centers a model on the origin and scales it to a given size.
+fn fit(model: &mut ModelData, size: f32) {
+    if let Some(bounds) = model.bounds() {
+        let scale = size / bounds.size().max_element().max(f32::MIN_POSITIVE);
+        let scale = Mat4::from_scale(Vec3::splat(scale));
+        model.transform(scale * Mat4::from_translation(-bounds.center()));
     }
 }
 
-/// Two rows of spheres, plastic and gold, from polished to matte. They roll away
-/// when something hits them.
-fn spawn_material_samples(engine: &mut Engine, sounds: &Sounds) {
-    let mesh = engine.renderer.add_mesh(&MeshData::sphere(0.35));
-    let rows = [
-        (0.0, Vec3::new(0.7, 0.06, 0.04)),
-        (1.0, Vec3::new(1.0, 0.77, 0.34)),
-    ];
-    for (row, (metallic, color)) in rows.into_iter().enumerate() {
-        for i in 0..6 {
-            let material = engine.renderer.add_material(&Material {
-                metallic,
-                roughness: i as f32 / 5.0,
-                ..Material::colored(color)
-            });
-            let position = Vec3::new(i as f32 * 0.9 - 2.25, 0.35, 3.0 - row as f32 * 0.9);
-            engine.world.spawn((
-                Transform::from_translation(position),
-                Collider::sphere(0.35),
-                RigidBody {
-                    angular_damping: 0.5,
-                    ..RigidBody::dynamic()
-                },
-                MeshRenderer { mesh, material },
-                ImpactSound {
-                    sound: sounds.hit_ball.clone(),
-                    volume: 0.7,
-                    speed: 0.7,
-                },
-            ));
-        }
+/// Makes the lamps shine according to the settings.
+fn update_lamps(engine: &mut Engine, settings: &LampSettings) {
+    let Engine {
+        world, renderer, ..
+    } = engine;
+    let mut commands = Commands::new();
+    let mut lamps = world.query::<(
+        Entity,
+        &Lamp,
+        &MeshRenderer,
+        &mut Transform,
+        &mut SoundSource,
+    )>();
+    for (entity, lamp, mesh, transform, hum) in lamps.iter() {
+        let brightness = if settings.on {
+            settings.brightness
+        } else {
+            0.0
+        };
+        let light = PointLight {
+            color: lamp.color * brightness,
+            radius: lamp.radius * settings.size,
+            shadows: settings.shadows,
+            ..Default::default()
+        };
+        // Usually the same for all of them.
+        renderer.update_material(mesh.material, &glow(light.color, light.radius));
+        transform.scale = Vec3::splat(light.radius);
+        hum.volume = if settings.on { lamp.hum } else { 0.0 };
+        commands.insert(entity, Light(light));
     }
+    drop(lamps);
+    commands.apply(world);
 }
 
-/// A sphere that looks as bright as the light it gives off.
-fn glowing_ball(engine: &mut Engine, color: Vec3, radius: f32) -> (MeshRenderer, Light) {
-    let mesh = engine.renderer.add_mesh(&MeshData::sphere(radius));
-    let material = engine.renderer.add_material(&glow(color, radius));
-    let light = Light(PointLight {
-        color,
-        radius,
-        ..Default::default()
-    });
-    (MeshRenderer { mesh, material }, light)
-}
-
-/// The material of a glowing ball.
+/// Looks as bright as the light that a sphere gives off.
 fn glow(color: Vec3, radius: f32) -> Material {
     Material {
         emissive: color / (PI * radius * radius),
@@ -329,141 +284,85 @@ fn glow(color: Vec3, radius: f32) -> Material {
     }
 }
 
-/// Warm lamps above every other block. Returns the material they share.
-fn spawn_lamps(engine: &mut Engine, settings: &LampSettings, sounds: &Sounds) -> MaterialHandle {
-    let mesh = engine.renderer.add_mesh(&MeshData::sphere(1.0));
-    let material = engine.renderer.add_material(&Material::default());
-    let renderer = MeshRenderer { mesh, material };
-    let hum = SoundSource {
-        radius: 0.4,
-        range: 12.0,
-        ..SoundSource::new(sounds.hum.clone())
-    };
-    for i in (1..8).step_by(2) {
-        let around = i as f32 / 8.0 * TAU;
-        let height = 0.5 + 0.5 * i as f32;
-        let position = Vec3::new(around.cos() * 5.0, height + 0.4, around.sin() * 5.0);
-        let transform = Transform::from_translation(position);
-        engine
-            .world
-            .spawn((transform, Lamp, renderer, Light::default(), hum.clone()));
+impl Sandbox {
+    /// Adds what is not in the file. Needed whenever the scene was loaded.
+    fn prepare_scene(&mut self, engine: &mut Engine) {
+        if let Some(exhibit) = &self.exhibit {
+            let entity = systems::find(&engine.world, "exhibit");
+            if let Some(entity) = entity {
+                let _ = engine.world.insert(entity, exhibit.clone());
+            }
+        }
+        update_lamps(engine, &self.settings.lamps);
     }
-    update_lamps(engine, material, settings);
-    material
-}
 
-fn update_lamps(engine: &mut Engine, material: MaterialHandle, settings: &LampSettings) {
-    let brightness = if settings.on {
-        settings.brightness
-    } else {
-        0.0
-    };
-    let light = PointLight {
-        color: Vec3::new(20.0, 11.0, 4.5) * brightness,
-        radius: settings.radius,
-        shadows: settings.shadows,
-        ..Default::default()
-    };
-    engine
-        .renderer
-        .update_material(material, &glow(light.color, light.radius));
-    let mut lamps = engine
-        .world
-        .query_filtered::<(&mut Light, &mut Transform, &mut SoundSource), With<Lamp>>();
-    for (lamp, transform, hum) in lamps.iter() {
-        lamp.0 = light;
-        transform.scale = Vec3::splat(light.radius);
-        hum.volume = if settings.on { 0.5 } else { 0.0 };
-    }
-}
-
-/// Crates to knock over.
-fn spawn_pyramid(engine: &mut Engine, model: &Arc<Model>, sounds: &Sounds) {
-    const SIZE: f32 = 0.5;
-    const ROWS: usize = 6;
-    for row in 0..ROWS {
-        let count = ROWS - row;
-        for i in 0..count {
-            let x = (i as f32 - (count - 1) as f32 / 2.0) * SIZE * 1.1;
-            let y = (row as f32 + 0.5) * SIZE;
-            engine.world.spawn((
-                Transform {
-                    translation: Vec3::new(7.5 + x, y, 1.0),
-                    scale: Vec3::splat(SIZE),
-                    ..Default::default()
-                },
-                Collider::cuboid(Vec3::ONE),
-                RigidBody::dynamic(),
-                ModelRenderer(model.clone()),
-                sounds.crate_impact(),
-            ));
+    /// Replaces the scene.
+    fn open(&mut self, engine: &mut Engine, level: Level) {
+        match engine.load_scene(level.path()) {
+            Ok(scene) => {
+                engine.unload_scene(self.scene);
+                self.scene = scene;
+                self.level = level;
+                self.prepare_scene(engine);
+                self.notify(format!("Loaded {}", level.name()));
+            }
+            Err(error) => self.notify(error.to_string()),
         }
     }
-}
 
-impl Sandbox {
+    fn save(&mut self, engine: &mut Engine) {
+        match engine.save_scene(self.scene, Level::Saved.path()) {
+            Ok(()) => self.notify(format!("Saved {}", Level::Saved.name())),
+            Err(error) => self.notify(error.to_string()),
+        }
+    }
+
+    fn notify(&mut self, text: String) {
+        self.notice = Some(Notice {
+            text,
+            remaining: 4.0,
+        });
+    }
+
+    fn update_notice(&mut self, engine: &mut Engine) {
+        if let Some(notice) = &mut self.notice {
+            notice.remaining -= engine.time.delta();
+        }
+        self.notice.take_if(|notice| notice.remaining <= 0.0);
+
+        let reloaded = engine.reloaded().iter().filter_map(|path| path.file_name());
+        let reloaded: Vec<_> = reloaded.map(|name| name.to_string_lossy()).collect();
+        if !reloaded.is_empty() {
+            self.notify(format!("Reloaded {}", reloaded.join(", ")));
+            self.prepare_scene(engine);
+        }
+    }
+
     fn throw_crate(&self, engine: &mut Engine) {
         let forward = self.camera.forward();
-        engine.world.spawn((
-            Transform {
-                translation: self.camera.position() + forward,
-                scale: Vec3::splat(0.4),
-                ..Default::default()
-            },
-            // Heavy enough to knock over the pyramid.
-            Collider {
-                density: 3000.0,
-                ..Collider::cuboid(Vec3::ONE)
-            },
-            RigidBody::dynamic(),
-            Velocity {
-                linear: forward * THROW_SPEED,
-                angular: Vec3::new(3.0, 5.0, 0.0),
-            },
-            Lifetime(30.0),
-            ModelRenderer(self.crate_model.clone()),
-            ImpactSound {
-                speed: 1.2,
-                ..self.sounds.crate_impact()
-            },
-        ));
+        let transform = Transform {
+            translation: self.camera.position() + forward,
+            scale: Vec3::splat(0.4),
+            ..Default::default()
+        };
+        let velocity = Velocity {
+            linear: forward * THROW_SPEED,
+            angular: Vec3::new(3.0, 5.0, 0.0),
+        };
+        engine.spawn_prefab(self.scene, "thrown crate", (transform, velocity));
         self.play_throw(engine);
     }
 
     fn throw_ball(&mut self, engine: &mut Engine) {
-        let (mesh, light) = self.balls[self.next_ball];
-        self.next_ball = (self.next_ball + 1) % self.balls.len();
+        let (prefab, _) = BALLS[self.next_ball];
+        self.next_ball = (self.next_ball + 1) % BALLS.len();
         let forward = self.camera.forward();
-        engine.world.spawn((
-            Transform::from_translation(self.camera.position() + forward),
-            Collider {
-                bounciness: 0.8,
-                ..Collider::sphere(BALL_RADIUS)
-            },
-            RigidBody {
-                angular_damping: 0.5,
-                ..RigidBody::dynamic()
-            },
-            Velocity {
-                linear: forward * THROW_SPEED,
-                ..Default::default()
-            },
-            Lifetime(30.0),
-            (mesh, light),
-            ImpactSound {
-                sound: self.sounds.hit_ball.clone(),
-                volume: 0.8,
-                speed: 1.3,
-            },
-            // Quiet, but it can be followed with closed eyes.
-            SoundSource {
-                volume: 0.3,
-                speed: 2.0,
-                radius: 0.4,
-                range: 12.0,
-                ..SoundSource::new(self.sounds.hum.clone())
-            },
-        ));
+        let transform = Transform::from_translation(self.camera.position() + forward);
+        let velocity = Velocity {
+            linear: forward * THROW_SPEED,
+            ..Default::default()
+        };
+        engine.spawn_prefab(self.scene, prefab, (transform, velocity));
         self.play_throw(engine);
     }
 
@@ -472,7 +371,7 @@ impl Sandbox {
             volume: 0.4,
             ..Default::default()
         };
-        engine.audio.play_with(&self.sounds.throw, playback);
+        engine.audio.play_with(&self.throw_sound, playback);
     }
 
     /// Pushes whatever is in the center of the view.
@@ -484,15 +383,6 @@ impl Sandbox {
         {
             physics.apply_impulse_at(hit.entity, forward * mass * SHOVE_SPEED, hit.point);
         }
-    }
-}
-
-/// Centers a model on the origin and scales it to a given size.
-fn fit(model: &mut ModelData, size: f32) {
-    if let Some(bounds) = model.bounds() {
-        let scale = size / bounds.size().max_element().max(f32::MIN_POSITIVE);
-        let scale = Mat4::from_scale(Vec3::splat(scale));
-        model.transform(scale * Mat4::from_translation(-bounds.center()));
     }
 }
 

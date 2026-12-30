@@ -52,6 +52,8 @@ pub(crate) struct SoundSources {
 
 struct Playing {
     voice: Voice,
+    /// The [`Sound::revision`] it was started with.
+    revision: u64,
     /// What the voice is set to.
     source: SoundSource,
     position: Vec3,
@@ -69,6 +71,7 @@ impl SoundSources {
             let known = self.playing.get_mut(&entity);
             if let Some(playing) = known
                 && playing.source.sound.same_as(&source.sound)
+                && playing.revision == source.sound.revision()
             {
                 playing.seen = self.updates;
                 playing.follow(source, position, audio);
@@ -76,6 +79,7 @@ impl SoundSources {
             }
             let playing = Playing {
                 voice: start(source, position, audio),
+                revision: source.sound.revision(),
                 source: source.clone(),
                 position,
                 seen: self.updates,
@@ -152,7 +156,13 @@ mod tests {
 
         world.get_mut::<SoundSource>(entity).unwrap().sound = sound();
         sources.update(&world, &mut audio);
-        assert_ne!(sources.playing[&entity].voice, first);
+        let second = sources.playing[&entity].voice;
+        assert_ne!(second, first);
+
+        let current = world.get::<SoundSource>(entity).unwrap().sound.clone();
+        current.replace(&sound());
+        sources.update(&world, &mut audio);
+        assert_ne!(sources.playing[&entity].voice, second);
 
         world.despawn(entity).unwrap();
         sources.update(&world, &mut audio);

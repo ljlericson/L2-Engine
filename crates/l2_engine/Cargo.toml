@@ -15,5 +15,7 @@ l2_render.workspace = true
 l2_ui.workspace = true
 log.workspace = true
 rapier3d.workspace = true
+ron.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 winit.workspace = true

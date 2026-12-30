@@ -1,4 +1,5 @@
 use glam::{Mat4, Vec2, Vec3};
+use serde::{Deserialize, Serialize};
 
 use crate::{Camera, Canvas, MaterialHandle, MeshHandle};
 
@@ -97,7 +98,8 @@ impl Default for Clouds {
 }
 
 /// A light that shines in all directions from one place, such as a lamp.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct PointLight {
     /// Color and brightness, measured at a distance of one meter. At twice the
     /// distance, a quarter remains. Compare with [`Sun::color`].

@@ -134,7 +134,7 @@ impl Audio {
     /// If too many sounds play already, the quietest one ends.
     pub fn play_with(&mut self, sound: &Sound, playback: Playback) -> Voice {
         let id = self.new_id();
-        let source = Source::Sound(sound.data.clone());
+        let source = Source::Sound(sound.data());
         let Playback {
             volume,
             speed,

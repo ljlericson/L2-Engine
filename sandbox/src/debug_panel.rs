@@ -7,7 +7,7 @@ use l2_engine::{
     render::Clouds,
 };
 
-use crate::Sandbox;
+use crate::{Level, Sandbox};
 
 pub struct Settings {
     pub panel_open: bool,
@@ -28,8 +28,8 @@ pub struct LampSettings {
     pub on: bool,
     /// Multiplies the usual brightness.
     pub brightness: f32,
-    /// In meters.
-    pub radius: f32,
+    /// Multiplies the usual size.
+    pub size: f32,
     pub shadows: bool,
 }
 
@@ -46,7 +46,7 @@ impl Default for Settings {
             lamps: LampSettings {
                 on: true,
                 brightness: 1.0,
-                radius: 0.1,
+                size: 1.0,
                 shadows: true,
             },
             gravity: -9.81,
@@ -127,7 +127,7 @@ impl Sandbox {
             ui.add_enabled_ui(lamps.on, |ui| {
                 let brightness = Slider::new(&mut lamps.brightness, 0.1..=20.0).logarithmic(true);
                 ui.add(brightness.text("Brightness"));
-                ui.add(Slider::new(&mut lamps.radius, 0.02..=0.35).text("Radius (m)"));
+                ui.add(Slider::new(&mut lamps.size, 0.2..=3.5).text("Size"));
                 ui.checkbox(&mut lamps.shadows, "Shadows");
             });
         });
@@ -139,6 +139,21 @@ impl Sandbox {
                 }
                 if ui.button("Throw glowing ball").clicked() {
                     self.throw_ball(engine);
+                }
+            });
+        });
+        section(ui, "Scene", |ui| {
+            // Changes to this file show up right away.
+            ui.label(self.level.name());
+            ui.horizontal(|ui| {
+                if ui.button("Save (F5)").clicked() {
+                    self.save(engine);
+                }
+                if ui.button("Load (F9)").clicked() {
+                    self.open(engine, Level::Saved);
+                }
+                if ui.button("Start over").clicked() {
+                    self.open(engine, Level::Main);
                 }
             });
         });

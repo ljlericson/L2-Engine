@@ -1,4 +1,7 @@
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
 use gltf::{
@@ -24,6 +27,8 @@ pub struct ModelData {
     /// Textures are given as indices into `textures`.
     pub materials: Vec<Material<usize>>,
     pub parts: Vec<ModelPartData>,
+    /// The other files that belong to the model, such as separate textures.
+    pub files: Vec<PathBuf>,
 }
 
 /// One mesh of a model. Several parts can share a mesh.
@@ -113,7 +118,10 @@ fn read_model(Gltf { document, blob }: Gltf, base: Option<&Path>) -> Result<Mode
     let buffers = gltf::import_buffers(&document, base, blob)?;
     check_ranges(&document, &buffers)?;
 
-    let mut model = ModelData::default();
+    let mut model = ModelData {
+        files: external_files(&document, base.unwrap_or(Path::new(""))),
+        ..Default::default()
+    };
     let mut textures = Textures {
         base,
         buffers: &buffers,
@@ -166,6 +174,39 @@ fn read_model(Gltf { document, blob }: Gltf, base: Option<&Path>) -> Result<Mode
         pending.extend(node.children().map(|child| (child, transform)));
     }
     Ok(model)
+}
+
+fn external_files(document: &Document, base: &Path) -> Vec<PathBuf> {
+    let buffers = document
+        .buffers()
+        .filter_map(|buffer| match buffer.source() {
+            buffer::Source::Uri(uri) => Some(uri),
+            buffer::Source::Bin => None,
+        });
+    let images = document.images().filter_map(|image| match image.source() {
+        gltf::image::Source::Uri { uri, .. } => Some(uri),
+        gltf::image::Source::View { .. } => None,
+    });
+    buffers
+        .chain(images)
+        .filter(|uri| !uri.starts_with("data:"))
+        .map(|uri| base.join(decode_uri(uri)))
+        .collect()
+}
+
+/// Replaces escaped characters such as `%20`.
+fn decode_uri(uri: &str) -> String {
+    let mut decoded = Vec::new();
+    let mut rest = uri.as_bytes();
+    while let [first, tail @ ..] = rest {
+        let escaped = (*first == b'%')
+            .then(|| std::str::from_utf8(tail.get(..2)?).ok())
+            .flatten()
+            .and_then(|digits| u8::from_str_radix(digits, 16).ok());
+        decoded.push(escaped.unwrap_or(*first));
+        rest = if escaped.is_some() { &tail[2..] } else { tail };
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 /// Loads textures when materials first use them. Files often repeat them.

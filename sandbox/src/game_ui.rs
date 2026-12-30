@@ -7,7 +7,7 @@ use l2_engine::{
     ui::{Align, Anchor, Edges, Justify, Length, Style, TextStyle, Ui, srgb},
 };
 
-use crate::{Sandbox, debug_panel::clock};
+use crate::{BALLS, Sandbox, debug_panel::clock};
 
 const HINTS: [(&str, &str); 5] = [
     ("WASD", "move"),
@@ -42,12 +42,11 @@ impl Sandbox {
             for (key, action) in HINTS {
                 hint(ui, |ui| ui.text(key, key_style(ui)), action);
             }
-            // The next ball has this color.
-            let color = self.balls[self.next_ball].1.0.color;
+            let (_, color) = BALLS[self.next_ball];
             let dot = Style {
                 width: 12.0.into(),
                 height: 12.0.into(),
-                background: (color / color.max_element()).extend(1.0),
+                background: color.extend(1.0),
                 corner_radius: 6.0,
                 ..Default::default()
             };
@@ -56,6 +55,36 @@ impl Sandbox {
                 ui.container(dot, |_| {});
             };
             hint(ui, key, "throw ball");
+        });
+    }
+
+    /// Says what was reloaded, or why it was not.
+    pub fn show_messages(&self, engine: &Engine, ui: &mut Ui) {
+        let errors: Vec<_> = engine.reload_errors().collect();
+        if errors.is_empty() && self.notice.is_none() {
+            return;
+        }
+        let panel = Style {
+            anchor: Some(Anchor::TOP),
+            margin: Edges::all(16.0),
+            max_width: Length::Fraction(0.5),
+            blocks_clicks: false,
+            ..ui.theme.panel
+        };
+        let wrong = TextStyle {
+            color: srgb(0xff9d8a),
+            ..ui.theme.text
+        };
+        ui.container(panel, |ui| {
+            for error in &errors {
+                ui.text(*error, wrong);
+            }
+            // An older notice would seem to contradict an error.
+            if let Some(notice) = &self.notice
+                && errors.is_empty()
+            {
+                ui.text(&*notice.text, ui.theme.text);
+            }
         });
     }
 
@@ -140,7 +169,7 @@ impl Sandbox {
                         group: Group::Interface,
                         ..Default::default()
                     };
-                    engine.audio.play_with(&self.sounds.click, playback);
+                    engine.audio.play_with(&self.click_sound, playback);
                 }
             });
         });

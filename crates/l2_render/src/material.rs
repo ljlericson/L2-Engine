@@ -1,6 +1,9 @@
-use glam::{Vec3, Vec4};
+use std::{convert::Infallible, fmt};
 
-use crate::TextureHandle;
+use glam::{Vec3, Vec4};
+use serde::{Deserialize, Deserializer, Serialize, de};
+
+use crate::{ColorSpace, TextureHandle};
 
 /// How a surface looks, described by physical properties so that it is right
 /// under any lighting. This is the metallic-roughness model of glTF.
@@ -8,10 +11,12 @@ use crate::TextureHandle;
 /// `T` identifies textures: a handle once uploaded, or for example an index
 /// while a model is still being loaded. Each texture is multiplied with the
 /// matching value. Only the base color and emissive textures hold colors; the
-/// others need [`ColorSpace::Linear`](crate::ColorSpace::Linear).
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// others need [`ColorSpace::Linear`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Material<T = TextureHandle> {
-    /// Linear color and alpha.
+    /// Linear color and alpha. In files, alpha can be left out.
+    #[serde(deserialize_with = "color_with_optional_alpha")]
     pub base_color: Vec4,
     pub base_color_texture: Option<T>,
     /// 1 for bare metal and 0 for everything else.
@@ -73,20 +78,60 @@ impl<T> Material<T> {
     }
 
     pub fn map_textures<U>(self, mut map: impl FnMut(T) -> U) -> Material<U> {
-        Material {
+        let Ok(material) = self.try_map_textures(|texture, _| Ok::<_, Infallible>(map(texture)));
+        material
+    }
+
+    /// Like [`map_textures`](Self::map_textures), but stops at the first error. Also
+    /// passes the color space that each texture needs.
+    pub fn try_map_textures<U, E>(
+        self,
+        mut map: impl FnMut(T, ColorSpace) -> Result<U, E>,
+    ) -> Result<Material<U>, E> {
+        let mut map = |texture: Option<T>, color_space| {
+            let mapped = texture.map(|texture| map(texture, color_space));
+            mapped.transpose()
+        };
+        Ok(Material {
             base_color: self.base_color,
-            base_color_texture: self.base_color_texture.map(&mut map),
+            base_color_texture: map(self.base_color_texture, ColorSpace::Srgb)?,
             metallic: self.metallic,
             roughness: self.roughness,
-            metallic_roughness_texture: self.metallic_roughness_texture.map(&mut map),
-            normal_texture: self.normal_texture.map(&mut map),
+            metallic_roughness_texture: map(self.metallic_roughness_texture, ColorSpace::Linear)?,
+            normal_texture: map(self.normal_texture, ColorSpace::Linear)?,
             normal_strength: self.normal_strength,
-            occlusion_texture: self.occlusion_texture.map(&mut map),
+            occlusion_texture: map(self.occlusion_texture, ColorSpace::Linear)?,
             occlusion_strength: self.occlusion_strength,
             emissive: self.emissive,
-            emissive_texture: self.emissive_texture.map(&mut map),
+            emissive_texture: map(self.emissive_texture, ColorSpace::Srgb)?,
             alpha_cutoff: self.alpha_cutoff,
             double_sided: self.double_sided,
+        })
+    }
+}
+
+fn color_with_optional_alpha<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec4, D::Error> {
+    struct Visitor;
+
+    impl<'de> de::Visitor<'de> for Visitor {
+        type Value = Vec4;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a color with three or four components")
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut parts: A) -> Result<Vec4, A::Error> {
+            let mut color = Vec4::ONE;
+            for i in 0..4 {
+                match parts.next_element()? {
+                    Some(value) => color[i] = value,
+                    None if i == 3 => {}
+                    None => return Err(de::Error::invalid_length(i, &self)),
+                }
+            }
+            Ok(color)
         }
     }
+
+    deserializer.deserialize_tuple(4, Visitor)
 }

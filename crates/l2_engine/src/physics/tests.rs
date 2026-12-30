@@ -506,3 +506,18 @@ fn impacts_report_where_and_how_fast_bodies_hit() {
     assert_near(impact.position.y, 0.0, 0.1);
     assert_near(impact.position.z, -2.0, 0.01);
 }
+
+#[test]
+fn colliders_follow_when_their_geometry_is_replaced() {
+    let (mut simulation, _) = Simulation::new();
+    let outline = |size| Geometry::from(&MeshData::cube(size));
+    let geometry = outline(1.0);
+    let collider = Collider::new(Shape::ConvexHull(geometry.clone()));
+    let entity = simulation.spawn(Vec3::Y * 0.5, collider, RigidBody::dynamic());
+    simulation.run(1.0);
+    assert_near(simulation.position(entity).y, 0.5, 0.02);
+
+    geometry.replace(&outline(2.0));
+    simulation.run(2.0);
+    assert_near(simulation.position(entity).y, 1.0, 0.02);
+}

@@ -64,6 +64,24 @@ fn triangle_buffer() -> Vec<u8> {
     buffer
 }
 
+#[test]
+fn other_files_of_a_model_are_listed() {
+    let json = r#"{
+        "asset": {"version": "2.0"},
+        "buffers": [{"byteLength": 1, "uri": "my%20data.bin"},
+                    {"byteLength": 1, "uri": "data:application/octet-stream;base64,AA=="}],
+        "images": [{"uri": "textures/wood.png"}, {"uri": "100%.png"}]
+    }"#;
+    let gltf = Gltf::from_slice(json.as_bytes()).unwrap();
+    let files = external_files(&gltf, Path::new("models"));
+    let expected = [
+        "models/my data.bin",
+        "models/textures/wood.png",
+        "models/100%.png",
+    ];
+    assert_eq!(files, expected.map(PathBuf::from));
+}
+
 /// A PNG without an alpha channel, one red and one blue pixel.
 fn png() -> Vec<u8> {
     let image = image::RgbImage::from_raw(2, 1, vec![255, 0, 0, 0, 0, 255]).unwrap();

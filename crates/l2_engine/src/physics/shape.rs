@@ -6,6 +6,7 @@ use l2_render::MeshData;
 use rapier3d::parry::shape::{ConvexPolyhedron, SharedShape, TriMesh, TriMeshFlags};
 
 use super::vector;
+use crate::shared::Shared;
 
 /// The outline of a [`Collider`](super::Collider), in the entity's local space.
 /// It is scaled along with the entity.
@@ -31,10 +32,10 @@ pub enum Shape {
 /// Triangles to collide with. Clones share the data, and compare equal only if
 /// they do.
 #[derive(Clone, Debug)]
-pub struct Geometry(Arc<Data>);
+pub struct Geometry(Shared<Data>);
 
 #[derive(Debug)]
-struct Data {
+pub(super) struct Data {
     positions: Vec<Vec3>,
     indices: Vec<u32>,
     // Slow to compute, so entities share these.
@@ -44,19 +45,29 @@ struct Data {
 
 impl PartialEq for Geometry {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        self.0.same_as(&other.0)
     }
 }
 
 impl Geometry {
     /// Every three indices form a triangle. Convex hulls use only the positions.
     pub fn new(positions: Vec<Vec3>, indices: Vec<u32>) -> Self {
-        Self(Arc::new(Data {
+        Self(Shared::new(Data {
             positions,
             indices,
             hull: OnceLock::new(),
             mesh: OnceLock::new(),
         }))
+    }
+
+    /// Changes the shape of this geometry and all its clones, and so of every
+    /// collider that uses it.
+    pub fn replace(&self, other: &Self) {
+        self.0.set(other.0.get());
+    }
+
+    pub(super) fn data(&self) -> Arc<Data> {
+        self.0.get()
     }
 
     /// All parts of a model.
@@ -72,32 +83,34 @@ impl Geometry {
         }
         Self::new(positions, indices)
     }
+}
 
+impl Data {
     fn hull(&self) -> Option<&ConvexPolyhedron> {
         let compute = || {
-            let points: Vec<_> = self.0.positions.iter().copied().map(vector).collect();
+            let points: Vec<_> = self.positions.iter().copied().map(vector).collect();
             // The hull algorithm needs at least one tetrahedron.
             (points.len() >= 4)
                 .then(|| ConvexPolyhedron::from_convex_hull(&points))
                 .flatten()
         };
-        self.0.hull.get_or_init(compute).as_ref()
+        self.hull.get_or_init(compute).as_ref()
     }
 
     fn mesh(&self) -> Option<&TriMesh> {
         let compute = || {
-            let (triangles, rest) = self.0.indices.as_chunks::<3>();
-            let count = self.0.positions.len();
-            if !rest.is_empty() || self.0.indices.iter().any(|i| *i as usize >= count) {
+            let (triangles, rest) = self.indices.as_chunks::<3>();
+            let count = self.positions.len();
+            if !rest.is_empty() || self.indices.iter().any(|i| *i as usize >= count) {
                 return None;
             }
-            let positions = self.0.positions.iter().copied().map(vector).collect();
+            let positions = self.positions.iter().copied().map(vector).collect();
             // Without this, objects trip over the edges between flat triangles.
             // Two-sided, because imported models are not always closed.
             let flags = TriMeshFlags::FIX_INTERNAL_EDGES_TWO_SIDED;
             TriMesh::with_flags(positions, triangles.to_vec(), flags).ok()
         };
-        self.0.mesh.get_or_init(compute).as_ref()
+        self.mesh.get_or_init(compute).as_ref()
     }
 }
 
@@ -109,6 +122,15 @@ impl From<&MeshData> for Geometry {
 }
 
 impl Shape {
+    pub(super) fn geometry(&self) -> Option<&Geometry> {
+        match self {
+            Self::ConvexHull(geometry) | Self::Mesh(geometry) => Some(geometry),
+            Self::Sphere { .. } | Self::Cuboid { .. } | Self::Capsule { .. } | Self::HalfSpace => {
+                None
+            }
+        }
+    }
+
     /// Converts to rapier's representation, or explains why that is impossible.
     pub(super) fn build(&self, scale: Vec3, dynamic: bool) -> Result<SharedShape, &'static str> {
         let size = scale.abs();
@@ -141,6 +163,7 @@ impl Shape {
                 ))
             }
             Self::ConvexHull(geometry) => geometry
+                .data()
                 .hull()
                 .and_then(|hull| hull.clone().scaled(vector(scale)))
                 .map(SharedShape::new)
@@ -149,6 +172,7 @@ impl Shape {
                 Err("a triangle mesh has no inside; use a convex hull for dynamic bodies")
             }
             Self::Mesh(geometry) => geometry
+                .data()
                 .mesh()
                 .map(|mesh| SharedShape::new(mesh.clone().scaled(vector(scale))))
                 .ok_or("its triangles are missing or invalid"),

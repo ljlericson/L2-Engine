@@ -29,7 +29,7 @@ impl Model {
         let materials: Vec<_> = data
             .materials
             .iter()
-            .map(|material| renderer.add_material(&material.map_texture(|i| textures[i])))
+            .map(|material| renderer.add_material(&material.map_textures(|i| textures[i])))
             .collect();
         let parts = data
             .parts

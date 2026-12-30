@@ -1,0 +1,212 @@
+//! Shadow maps for the sun.
+//!
+//! The view is split by distance into cascades that each get a map of the same
+//! size, so that shadows close to the camera are sharper than distant ones.
+
+use glam::{Mat4, Vec3, Vec4};
+
+use crate::{Bounds, Camera, gpu_util::extent};
+
+pub(crate) const CASCADES: usize = 4;
+pub(crate) const MAP_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const MAP_SIZE: u32 = 2048;
+
+/// Shadows this close to the camera share the first cascade.
+const FIRST_SPLIT_NEAR: f32 = 1.0;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Cascade {
+    /// World to shadow map, with depth from 0 near the sun to 1.
+    pub matrix: Mat4,
+    /// The area covered, in meters.
+    pub width: f32,
+    pub depth_range: f32,
+}
+
+impl Cascade {
+    pub fn texel_size(&self) -> f32 {
+        self.width / MAP_SIZE as f32
+    }
+}
+
+pub(crate) struct Cascades {
+    /// The direction of the maps' axes.
+    pub right: Vec3,
+    pub up: Vec3,
+    pub cascades: [Cascade; CASCADES],
+}
+
+impl Cascades {
+    /// Fits shadow maps to the view up to `distance`. `casters` holds a bounding
+    /// sphere for everything that casts shadows.
+    pub fn new(
+        camera: &Camera,
+        aspect: f32,
+        to_sun: Vec3,
+        distance: f32,
+        casters: impl Iterator<Item = (Vec3, f32)>,
+    ) -> Self {
+        let forward = -to_sun;
+        let reference = if to_sun.y.abs() > 0.99 {
+            Vec3::X
+        } else {
+            Vec3::Y
+        };
+        let right = forward.cross(reference).normalize();
+        let up = right.cross(forward);
+        // Casters between the sun and the view matter even if out of sight.
+        let nearest_caster = casters
+            .map(|(center, radius)| forward.dot(center) - radius)
+            .fold(f32::INFINITY, f32::min);
+
+        let tan_y = (camera.fov_y / 2.0).tan();
+        // Squared distance from the view axis to a corner, at distance 1.
+        let corner = tan_y * tan_y * (1.0 + aspect * aspect);
+        let mut near = camera.near;
+        let cascades = std::array::from_fn(|i| {
+            let fraction = (i + 1) as f32 / CASCADES as f32;
+            let logarithmic = FIRST_SPLIT_NEAR * (distance / FIRST_SPLIT_NEAR).powf(fraction);
+            let uniform = distance * fraction;
+            let far = logarithmic * 0.8 + uniform * 0.2;
+
+            // A sphere has the same size however the camera turns, which keeps
+            // shadow edges from shimmering.
+            let along = ((near + far) / 2.0 * (1.0 + corner)).min(far);
+            let radius = (corner * far * far + (far - along).powi(2)).sqrt();
+            let center = camera.position + camera.rotation * Vec3::NEG_Z * along;
+            near = far;
+
+            // Leave room for the blur, which reads beyond the edge.
+            let width = 2.0 * radius * 1.15;
+            // Moving in whole texels also prevents shimmering.
+            let texel = width / MAP_SIZE as f32;
+            let snap = |axis: Vec3| (axis.dot(center) / texel).floor() * texel;
+            let (x, y) = (snap(right), snap(up));
+            let middle = forward.dot(center);
+            let start = (middle - radius).min(nearest_caster);
+            let depth_range = middle + radius - start;
+
+            let scale = 2.0 / width;
+            let matrix = Mat4::from_cols(
+                (right * scale).extend(-x * scale),
+                (up * scale).extend(-y * scale),
+                (forward / depth_range).extend(-start / depth_range),
+                Vec4::W,
+            )
+            .transpose();
+            Cascade {
+                matrix,
+                width,
+                depth_range,
+            }
+        });
+        Self {
+            right,
+            up,
+            cascades,
+        }
+    }
+}
+
+/// A sphere around a transformed box.
+pub(crate) fn bounding_sphere(bounds: Bounds, transform: Mat4) -> (Vec3, f32) {
+    let half = bounds.size() / 2.0;
+    let axis = |v: Vec4, length: f32| v.truncate().length() * length;
+    let radius = axis(transform.x_axis, half.x)
+        + axis(transform.y_axis, half.y)
+        + axis(transform.z_axis, half.z);
+    (transform.transform_point3(bounds.center()), radius)
+}
+
+pub(crate) struct ShadowMaps {
+    pub layers: [wgpu::TextureView; CASCADES],
+    pub all: wgpu::TextureView,
+    pub sampler: wgpu::Sampler,
+}
+
+impl ShadowMaps {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let texture = crate::gpu_util::texture(
+            device,
+            "shadow maps",
+            extent(MAP_SIZE, MAP_SIZE, CASCADES as u32),
+            1,
+            MAP_FORMAT,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let layers = std::array::from_fn(|i| {
+            texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2),
+                base_array_layer: i as u32,
+                array_layer_count: Some(1),
+                ..Default::default()
+            })
+        });
+        Self {
+            layers,
+            all: texture.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            }),
+            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("shadow comparison"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                compare: Some(wgpu::CompareFunction::LessEqual),
+                ..Default::default()
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::Quat;
+
+    #[test]
+    fn cascades_cover_the_view_and_all_casters() {
+        let camera = Camera {
+            position: Vec3::new(3.0, 2.0, -7.0),
+            rotation: Quat::from_rotation_y(0.7) * Quat::from_rotation_x(-0.3),
+            ..Default::default()
+        };
+        let aspect = 16.0 / 9.0;
+        let to_sun = Vec3::new(0.3, 0.8, -0.2).normalize();
+        let caster = camera.position + to_sun * 500.0;
+        let cascades = Cascades::new(&camera, aspect, to_sun, 100.0, [(caster, 2.0)].into_iter());
+
+        let tan = (camera.fov_y / 2.0).tan();
+        for depth in [0.1, 1.0, 5.0, 20.0, 60.0, 99.0] {
+            for (x, y) in [(0.0, 0.0), (1.0, 1.0), (-1.0, 1.0), (1.0, -1.0)] {
+                let view = Vec3::new(x * tan * aspect, y * tan, -1.0) * depth;
+                let point = camera.position + camera.rotation * view;
+                let covered = cascades.cascades.iter().any(|cascade| {
+                    let p = cascade.matrix.project_point3(point);
+                    p.x.abs() < 0.95 && p.y.abs() < 0.95 && (0.0..=1.0).contains(&p.z)
+                });
+                assert!(covered, "nothing covers {point}");
+            }
+        }
+        for cascade in &cascades.cascades {
+            assert!(cascade.matrix.project_point3(caster).z >= 0.0);
+        }
+        // Each cascade is sharper than the next.
+        assert!(cascades.cascades.is_sorted_by(|a, b| a.width < b.width));
+    }
+
+    #[test]
+    fn small_camera_movements_do_not_shift_texels_by_fractions() {
+        let to_sun = Vec3::new(0.3, 0.8, -0.2).normalize();
+        let origin_in_texels = |x: f32| {
+            let camera = Camera {
+                position: Vec3::X * x,
+                ..Default::default()
+            };
+            let cascades = Cascades::new(&camera, 1.0, to_sun, 100.0, std::iter::empty());
+            cascades.cascades[0].matrix.project_point3(Vec3::ZERO).x * MAP_SIZE as f32 / 2.0
+        };
+        let shift = origin_in_texels(0.0123) - origin_in_texels(0.0);
+        assert!((shift - shift.round()).abs() < 0.01, "shifted by {shift}");
+    }
+}

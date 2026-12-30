@@ -20,6 +20,7 @@ glam = { version = "0.34", features = ["bytemuck"] }
 gltf = { version = "1.4", default-features = false, features = [
     "guess_mime_type",
     "import",
+    "KHR_materials_emissive_strength",
     "names",
     "utils",
 ] }

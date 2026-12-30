@@ -9,7 +9,7 @@ use gltf::{
     mesh::Mode,
     texture::{MagFilter, WrappingMode},
 };
-use l2_render::{Bounds, Material, MeshData, Sampling, TextureData, Vertex, Wrap};
+use l2_render::{Bounds, ColorSpace, Material, MeshData, Sampling, TextureData, Vertex, Wrap};
 
 use crate::{LoadError, LoadErrorKind};
 
@@ -57,8 +57,8 @@ impl ModelData {
 
 /// Loads a glTF 2.0 model from a `.gltf` or `.glb` file.
 ///
-/// Supports static triangle meshes with base color, alpha cutout and
-/// double-sided materials. Other features are ignored; those that visibly
+/// Supports static triangle meshes and all core material properties except
+/// transparency. Other features are ignored; those that visibly
 /// change the result, such as animations, log a warning.
 ///
 /// glTF models face +Z by convention, which is backwards in this engine, where
@@ -76,7 +76,11 @@ pub fn load_model(path: impl AsRef<Path>) -> Result<ModelData, LoadError> {
 
 fn warn_about_unsupported_features(document: &Document, path: &Path) {
     let warn = |what: &str| log::warn!("{}: {what}", path.display());
-    for extension in document.extensions_used() {
+    let supported = ["KHR_materials_emissive_strength"];
+    for extension in document
+        .extensions_used()
+        .filter(|e| !supported.contains(e))
+    {
         warn(&format!("extension {extension} is not supported"));
     }
     if document.animations().len() > 0 || document.skins().len() > 0 {
@@ -87,6 +91,13 @@ fn warn_about_unsupported_features(document: &Document, path: &Path) {
         .any(|material| material.alpha_mode() == AlphaMode::Blend)
     {
         warn("transparency is not supported, using cutouts instead");
+    }
+    if document.materials().any(|material| {
+        let mut sets = uv_sets(&material);
+        let first = sets.next();
+        sets.any(|set| Some(set) != first)
+    }) {
+        warn("only one set of texture coordinates per material is supported");
     }
     let mut primitives = document.meshes().flat_map(|mesh| mesh.primitives());
     if primitives.any(|primitive| primitive.get(&Semantic::Colors(0)).is_some()) {
@@ -103,39 +114,16 @@ fn read_model(Gltf { document, blob }: Gltf, base: Option<&Path>) -> Result<Mode
     check_ranges(&document, &buffers)?;
 
     let mut model = ModelData::default();
-    // Texture indices by image and sampler, which glTF files often repeat.
-    let mut textures = HashMap::new();
+    let mut textures = Textures {
+        base,
+        buffers: &buffers,
+        loaded: Vec::new(),
+        indices: HashMap::new(),
+    };
     for material in document.materials() {
-        let info = material.pbr_metallic_roughness().base_color_texture();
-        let texture = match info {
-            Some(info) => {
-                let texture = info.texture();
-                let sampling = read_sampling(&texture.sampler());
-                let image = texture.source();
-                let key = (image.index(), sampling);
-                Some(match textures.get(&key) {
-                    Some(&index) => index,
-                    None => {
-                        let data = gltf::image::Data::from_source(image.source(), base, &buffers)?;
-                        model.textures.push(read_image(data, sampling)?);
-                        textures.insert(key, model.textures.len() - 1);
-                        model.textures.len() - 1
-                    }
-                })
-            }
-            None => None,
-        };
-        model.materials.push(Material {
-            base_color: Vec4::from(material.pbr_metallic_roughness().base_color_factor()),
-            texture,
-            alpha_cutoff: match material.alpha_mode() {
-                AlphaMode::Opaque => None,
-                AlphaMode::Mask => Some(material.alpha_cutoff().unwrap_or(0.5)),
-                AlphaMode::Blend => Some(0.5),
-            },
-            double_sided: material.double_sided(),
-        });
+        model.materials.push(textures.read_material(&material)?);
     }
+    model.textures = textures.loaded;
     // For meshes that do not specify a material.
     let default_material = model.materials.len();
     model.materials.push(Material::default());
@@ -178,6 +166,86 @@ fn read_model(Gltf { document, blob }: Gltf, base: Option<&Path>) -> Result<Mode
         pending.extend(node.children().map(|child| (child, transform)));
     }
     Ok(model)
+}
+
+/// Loads textures when materials first use them. Files often repeat them.
+struct Textures<'a> {
+    base: Option<&'a Path>,
+    buffers: &'a [buffer::Data],
+    loaded: Vec<TextureData>,
+    /// Indices into `loaded` by image and how it is used.
+    indices: HashMap<(usize, ColorSpace, Sampling), usize>,
+}
+
+impl Textures<'_> {
+    fn read_material(&mut self, material: &gltf::Material) -> Result<Material<usize>> {
+        let surface = material.pbr_metallic_roughness();
+        let base_color = surface.base_color_texture().map(|info| info.texture());
+        let metallic_roughness = surface
+            .metallic_roughness_texture()
+            .map(|info| info.texture());
+        let normal = material.normal_texture();
+        let occlusion = material.occlusion_texture();
+        let emissive = material.emissive_texture().map(|info| info.texture());
+        Ok(Material {
+            base_color: Vec4::from(surface.base_color_factor()),
+            base_color_texture: self.index(base_color, ColorSpace::Srgb)?,
+            metallic: surface.metallic_factor(),
+            roughness: surface.roughness_factor(),
+            metallic_roughness_texture: self.index(metallic_roughness, ColorSpace::Linear)?,
+            normal_strength: normal.as_ref().map_or(1.0, |info| info.scale()),
+            normal_texture: self.index(normal.map(|info| info.texture()), ColorSpace::Linear)?,
+            occlusion_strength: occlusion.as_ref().map_or(1.0, |info| info.strength()),
+            occlusion_texture: self
+                .index(occlusion.map(|info| info.texture()), ColorSpace::Linear)?,
+            emissive: Vec3::from(material.emissive_factor())
+                * material.emissive_strength().unwrap_or(1.0),
+            emissive_texture: self.index(emissive, ColorSpace::Srgb)?,
+            alpha_cutoff: match material.alpha_mode() {
+                AlphaMode::Opaque => None,
+                AlphaMode::Mask => Some(material.alpha_cutoff().unwrap_or(0.5)),
+                AlphaMode::Blend => Some(0.5),
+            },
+            double_sided: material.double_sided(),
+        })
+    }
+
+    fn index(
+        &mut self,
+        texture: Option<gltf::Texture>,
+        color_space: ColorSpace,
+    ) -> Result<Option<usize>> {
+        let Some(texture) = texture else {
+            return Ok(None);
+        };
+        let sampling = read_sampling(&texture.sampler());
+        let image = texture.source();
+        let key = (image.index(), color_space, sampling);
+        if let Some(&index) = self.indices.get(&key) {
+            return Ok(Some(index));
+        }
+        let data = gltf::image::Data::from_source(image.source(), self.base, self.buffers)?;
+        self.loaded.push(read_image(data, color_space, sampling)?);
+        let index = self.loaded.len() - 1;
+        self.indices.insert(key, index);
+        Ok(Some(index))
+    }
+}
+
+/// The sets of texture coordinates that a material uses.
+fn uv_sets(material: &gltf::Material) -> impl Iterator<Item = u32> {
+    let surface = material.pbr_metallic_roughness();
+    [
+        surface.base_color_texture().map(|info| info.tex_coord()),
+        surface
+            .metallic_roughness_texture()
+            .map(|info| info.tex_coord()),
+        material.normal_texture().map(|info| info.tex_coord()),
+        material.occlusion_texture().map(|info| info.tex_coord()),
+        material.emissive_texture().map(|info| info.tex_coord()),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 /// Checks that all data lies within its buffer. The `gltf` crate assumes so and
@@ -241,7 +309,11 @@ fn read_sampling(sampler: &gltf::texture::Sampler) -> Sampling {
 }
 
 /// Converts any image format to 8-bit RGBA.
-fn read_image(image: gltf::image::Data, sampling: Sampling) -> Result<TextureData> {
+fn read_image(
+    image: gltf::image::Data,
+    color_space: ColorSpace,
+    sampling: Sampling,
+) -> Result<TextureData> {
     use gltf::image::Format;
     let (channels, bytes_per_channel) = match image.format {
         Format::R8 => (1, 1),
@@ -275,17 +347,14 @@ fn read_image(image: gltf::image::Data, sampling: Sampling) -> Result<TextureDat
         width: image.width,
         height: image.height,
         pixels,
+        color_space,
         sampling,
     })
 }
 
 fn read_mesh(primitive: &gltf::Primitive, buffers: &[buffer::Data]) -> Result<MeshData> {
-    // Which of the mesh's sets of texture coordinates the material uses.
-    let uv_set = primitive
-        .material()
-        .pbr_metallic_roughness()
-        .base_color_texture()
-        .map_or(0, |texture| texture.tex_coord());
+    // Meshes can have several sets of texture coordinates. Keep the main one.
+    let uv_set = uv_sets(&primitive.material()).next().unwrap_or(0);
 
     let floats = [DataType::F32].as_slice();
     let normalized = [DataType::F32, DataType::U8, DataType::U16].as_slice();

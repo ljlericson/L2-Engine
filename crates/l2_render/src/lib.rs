@@ -8,12 +8,20 @@
 //! front faces, linear (not sRGB) colors, and texture coordinates that start at
 //! the top left of the image.
 
+mod ambient_occlusion;
 mod camera;
+mod clouds;
+mod environment;
+mod frame;
 mod gpu;
+mod gpu_util;
 mod material;
 mod mesh;
+mod pipelines;
+mod post;
 mod renderer;
 mod scene;
+mod shadows;
 mod surface;
 mod texture;
 
@@ -22,7 +30,7 @@ pub use gpu::{GpuContext, GpuError};
 pub use material::Material;
 pub use mesh::{Bounds, MeshData, Vertex};
 pub use renderer::{MaterialHandle, MeshHandle, Renderer, TextureHandle};
-pub use scene::{DirectionalLight, MeshInstance, Scene};
+pub use scene::{Atmosphere, Clouds, MeshInstance, Scene, Sky, Sun, ToneMapping};
 pub use surface::{Acquired, WindowSurface};
-pub use texture::{Sampling, TextureData, Wrap};
+pub use texture::{ColorSpace, Sampling, TextureData, Wrap};
 pub use wgpu;

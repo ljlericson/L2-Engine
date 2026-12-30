@@ -1,0 +1,88 @@
+//! Per-frame data shared by all passes.
+
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3};
+
+use crate::{
+    Scene, ToneMapping,
+    shadows::{CASCADES, Cascades},
+};
+
+/// Mirrors `Frame` in `common.wgsl`, which explains the fields.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct FrameRaw {
+    view_projection: Mat4,
+    previous_view_projection: Mat4,
+    camera_right: [f32; 4],
+    camera_up: [f32; 4],
+    camera_forward: [f32; 4],
+    camera_position: [f32; 4],
+    to_sun: [f32; 4],
+    sun_color: [f32; 4],
+    sun_right: [f32; 4],
+    sun_up: [f32; 4],
+    cascade_matrices: [Mat4; CASCADES],
+    cascade_info: [[f32; 4]; CASCADES],
+    post: [f32; 4],
+}
+
+pub(crate) struct FrameInputs<'a> {
+    pub scene: &'a Scene,
+    pub aspect: f32,
+    pub previous_view_projection: Mat4,
+    pub to_sun: Vec3,
+    /// Sunlight at the ground.
+    pub sun_color: Vec3,
+    /// `None` if the sun does not light the scene.
+    pub cascades: Option<&'a Cascades>,
+    /// Counts up, to vary noise between frames.
+    pub number: u32,
+}
+
+impl FrameRaw {
+    pub fn new(inputs: &FrameInputs) -> Self {
+        let scene = inputs.scene;
+        let camera = &scene.camera;
+        let tan_y = (camera.fov_y / 2.0).tan();
+        let tan_x = tan_y * inputs.aspect;
+        let with = |v: Vec3, w: f32| v.extend(w).to_array();
+
+        let mut raw = Self {
+            view_projection: camera.view_projection(inputs.aspect),
+            previous_view_projection: inputs.previous_view_projection,
+            camera_right: with(camera.rotation * Vec3::X * tan_x, tan_x),
+            camera_up: with(camera.rotation * Vec3::Y * tan_y, tan_y),
+            camera_forward: with(camera.rotation * Vec3::NEG_Z, camera.near),
+            // Small numbers keep the noise precise.
+            camera_position: with(camera.position, (inputs.number % 1024) as f32),
+            to_sun: with(inputs.to_sun, scene.sun.angular_radius.max(1e-4).tan()),
+            sun_color: with(inputs.sun_color, 0.0),
+            post: [
+                scene.exposure,
+                scene.bloom,
+                match scene.tone_mapping {
+                    ToneMapping::None => 0.0,
+                    ToneMapping::Filmic => 1.0,
+                },
+                0.0,
+            ],
+            ..Zeroable::zeroed()
+        };
+        if let Some(cascades) = inputs.cascades {
+            raw.sun_color[3] = 1.0;
+            raw.sun_right = with(cascades.right, 0.0);
+            raw.sun_up = with(cascades.up, 0.0);
+            raw.cascade_matrices = cascades.cascades.map(|cascade| cascade.matrix);
+            raw.cascade_info = cascades.cascades.map(|cascade| {
+                [
+                    cascade.width,
+                    cascade.depth_range,
+                    cascade.texel_size(),
+                    0.0,
+                ]
+            });
+        }
+        raw
+    }
+}

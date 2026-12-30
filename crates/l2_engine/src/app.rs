@@ -10,7 +10,8 @@ use glam::Vec2;
 use l2_assets::{LoadError, load_model, load_texture};
 use l2_ecs::World;
 use l2_render::{
-    Acquired, GpuContext, GpuError, Renderer, Sampling, Scene, TextureHandle, WindowSurface, wgpu,
+    Acquired, ColorSpace, GpuContext, GpuError, Renderer, Sampling, Scene, TextureHandle,
+    WindowSurface, wgpu,
 };
 use winit::{
     application::ApplicationHandler,
@@ -104,9 +105,12 @@ impl Engine {
     pub fn load_texture(
         &mut self,
         path: impl AsRef<Path>,
+        color_space: ColorSpace,
         sampling: Sampling,
     ) -> Result<TextureHandle, LoadError> {
-        Ok(self.renderer.add_texture(&load_texture(path, sampling)?))
+        Ok(self
+            .renderer
+            .add_texture(&load_texture(path, color_space, sampling)?))
     }
 
     /// Hides the cursor and keeps it in the window, for mouse look.
@@ -271,6 +275,7 @@ impl<G: Game> Running<G> {
         match surface.acquire(&self.gpu) {
             Acquired::Frame { texture, view } => {
                 self.scene.instances.clear();
+                self.scene.time = self.engine.time.elapsed().as_secs_f32();
                 let alpha = self.engine.time.alpha();
                 components::draw_entities(&self.engine.world, alpha, &mut self.scene);
                 self.game.render(&self.engine, &mut self.scene);

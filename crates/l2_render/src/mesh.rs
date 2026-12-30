@@ -78,6 +78,46 @@ impl MeshData {
         mesh
     }
 
+    /// A smooth sphere centered on the origin.
+    pub fn sphere(radius: f32) -> Self {
+        const RINGS: u32 = 48;
+        const SEGMENTS: u32 = 96;
+        let mut mesh = Self::default();
+        for ring in 0..=RINGS {
+            let v = ring as f32 / RINGS as f32;
+            let (ring_radius, y) = (v * std::f32::consts::PI).sin_cos();
+            for segment in 0..=SEGMENTS {
+                let u = segment as f32 / SEGMENTS as f32;
+                let (sin, cos) = (u * std::f32::consts::TAU).sin_cos();
+                let normal = Vec3::new(ring_radius * sin, y, ring_radius * cos);
+                mesh.vertices.push(Vertex {
+                    position: normal * radius,
+                    normal,
+                    uv: Vec2::new(u, v),
+                });
+            }
+        }
+        for ring in 0..RINGS {
+            for segment in 0..SEGMENTS {
+                let a = ring * (SEGMENTS + 1) + segment;
+                let b = a + SEGMENTS + 1;
+                // At the poles, one of the two triangles would have no area.
+                if ring > 0 {
+                    mesh.indices.extend([a, b, a + 1]);
+                }
+                if ring < RINGS - 1 {
+                    mesh.indices.extend([a + 1, b, b + 1]);
+                }
+            }
+        }
+        mesh
+    }
+
+    /// The box around all vertices, or `None` if there are none.
+    pub fn bounds(&self) -> Option<Bounds> {
+        Bounds::around(self.vertices.iter().map(|vertex| vertex.position))
+    }
+
     /// Adds a quad facing `normal`, which must be an axis, with texture
     /// coordinates from zero to `uv_size`.
     fn push_quad(&mut self, center: Vec3, normal: Vec3, half: Vec2, uv_size: Vec2) {
@@ -114,6 +154,16 @@ mod tests {
                 let face = (b.position - a.position).cross(c.position - a.position);
                 assert!(face.normalize().abs_diff_eq(a.normal, 1e-6));
             }
+        }
+    }
+
+    #[test]
+    fn sphere_faces_outward() {
+        let mesh = MeshData::sphere(2.0);
+        for triangle in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|i| mesh.vertices[triangle[i] as usize].position);
+            let face = (b - a).cross(c - a);
+            assert!(face.dot(a + b + c) > 0.0, "{a} {b} {c}");
         }
     }
 

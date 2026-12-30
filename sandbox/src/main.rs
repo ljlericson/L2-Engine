@@ -3,7 +3,12 @@
 mod fly_camera;
 mod systems;
 
-use std::{path::PathBuf, process::ExitCode, sync::Arc};
+use std::{
+    f32::consts::{PI, TAU},
+    path::PathBuf,
+    process::ExitCode,
+    sync::Arc,
+};
 
 use fly_camera::FlyCamera;
 use l2_engine::{
@@ -11,7 +16,7 @@ use l2_engine::{
     Transform, WindowConfig,
     assets::{ModelData, load_model},
     math::{Mat4, Quat, Vec2, Vec3},
-    render::{Material, MeshData, Sampling, Scene},
+    render::{Clouds, ColorSpace, Material, MeshData, Sampling, Scene},
 };
 use systems::{Lifetime, Spin, Velocity};
 
@@ -20,9 +25,15 @@ const THROW_SPEED: f32 = 12.0;
 
 const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets");
 
+/// Hours per second while an arrow key is held.
+const TIME_SPEED: f32 = 2.0;
+
 struct Sandbox {
     camera: FlyCamera,
     crate_model: Arc<Model>,
+    /// In hours. The sun rises at 6 and sets at 18.
+    time_of_day: f32,
+    cloud_coverage: f32,
 }
 
 impl Game for Sandbox {
@@ -35,56 +46,23 @@ impl Game for Sandbox {
         let mut shown = load_model(shown_path)?;
         fit(&mut shown, 2.0);
         let shown = Arc::new(Model::upload(&shown, &mut engine.renderer));
-
-        let ground_texture =
-            engine.load_texture(format!("{ASSETS}/ground.png"), Sampling::default())?;
-        let ground_material = engine
-            .renderer
-            .add_material(&Material::textured(ground_texture));
-        let blue = engine
-            .renderer
-            .add_material(&Material::colored(Vec3::new(0.1, 0.35, 0.7)));
-        let cube = engine.renderer.add_mesh(&MeshData::cube(1.0));
-        let ground = engine
-            .renderer
-            .add_mesh(&MeshData::plane(Vec2::splat(20.0)));
-        let world = &mut engine.world;
-
-        world.spawn((
-            Transform::default(),
-            MeshRenderer {
-                mesh: ground,
-                material: ground_material,
-            },
-        ));
-
         let center = Transform::from_translation(Vec3::Y * 1.2);
-        world.spawn((
+        engine.world.spawn((
             center,
             PreviousTransform(center),
             Spin(Vec3::Y * 0.5),
             ModelRenderer(shown),
         ));
 
-        for i in 0..8 {
-            let around = i as f32 / 8.0 * std::f32::consts::TAU;
-            let height = 0.5 + 0.25 * i as f32;
-            world.spawn((
-                Transform {
-                    translation: Vec3::new(around.cos() * 4.0, height / 2.0, around.sin() * 4.0),
-                    rotation: Quat::from_rotation_y(-around),
-                    scale: Vec3::new(0.8, height, 0.8),
-                },
-                MeshRenderer {
-                    mesh: cube,
-                    material: blue,
-                },
-            ));
-        }
+        spawn_ground(engine)?;
+        spawn_blocks(engine);
+        spawn_material_samples(engine);
 
         Ok(Self {
-            camera: FlyCamera::looking_at(Vec3::new(5.0, 4.0, 8.0), Vec3::Y * 0.5),
+            camera: FlyCamera::looking_at(Vec3::new(4.0, 2.2, 9.0), Vec3::new(0.0, 1.9, 0.0)),
             crate_model,
+            time_of_day: 9.5,
+            cloud_coverage: Clouds::default().coverage,
         })
     }
 
@@ -103,10 +81,85 @@ impl Game for Sandbox {
         if engine.input.key_just_pressed(KeyCode::Space) {
             self.throw_crate(engine);
         }
+
+        let dt = engine.time.delta();
+        let hours = engine.input.axis(KeyCode::ArrowLeft, KeyCode::ArrowRight) * TIME_SPEED * dt;
+        self.time_of_day = (self.time_of_day + hours).clamp(5.5, 18.5);
+        let coverage = engine.input.axis(KeyCode::ArrowDown, KeyCode::ArrowUp) * 0.3 * dt;
+        self.cloud_coverage = (self.cloud_coverage + coverage).clamp(0.0, 1.0);
     }
 
     fn render(&self, _engine: &Engine, scene: &mut Scene) {
         scene.camera = self.camera.camera();
+        // The sun rises in the east (+X) and passes through the south (+Z).
+        let (height, east) = ((self.time_of_day - 6.0) / 12.0 * PI).sin_cos();
+        scene.sun.direction = -Vec3::new(east, height * 0.8, height * 0.6);
+        scene.clouds = Some(Clouds {
+            coverage: self.cloud_coverage,
+            ..Default::default()
+        });
+    }
+}
+
+fn spawn_ground(engine: &mut Engine) -> Result<(), BoxError> {
+    let texture = engine.load_texture(
+        format!("{ASSETS}/ground.png"),
+        ColorSpace::Srgb,
+        Sampling::default(),
+    )?;
+    let material = engine.renderer.add_material(&Material {
+        roughness: 0.95,
+        ..Material::textured(texture)
+    });
+    let mesh = engine
+        .renderer
+        .add_mesh(&MeshData::plane(Vec2::splat(400.0)));
+    engine
+        .world
+        .spawn((Transform::default(), MeshRenderer { mesh, material }));
+    Ok(())
+}
+
+/// A ring of blocks of increasing height.
+fn spawn_blocks(engine: &mut Engine) {
+    let mesh = engine.renderer.add_mesh(&MeshData::cube(1.0));
+    let material = engine
+        .renderer
+        .add_material(&Material::colored(Vec3::new(0.1, 0.3, 0.6)));
+    for i in 0..8 {
+        let around = i as f32 / 8.0 * TAU;
+        let height = 0.5 + 0.5 * i as f32;
+        engine.world.spawn((
+            Transform {
+                translation: Vec3::new(around.cos() * 5.0, height / 2.0, around.sin() * 5.0),
+                rotation: Quat::from_rotation_y(-around),
+                scale: Vec3::new(0.8, height, 0.8),
+            },
+            MeshRenderer { mesh, material },
+        ));
+    }
+}
+
+/// Two rows of spheres, plastic and gold, from polished to matte.
+fn spawn_material_samples(engine: &mut Engine) {
+    let mesh = engine.renderer.add_mesh(&MeshData::sphere(0.35));
+    let rows = [
+        (0.0, Vec3::new(0.7, 0.06, 0.04)),
+        (1.0, Vec3::new(1.0, 0.77, 0.34)),
+    ];
+    for (row, (metallic, color)) in rows.into_iter().enumerate() {
+        for i in 0..6 {
+            let material = engine.renderer.add_material(&Material {
+                metallic,
+                roughness: i as f32 / 5.0,
+                ..Material::colored(color)
+            });
+            let position = Vec3::new(i as f32 * 0.9 - 2.25, 0.35, 3.0 - row as f32 * 0.9);
+            engine.world.spawn((
+                Transform::from_translation(position),
+                MeshRenderer { mesh, material },
+            ));
+        }
     }
 }
 

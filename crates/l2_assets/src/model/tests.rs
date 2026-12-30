@@ -4,6 +4,7 @@ use super::*;
 /// second of which is a child of the first.
 const TRIANGLE: &str = r#"{
     "asset": {"version": "2.0"},
+    "extensionsUsed": ["KHR_materials_emissive_strength"],
     "scene": 0,
     "scenes": [{"nodes": [0]}],
     "nodes": [
@@ -18,8 +19,14 @@ const TRIANGLE: &str = r#"{
     "materials": [{
         "pbrMetallicRoughness": {
             "baseColorFactor": [1, 0.5, 0.25, 1],
-            "baseColorTexture": {"index": 0}
+            "baseColorTexture": {"index": 0},
+            "metallicRoughnessTexture": {"index": 0},
+            "metallicFactor": 0.5
         },
+        "normalTexture": {"index": 0, "scale": 2},
+        "occlusionTexture": {"index": 0, "strength": 0.25},
+        "emissiveFactor": [0, 1, 0.5],
+        "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 4}},
         "alphaMode": "MASK",
         "alphaCutoff": 0.75,
         "doubleSided": true
@@ -126,8 +133,20 @@ fn reads_materials_and_embedded_images() {
     assert_eq!(material.base_color, Vec4::new(1.0, 0.5, 0.25, 1.0));
     assert_eq!(material.alpha_cutoff, Some(0.75));
     assert!(material.double_sided);
+    assert_eq!((material.metallic, material.roughness), (0.5, 1.0));
+    assert_eq!(material.emissive, Vec3::new(0.0, 4.0, 2.0));
+    assert_eq!(material.normal_strength, 2.0);
+    assert_eq!(material.occlusion_strength, 0.25);
 
-    let texture = &model.textures[material.texture.unwrap()];
+    // The image is loaded once for colors and once for other data.
+    assert_eq!(model.textures.len(), 2);
+    let data = material.normal_texture.unwrap();
+    assert_eq!(material.metallic_roughness_texture, Some(data));
+    assert_eq!(material.occlusion_texture, Some(data));
+    assert_eq!(model.textures[data].color_space, ColorSpace::Linear);
+
+    let texture = &model.textures[material.base_color_texture.unwrap()];
+    assert_eq!(texture.color_space, ColorSpace::Srgb);
     assert_eq!((texture.width, texture.height), (2, 1));
     assert_eq!(texture.pixels, [255, 0, 0, 255, 0, 0, 255, 255]);
     assert_eq!(
@@ -165,7 +184,9 @@ fn sixteen_bit_and_gray_images_become_rgba() {
             width: 1,
             height: 1,
         };
-        read_image(image, Sampling::default()).unwrap().pixels
+        read_image(image, ColorSpace::Srgb, Sampling::default())
+            .unwrap()
+            .pixels
     };
     use gltf::image::Format;
     assert_eq!(convert(Format::R8, &[7]), [7, 7, 7, 255]);

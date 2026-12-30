@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "sandbox"]
+default-members = ["sandbox"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+l2_engine = { path = "crates/l2_engine" }
+l2_render = { path = "crates/l2_render" }
+
+bytemuck = { version = "1.25", features = ["derive"] }
+env_logger = "0.11"
+glam = { version = "0.34", features = ["bytemuck"] }
+log = "0.4"
+pollster = "1.0"
+thiserror = "2.0"
+wgpu = "31.0"
+winit = "0.30"
+
+# Unoptimized dependencies make debug builds of a renderer painfully slow, and
+# they are only compiled once, so optimize them while keeping our own code fast
+# to rebuild and easy to debug.
+[profile.dev.package."*"]
+opt-level = 3

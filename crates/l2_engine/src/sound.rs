@@ -6,7 +6,10 @@ use glam::Vec3;
 use l2_audio::{Audio, Group, Place, Playback, Sound, Voice};
 use l2_ecs::{Component, Entity, World};
 
-use crate::Transform;
+use crate::{
+    Transform,
+    hierarchy::{Parent, world_transform},
+};
 
 /// Plays a sound that moves along with the entity's [`Transform`], for as long as
 /// the entity has this component. Use [`Audio::play_at`] for short sounds instead.
@@ -65,9 +68,19 @@ impl SoundSources {
     /// Starts, changes and stops sounds to match the entities.
     pub fn update(&mut self, world: &World, audio: &mut Audio) {
         self.updates += 1;
-        let mut query = world.query::<(Entity, &SoundSource, &Transform)>();
-        for (entity, source, transform) in query.iter() {
-            let position = transform.translation;
+        let mut query = world.query::<(Entity, &SoundSource, &Transform, Option<&Parent>)>();
+        for (entity, source, transform, parent) in query.iter() {
+            let place = match parent {
+                Some(_) => world_transform(world, entity),
+                None => Some(*transform),
+            };
+            let Some(Transform {
+                translation: position,
+                ..
+            }) = place
+            else {
+                continue;
+            };
             let known = self.playing.get_mut(&entity);
             if let Some(playing) = known
                 && playing.source.sound.same_as(&source.sound)
@@ -163,6 +176,11 @@ mod tests {
         current.replace(&sound());
         sources.update(&world, &mut audio);
         assert_ne!(sources.playing[&entity].voice, second);
+
+        let car = world.spawn(Transform::from_translation(Vec3::X * 5.0));
+        world.insert(entity, Parent(car)).unwrap();
+        sources.update(&world, &mut audio);
+        assert_eq!(sources.playing[&entity].position, Vec3::X * 5.0);
 
         world.despawn(entity).unwrap();
         sources.update(&world, &mut audio);

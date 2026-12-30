@@ -24,6 +24,12 @@
 //! [`Engine::physics`](crate::Engine::physics), does everything that is not about
 //! a single entity's state, such as [raycasts](Physics::raycast).
 //!
+//! A body can consist of several parts. Colliders of its [children](crate::hierarchy)
+//! belong to it, unless they have a [`RigidBody`] of their own. For example, a table is
+//! an entity with a [`RigidBody`], whose children are the top and the legs. In a
+//! [`Collision`] or [`RayHit`], the entity is the part that was hit, and everything
+//! that expects a body also accepts one of its parts.
+//!
 //! Units are meters, kilograms and seconds. The simulation itself is done by
 //! [rapier](https://rapier.rs), which is not part of the interface.
 
@@ -38,13 +44,16 @@ use std::{
 };
 
 use glam::{Quat, Vec3};
-use l2_ecs::{Commands, Component, Entity, With, World};
+use l2_ecs::{Commands, Component, Entity, With, Without, World};
 use rapier3d::prelude as rapier;
 use serde::{Deserialize, Serialize};
 
 pub use shape::{Geometry, Shape};
 
-use crate::{PreviousTransform, Transform};
+use crate::{
+    PreviousTransform, Transform,
+    hierarchy::{Parent, lineage, local_transform, world_transform},
+};
 
 /// Makes an entity solid. Without a [`RigidBody`] it stands still, like a wall.
 #[derive(Clone, Debug, PartialEq)]
@@ -87,8 +96,10 @@ impl Collider {
     }
 }
 
-/// Lets an entity with a [`Collider`] move. Such entities are given a
-/// [`PreviousTransform`], so that they are drawn smoothly.
+/// Lets an entity with a [`Collider`], or with children that have one, move. Such
+/// entities are given a [`PreviousTransform`], so that they are drawn smoothly.
+///
+/// If the entity has a [`Parent`] itself, it still moves along when the parent does.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RigidBody {
@@ -146,7 +157,7 @@ impl RigidBody {
 }
 
 /// How a dynamic body moves. Optional; the simulation updates it, and
-/// changing it changes the movement.
+/// changing it changes the movement. This is relative to the world, even for children.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Velocity {
@@ -199,13 +210,14 @@ pub struct RayHit {
     pub distance: f32,
 }
 
-/// The simulated copy of every entity with a [`Collider`].
+/// The simulated copy of every [`Collider`] and [`RigidBody`].
 pub struct Physics {
     /// Acceleration of all dynamic bodies, in m/s².
     pub gravity: Vec3,
     simulation: rapier::PhysicsWorld,
     /// Ordered, so that the same game gives the same result on every run.
     bodies: BTreeMap<Entity, Body>,
+    parts: BTreeMap<Entity, Part>,
     entities: HashMap<rapier::ColliderHandle, Entity>,
     impulses: Vec<Impulse>,
     collisions: Vec<Collision>,
@@ -216,16 +228,46 @@ pub struct Physics {
 /// difference from the current components was made by the game.
 struct Body {
     handle: rapier::RigidBodyHandle,
-    collider_handle: rapier::ColliderHandle,
+    /// In the world. The scale is not that of the body, but of its parts.
     transform: Transform,
     velocity: Velocity,
+    rigid_body: Option<RigidBody>,
+    asleep: bool,
+    /// Whether any of its parts are usable. The body is disabled otherwise.
+    usable: bool,
+    /// The parts are different from the last step.
+    reshaped: bool,
+    /// The last step in which a part belonged to it.
+    seen: u64,
+}
+
+/// An entity's collider, like [`Body`].
+struct Part {
+    handle: rapier::ColliderHandle,
+    /// The entity itself or one of its parents.
+    body: Entity,
     collider: Collider,
     /// What the collider's geometry contained.
     geometry: Option<Arc<shape::Data>>,
-    rigid_body: Option<RigidBody>,
-    asleep: bool,
+    /// Relative to the body, which has no scale.
+    placement: Transform,
+    dynamic: bool,
+    /// Whether the shape makes sense.
+    usable: bool,
     /// The last step in which the entity had all required components.
     seen: u64,
+}
+
+/// The components of a body.
+#[derive(Clone, Copy)]
+struct BodyComponents {
+    entity: Entity,
+    /// In the world.
+    transform: Transform,
+    rigid_body: Option<RigidBody>,
+    velocity: Option<Velocity>,
+    /// What to put into a [`PreviousTransform`], if that is missing.
+    missing_previous: Option<Transform>,
 }
 
 struct Impulse {
@@ -241,6 +283,7 @@ impl Physics {
             gravity: Vec3::new(0.0, -9.81, 0.0),
             simulation: rapier::PhysicsWorld::new(),
             bodies: BTreeMap::new(),
+            parts: BTreeMap::new(),
             entities: HashMap::new(),
             impulses: Vec::new(),
             collisions: Vec::new(),
@@ -283,8 +326,14 @@ impl Physics {
     /// The mass of a dynamic body in kilograms. `None` for other entities and
     /// before the first step.
     pub fn mass(&self, entity: Entity) -> Option<f32> {
-        let body = &self.simulation.bodies[self.bodies.get(&entity)?.handle];
+        let body = &self.simulation.bodies[self.body(entity)?.handle];
         body.is_dynamic().then(|| body.mass())
+    }
+
+    /// The body that an entity is, or is a part of.
+    fn body(&self, entity: Entity) -> Option<&Body> {
+        let part = self.parts.get(&entity);
+        self.bodies.get(&part.map_or(entity, |part| part.body))
     }
 
     /// Finds the first collider along a ray. Sensors are ignored. A ray that
@@ -327,6 +376,7 @@ impl Physics {
         self.steps += 1;
         self.read_components(world);
         self.remove_missing();
+        self.finish_bodies();
         self.push();
 
         let events = Events::default();
@@ -347,79 +397,98 @@ impl Physics {
         let mut commands = Commands::new();
         let mut query = world.query::<(
             Entity,
-            &Transform,
             &Collider,
+            &Transform,
+            Option<&Parent>,
             Option<&RigidBody>,
             Option<&Velocity>,
             Option<&PreviousTransform>,
         )>();
         let mut statics_changed = false;
-        for (entity, transform, collider, rigid_body, velocity, previous) in query.iter() {
-            if rigid_body.is_some() && previous.is_none() {
-                commands.insert(entity, PreviousTransform(*transform));
+        for (entity, collider, transform, parent, rigid_body, velocity, previous) in query.iter() {
+            let (components, placement) = if parent.is_some() {
+                match find_body(world, entity) {
+                    Some(found) => found,
+                    None => continue,
+                }
+            } else {
+                // The same, but much faster, since most entities have no parent.
+                let missing = rigid_body.is_some() && previous.is_none();
+                let components = BodyComponents {
+                    entity,
+                    transform: *transform,
+                    rigid_body: rigid_body.copied(),
+                    velocity: velocity.copied(),
+                    missing_previous: missing.then_some(*transform),
+                };
+                (components, scale_only(transform))
+            };
+            let owner = components.entity;
+
+            let simulation = &mut self.simulation;
+            let body = self.bodies.entry(owner).or_insert_with(|| {
+                let place = pose(&components.transform);
+                let new = rapier::RigidBodyBuilder::fixed().pose(place);
+                Body::new(simulation.insert_body(new), components.transform)
+            });
+            if body.seen != self.steps {
+                statics_changed |= body.update(&components, self.steps, simulation);
+                if let Some(transform) = components.missing_previous {
+                    commands.insert(owner, PreviousTransform(transform));
+                }
             }
 
-            let geometry = collider.shape.geometry().map(Geometry::data);
-            let simulation = &mut self.simulation;
             let mut is_new = false;
-            let body = self.bodies.entry(entity).or_insert_with(|| {
+            let handle = body.handle;
+            let mut create = || {
                 is_new = true;
                 // `configure` fills in the rest.
-                let (handle, collider_handle) = simulation.insert(
-                    rapier::RigidBodyBuilder::fixed().pose(pose(transform)),
-                    rapier::ColliderBuilder::ball(1.0)
-                        .active_events(rapier::ActiveEvents::COLLISION_EVENTS),
-                );
-                self.entities.insert(collider_handle, entity);
-                Body {
+                let new = rapier::ColliderBuilder::ball(1.0)
+                    .active_events(rapier::ActiveEvents::COLLISION_EVENTS);
+                let handle = simulation.insert_collider(new, Some(handle));
+                self.entities.insert(handle, entity);
+                Part {
                     handle,
-                    collider_handle,
-                    transform: *transform,
-                    velocity: Velocity::default(),
+                    body: owner,
                     collider: collider.clone(),
-                    geometry: geometry.clone(),
-                    rigid_body: rigid_body.copied(),
-                    asleep: false,
+                    geometry: None,
+                    placement,
+                    dynamic: false,
+                    usable: false,
                     seen: 0,
                 }
-            });
-            body.seen = self.steps;
+            };
+            let part = self.parts.entry(entity).or_insert_with(&mut create);
+            if part.body != owner {
+                // It has become a part of something else.
+                let old = mem::replace(part, create());
+                self.simulation.remove_collider(old.handle);
+            }
+            part.seen = self.steps;
 
-            let reconfigured = is_new
-                || body.collider != *collider
-                || body.geometry.as_ref().map(Arc::as_ptr) != geometry.as_ref().map(Arc::as_ptr)
-                || body.rigid_body.as_ref() != rigid_body
-                || body.transform.scale != transform.scale;
-            if reconfigured {
-                body.collider = collider.clone();
-                body.geometry = geometry;
-                body.rigid_body = rigid_body.copied();
-                if let Err(reason) = configure(simulation, body, transform.scale) {
+            let geometry = collider.shape.geometry().map(Geometry::data);
+            let dynamic = components.is_dynamic();
+            let changed = is_new
+                || part.collider != *collider
+                || part.geometry.as_ref().map(Arc::as_ptr) != geometry.as_ref().map(Arc::as_ptr)
+                || part.placement != placement
+                || part.dynamic != dynamic;
+            if changed {
+                part.collider = collider.clone();
+                part.geometry = geometry;
+                part.placement = placement;
+                part.dynamic = dynamic;
+                let simulated = &mut self.simulation.colliders[part.handle];
+                let result = part.configure(simulated);
+                part.usable = result.is_ok();
+                simulated.set_enabled(part.usable);
+                if let Err(reason) = result {
                     log::error!("entity {entity:?} is left out of the physics: {reason}");
                 }
+                body.reshaped = true;
+                statics_changed |= components.rigid_body.is_none() && !is_new;
             }
-
-            let moved = (body.transform.translation, body.transform.rotation)
-                != (transform.translation, transform.rotation);
-            let simulated = &mut simulation.bodies[body.handle];
-            if moved {
-                if simulated.is_kinematic() {
-                    simulated.set_next_kinematic_position(pose(transform));
-                } else {
-                    simulated.set_position(pose(transform), true);
-                }
-            }
-            body.transform = *transform;
-            statics_changed |= rigid_body.is_none() && !is_new && (moved || reconfigured);
-
-            if let Some(velocity) = velocity
-                && *velocity != body.velocity
-                && simulated.is_dynamic()
-            {
-                simulated.set_linvel(vector(velocity.linear), true);
-                simulated.set_angvel(vector(velocity.angular), true);
-                body.velocity = *velocity;
-            }
+            body.usable |= part.usable;
         }
         drop(query);
         commands.apply(world);
@@ -430,9 +499,19 @@ impl Physics {
         }
     }
 
-    /// Removes the bodies of entities that were despawned or lost a component.
+    /// Removes what belongs to entities that were despawned or lost a component.
     fn remove_missing(&mut self) {
         let simulation = &mut self.simulation;
+        self.parts.retain(|_, part| {
+            let keep = part.seen == self.steps;
+            if !keep {
+                simulation.remove_collider(part.handle);
+                if let Some(body) = self.bodies.get_mut(&part.body) {
+                    body.reshaped = true;
+                }
+            }
+            keep
+        });
         self.bodies.retain(|_, body| {
             let keep = body.seen == self.steps;
             if !keep {
@@ -442,12 +521,24 @@ impl Physics {
         });
     }
 
+    /// Applies changes to the parts of bodies.
+    fn finish_bodies(&mut self) {
+        for body in self.bodies.values_mut() {
+            if mem::take(&mut body.reshaped) {
+                let simulated = &mut self.simulation.bodies[body.handle];
+                simulated.set_enabled(body.usable);
+                // The next step would do this too, but impulses need the mass before that.
+                simulated.recompute_mass_properties_from_colliders(&self.simulation.colliders);
+            }
+        }
+    }
+
     fn push(&mut self) {
         for push in mem::take(&mut self.impulses) {
-            let Some(body) = self.bodies.get(&push.entity) else {
+            let Some(handle) = self.body(push.entity).map(|body| body.handle) else {
                 continue;
             };
-            let body = &mut self.simulation.bodies[body.handle];
+            let body = &mut self.simulation.bodies[handle];
             let impulse = vector(push.impulse);
             match push.point {
                 Some(point) => body.apply_impulse_at_point(impulse, vector(point), true),
@@ -478,8 +569,8 @@ impl Physics {
 
     /// Copies the new state of dynamic bodies to their entities.
     fn write_components(&mut self, world: &World) {
-        let mut query = world
-            .query_filtered::<(Entity, &mut Transform, Option<&mut Velocity>), With<RigidBody>>();
+        type Moving<'a> = (Entity, &'a mut Transform, Option<&'a mut Velocity>);
+        let mut query = world.query_filtered::<Moving, (With<RigidBody>, Without<Parent>)>();
         for (entity, transform, velocity) in query.iter() {
             let Some(body) = self.bodies.get_mut(&entity) else {
                 continue;
@@ -491,65 +582,204 @@ impl Physics {
                 continue;
             }
 
-            transform.translation = from_vector(simulated.translation());
-            transform.rotation = Quat::from_array(simulated.rotation().to_array());
-            body.transform = *transform;
-            body.velocity = Velocity {
-                linear: from_vector(simulated.linvel()),
-                angular: from_vector(simulated.angvel()),
-            };
+            body.read_simulated(simulated);
+            *transform = body.transform;
             if let Some(velocity) = velocity {
                 *velocity = body.velocity;
+            }
+        }
+        drop(query);
+
+        // What has a parent is relative to it, so the parents come first.
+        let mut query = world.query_filtered::<Entity, (With<RigidBody>, With<Parent>)>();
+        let children = query
+            .iter()
+            .map(|entity| (lineage(world, entity).count(), entity));
+        let mut children: Vec<_> = children.collect();
+        drop(query);
+        children.sort();
+        for (_, entity) in children {
+            let Some(body) = self.bodies.get_mut(&entity) else {
+                continue;
+            };
+            let simulated = &self.simulation.bodies[body.handle];
+            // Even if it is at rest, its parent may have moved.
+            if !simulated.is_dynamic() || !simulated.is_enabled() {
+                continue;
+            }
+            let parent = world.get::<Parent>(entity).map(|parent| parent.0);
+            let Some(parent) = parent.and_then(|parent| world_transform(world, parent)) else {
+                continue;
+            };
+            body.read_simulated(simulated);
+            let local = body.transform.relative_to(&parent);
+            if let Some(mut transform) = world.get_mut::<Transform>(entity) {
+                transform.translation = local.translation;
+                transform.rotation = local.rotation;
+            }
+            if let Some(mut velocity) = world.get_mut::<Velocity>(entity) {
+                *velocity = body.velocity;
+            }
+            // Rounding makes this a little different. It must not look like a change
+            // in the next step.
+            if let Some(transform) = world_transform(world, entity) {
+                body.transform = transform;
             }
         }
     }
 }
 
-/// Applies the settings of `body.collider` and `body.rigid_body`. If they are
-/// unusable, the body is disabled until they change.
-fn configure(
-    simulation: &mut rapier::PhysicsWorld,
-    body: &Body,
-    scale: Vec3,
-) -> Result<(), &'static str> {
-    let simulated = &mut simulation.bodies[body.handle];
-    let kind = match body.rigid_body.map(|b| b.kind) {
+impl BodyComponents {
+    fn is_dynamic(&self) -> bool {
+        self.rigid_body
+            .is_some_and(|body| body.kind == BodyKind::Dynamic)
+    }
+}
+
+impl Body {
+    fn new(handle: rapier::RigidBodyHandle, transform: Transform) -> Self {
+        Self {
+            handle,
+            transform,
+            velocity: Velocity::default(),
+            rigid_body: None,
+            asleep: false,
+            usable: false,
+            reshaped: true,
+            seen: 0,
+        }
+    }
+
+    /// Applies the components of the body, but not of its parts. Returns whether it is
+    /// one that stands still and was changed anyway.
+    fn update(
+        &mut self,
+        components: &BodyComponents,
+        step: u64,
+        simulation: &mut rapier::PhysicsWorld,
+    ) -> bool {
+        let BodyComponents {
+            transform,
+            rigid_body,
+            velocity,
+            ..
+        } = *components;
+        let is_new = self.seen == 0;
+        self.seen = step;
+        self.usable = false;
+        let simulated = &mut simulation.bodies[self.handle];
+
+        let changed = self.rigid_body != rigid_body;
+        if changed {
+            self.rigid_body = rigid_body;
+            configure_body(simulated, rigid_body);
+            self.reshaped = true;
+        }
+        let moved = (self.transform.translation, self.transform.rotation)
+            != (transform.translation, transform.rotation);
+        if moved {
+            if simulated.is_kinematic() {
+                simulated.set_next_kinematic_position(pose(&transform));
+            } else {
+                simulated.set_position(pose(&transform), true);
+            }
+        }
+        self.transform = transform;
+
+        if let Some(velocity) = velocity
+            && velocity != self.velocity
+            && simulated.is_dynamic()
+        {
+            simulated.set_linvel(vector(velocity.linear), true);
+            simulated.set_angvel(vector(velocity.angular), true);
+            self.velocity = velocity;
+        }
+        rigid_body.is_none() && !is_new && (moved || changed)
+    }
+
+    /// The scale stays as it is.
+    fn read_simulated(&mut self, simulated: &rapier::RigidBody) {
+        self.transform.translation = from_vector(simulated.translation());
+        self.transform.rotation = Quat::from_array(simulated.rotation().to_array());
+        self.velocity = Velocity {
+            linear: from_vector(simulated.linvel()),
+            angular: from_vector(simulated.angvel()),
+        };
+    }
+}
+
+/// Finds the body that a collider belongs to, and the place of the collider relative to
+/// it. `None` if the entity is not in the world, because a parent is missing.
+fn find_body(world: &World, entity: Entity) -> Option<(BodyComponents, Transform)> {
+    let rigid_body = |entity| world.get::<RigidBody>(entity).map(|body| *body);
+    let owner = lineage(world, entity).find(|entity| rigid_body(*entity).is_some());
+    let owner = owner.unwrap_or(entity);
+    let transform = world_transform(world, owner)?;
+    let has_previous = world.get::<PreviousTransform>(owner).is_some();
+    let missing = rigid_body(owner).is_some() && !has_previous;
+    let components = BodyComponents {
+        entity: owner,
+        transform,
+        rigid_body: rigid_body(owner),
+        velocity: world.get::<Velocity>(owner).map(|velocity| *velocity),
+        missing_previous: missing.then(|| local_transform(world, owner)),
+    };
+    let below = lineage(world, entity).take_while(|e| *e != owner);
+    let below: Vec<_> = below.map(|entity| local_transform(world, entity)).collect();
+    let placement = below
+        .into_iter()
+        .rev()
+        .fold(scale_only(&transform), |place, part| place * part);
+    Some((components, placement))
+}
+
+/// Where the collider of a body is relative to the body. The body itself does not have a
+/// scale, so its parts do.
+fn scale_only(transform: &Transform) -> Transform {
+    Transform {
+        scale: transform.scale,
+        ..Default::default()
+    }
+}
+
+fn configure_body(simulated: &mut rapier::RigidBody, settings: Option<RigidBody>) {
+    let kind = match settings.map(|body| body.kind) {
         None => rapier::RigidBodyType::Fixed,
         Some(BodyKind::Dynamic) => rapier::RigidBodyType::Dynamic,
         Some(BodyKind::Kinematic) => rapier::RigidBodyType::KinematicPositionBased,
     };
     simulated.set_body_type(kind, true);
-    if let Some(settings) = body.rigid_body {
+    if let Some(settings) = settings {
         simulated.set_gravity_scale(settings.gravity_scale, true);
         simulated.set_linear_damping(settings.linear_damping);
         simulated.set_angular_damping(settings.angular_damping);
         simulated.lock_rotations(settings.lock_rotation, true);
         simulated.enable_ccd(settings.continuous);
     }
+}
 
-    let shape = body.collider.shape.build(scale, simulated.is_dynamic());
-    simulated.set_enabled(shape.is_ok());
-    let shape = shape?;
-
-    let collider = &mut simulation.colliders[body.collider_handle];
-    collider.set_shape(shape);
-    collider.set_translation_wrt_parent(vector(body.collider.offset * scale));
-    collider.set_friction(body.collider.friction);
-    collider.set_restitution(body.collider.bounciness);
-    collider.set_density(body.collider.density);
-    collider.set_sensor(body.collider.sensor);
-    // Nothing can push a kinematic body, so by default rapier does not check it
-    // against walls. Sensors should still notice it.
-    let mut pairs = rapier::ActiveCollisionTypes::default();
-    if body.collider.sensor {
-        pairs |= rapier::ActiveCollisionTypes::KINEMATIC_FIXED
-            | rapier::ActiveCollisionTypes::KINEMATIC_KINEMATIC;
+impl Part {
+    /// Explains why if the settings are unusable.
+    fn configure(&self, simulated: &mut rapier::Collider) -> Result<(), &'static str> {
+        let collider = &self.collider;
+        let shape = collider.shape.build(self.placement.scale, self.dynamic)?;
+        simulated.set_shape(shape);
+        let place = self.placement * Transform::from_translation(collider.offset);
+        simulated.set_position_wrt_parent(pose(&place));
+        simulated.set_friction(collider.friction);
+        simulated.set_restitution(collider.bounciness);
+        simulated.set_density(collider.density);
+        simulated.set_sensor(collider.sensor);
+        // Nothing can push a kinematic body, so by default rapier does not check it
+        // against walls. Sensors should still notice it.
+        let mut pairs = rapier::ActiveCollisionTypes::default();
+        if collider.sensor {
+            pairs |= rapier::ActiveCollisionTypes::KINEMATIC_FIXED
+                | rapier::ActiveCollisionTypes::KINEMATIC_KINEMATIC;
+        }
+        simulated.set_active_collision_types(pairs);
+        Ok(())
     }
-    collider.set_active_collision_types(pairs);
-
-    // The next step would do this too, but impulses need the mass before that.
-    simulation.bodies[body.handle].recompute_mass_properties_from_colliders(&simulation.colliders);
-    Ok(())
 }
 
 /// Collects what happens during a step.

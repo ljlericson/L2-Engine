@@ -1,9 +1,11 @@
-//! L2-Engine's main loop: window, input, timing, [`physics`], [scene files](scene),
-//! the [`Game`] trait, and the components the engine itself understands.
+//! L2-Engine's main loop: window, input, timing, [`physics`], [parents and
+//! children](hierarchy), [scene files](scene), the [`Game`] trait, and the components
+//! the engine itself understands.
 
 mod app;
 mod components;
 mod gui;
+pub mod hierarchy;
 mod input;
 mod library;
 mod model;

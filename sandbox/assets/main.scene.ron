@@ -9,6 +9,9 @@
         // The game sets how brightly this glows, to match the light of the lamps.
         "lamp": (base_color: (0, 0, 0)),
 
+        "wood": (base_color: (0.3, 0.15, 0.06), roughness: 0.6),
+        "metal": (base_color: (0.56, 0.57, 0.58), metallic: 1, roughness: 0.35),
+
         // From polished to matte.
         "plastic 1": (base_color: (0.7, 0.06, 0.04), metallic: 0, roughness: 0),
         "plastic 2": (base_color: (0.7, 0.06, 0.04), metallic: 0, roughness: 0.2),
@@ -33,6 +36,14 @@
     prefabs: {
         "block": (
             mesh: (shape: Cube(size: 1), material: "blocks"),
+            collider: (),
+        ),
+        "wood": (
+            mesh: (shape: Cube(size: 1), material: "wood"),
+            collider: (density: 600),
+        ),
+        "metal": (
+            mesh: (shape: Cube(size: 1), material: "metal"),
             collider: (),
         ),
         "crate": (
@@ -61,43 +72,54 @@
             lamp: (color: (20, 11, 4.5), radius: 0.1, hum: 0.5),
             sound_source: (sound: "sounds/hum.wav", radius: 0.4, range: 12),
         ),
-        // F throws one of these in turn. Their hum is quiet, but it can be followed
-        // with closed eyes.
+        // F throws one of the balls below in turn. Their hum is quiet, but it can be
+        // followed with closed eyes.
+        "ball": (
+            collider: (shape: Sphere(radius: 0.12), bounciness: 0.8),
+            rigid_body: (angular_damping: 0.5),
+            impact_sound: (sound: "sounds/hit_ball.wav", volume: 0.8, speed: 1.3),
+            sound_source: (sound: "sounds/hum.wav", volume: 0.3, speed: 2, radius: 0.4, range: 12),
+            lifetime: 30,
+        ),
         "red ball": (
+            prefab: "ball",
             mesh: (shape: Sphere(radius: 0.12), material: "red glow"),
             light: (color: (25, 3, 2), radius: 0.12),
-            collider: (shape: Sphere(radius: 0.12), bounciness: 0.8),
-            rigid_body: (angular_damping: 0.5),
-            impact_sound: (sound: "sounds/hit_ball.wav", volume: 0.8, speed: 1.3),
-            sound_source: (sound: "sounds/hum.wav", volume: 0.3, speed: 2, radius: 0.4, range: 12),
-            lifetime: 30,
         ),
         "green ball": (
+            prefab: "ball",
             mesh: (shape: Sphere(radius: 0.12), material: "green glow"),
             light: (color: (2, 20, 5), radius: 0.12),
-            collider: (shape: Sphere(radius: 0.12), bounciness: 0.8),
-            rigid_body: (angular_damping: 0.5),
-            impact_sound: (sound: "sounds/hit_ball.wav", volume: 0.8, speed: 1.3),
-            sound_source: (sound: "sounds/hum.wav", volume: 0.3, speed: 2, radius: 0.4, range: 12),
-            lifetime: 30,
         ),
         "blue ball": (
+            prefab: "ball",
             mesh: (shape: Sphere(radius: 0.12), material: "blue glow"),
             light: (color: (3, 7, 30), radius: 0.12),
-            collider: (shape: Sphere(radius: 0.12), bounciness: 0.8),
-            rigid_body: (angular_damping: 0.5),
-            impact_sound: (sound: "sounds/hit_ball.wav", volume: 0.8, speed: 1.3),
-            sound_source: (sound: "sounds/hum.wav", volume: 0.3, speed: 2, radius: 0.4, range: 12),
-            lifetime: 30,
         ),
         "violet ball": (
+            prefab: "ball",
             mesh: (shape: Sphere(radius: 0.12), material: "violet glow"),
             light: (color: (20, 4, 22), radius: 0.12),
-            collider: (shape: Sphere(radius: 0.12), bounciness: 0.8),
-            rigid_body: (angular_damping: 0.5),
-            impact_sound: (sound: "sounds/hit_ball.wav", volume: 0.8, speed: 1.3),
-            sound_source: (sound: "sounds/hum.wav", volume: 0.3, speed: 2, radius: 0.4, range: 12),
-            lifetime: 30,
+        ),
+        // One body made of five parts. Each has a shape of its own.
+        "table": (
+            rigid_body: (),
+            impact_sound: (sound: "sounds/hit_wood.wav", speed: 0.8),
+            children: [
+                (name: "top", prefab: "wood", transform: (translation: (0, 0.77, 0), scale: (1.4, 0.06, 0.8))),
+                (prefab: "wood", transform: (translation: (-0.64, 0.37, -0.34), scale: (0.07, 0.74, 0.07))),
+                (prefab: "wood", transform: (translation: (0.64, 0.37, -0.34), scale: (0.07, 0.74, 0.07))),
+                (prefab: "wood", transform: (translation: (-0.64, 0.37, 0.34), scale: (0.07, 0.74, 0.07))),
+                (prefab: "wood", transform: (translation: (0.64, 0.37, 0.34), scale: (0.07, 0.74, 0.07))),
+            ],
+        ),
+        // An arm of the carousel, with a lamp at its end.
+        "arm": (
+            children: [
+                (prefab: "metal", transform: (translation: (0.8, 2.4, 0), scale: (1.6, 0.06, 0.06))),
+                (prefab: "metal", transform: (translation: (1.57, 2.15, 0), scale: (0.03, 0.5, 0.03))),
+                (name: "lamp", prefab: "lamp", transform: (translation: (1.57, 1.8, 0))),
+            ],
         ),
     },
     entities: [
@@ -143,6 +165,23 @@
         (prefab: "sample", transform: (translation: (0.45, 0.35, 2.1)), mesh: (shape: Sphere(radius: 0.35), material: "gold 4")),
         (prefab: "sample", transform: (translation: (1.35, 0.35, 2.1)), mesh: (shape: Sphere(radius: 0.35), material: "gold 5")),
         (prefab: "sample", transform: (translation: (2.25, 0.35, 2.1)), mesh: (shape: Sphere(radius: 0.35), material: "gold 6")),
+
+        // Everything on the carousel turns with it, because it is in `children`.
+        (
+            name: "carousel",
+            transform: (translation: (5.9, 0, -4.5)),
+            rigid_body: (kind: Kinematic),
+            spin: (0, 0.6, 0),
+            children: [
+                (prefab: "metal", transform: (translation: (0, 1.25, 0), scale: (0.12, 2.5, 0.12))),
+                (prefab: "arm", transform: ()),
+                (prefab: "arm", transform: (rotation: (0, 120, 0))),
+                (prefab: "arm", transform: (rotation: (0, 240, 0))),
+            ],
+        ),
+
+        (prefab: "table", transform: (translation: (4.2, 0, 5.8), rotation: (0, 20, 0))),
+        (prefab: "crate", transform: (translation: (4.2, 0.95, 5.8), scale: 0.3)),
 
         // A pyramid to knock over.
         (prefab: "crate", transform: (translation: (6.125, 0.25, 1), scale: 0.5)),

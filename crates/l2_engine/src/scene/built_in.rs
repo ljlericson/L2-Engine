@@ -91,11 +91,17 @@ impl SceneComponent for Transform {
     }
 
     fn save(&self, _: &SaveContext) -> Option<TransformData> {
-        Some(TransformData {
-            translation: self.translation,
-            rotation: to_degrees(self.rotation),
-            scale: self.scale,
-        })
+        Some(TransformData::new(self))
+    }
+}
+
+impl TransformData {
+    pub(super) fn new(transform: &Transform) -> Self {
+        Self {
+            translation: transform.translation,
+            rotation: to_degrees(transform.rotation),
+            scale: transform.scale,
+        }
     }
 }
 

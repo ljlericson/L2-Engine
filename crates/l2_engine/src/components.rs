@@ -1,11 +1,17 @@
+use std::ops::Mul;
+
 use glam::{Mat4, Quat, Vec3};
-use l2_ecs::{Component, World};
+use l2_ecs::{Component, Entity, World};
 use l2_render::{MaterialHandle, MeshHandle, PointLight, Scene};
 use serde::{Deserialize, Serialize};
 
-use crate::Model;
+use crate::{
+    Model,
+    hierarchy::{Parent, combine, local_transform},
+};
 
-/// An entity's position, orientation and size in the world.
+/// An entity's position, orientation and size in the world, or relative to its
+/// [`Parent`] if it has one.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transform {
     pub translation: Vec3,
@@ -37,12 +43,43 @@ impl Transform {
         Mat4::from_scale_rotation_translation(self.scale, self.rotation, self.translation)
     }
 
+    /// The opposite of multiplying: finds the transform that a child of `parent` needs
+    /// to be at `self`. Where the parent has no size, the result is zero.
+    pub fn relative_to(&self, parent: &Self) -> Self {
+        let turn_back = parent.rotation.inverse();
+        let divide = |a: Vec3| {
+            let quotient = a / parent.scale;
+            Vec3::select(parent.scale.cmpeq(Vec3::ZERO), Vec3::ZERO, quotient)
+        };
+        Self {
+            translation: divide(turn_back * (self.translation - parent.translation)),
+            rotation: turn_back * self.rotation,
+            scale: divide(self.scale),
+        }
+    }
+
     /// Blends from `self` (at 0) to `other` (at 1).
     pub fn interpolate(&self, other: &Self, amount: f32) -> Self {
         Self {
             translation: self.translation.lerp(other.translation, amount),
             rotation: self.rotation.slerp(other.rotation, amount),
             scale: self.scale.lerp(other.scale, amount),
+        }
+    }
+}
+
+/// `parent * child` is the place of something whose transform is relative to `parent`.
+///
+/// Things are never skewed: if the parent is stretched, a child that is turned is
+/// stretched along its own axes.
+impl Mul for Transform {
+    type Output = Self;
+
+    fn mul(self, child: Self) -> Self {
+        Self {
+            translation: self.translation + self.rotation * (self.scale * child.translation),
+            rotation: self.rotation * child.rotation,
+            scale: self.scale * child.scale,
         }
     }
 }
@@ -90,27 +127,50 @@ pub(crate) fn store_previous_transforms(world: &World) {
 /// Adds every entity with a [`MeshRenderer`], [`ModelRenderer`] or [`Light`] to
 /// the scene.
 pub(crate) fn draw_entities(world: &World, alpha: f32, scene: &mut Scene) {
-    let matrix = |transform: &Transform, previous: Option<&PreviousTransform>| match previous {
-        Some(previous) => previous.0.interpolate(transform, alpha).matrix(),
-        None => transform.matrix(),
+    // The place between the latest two fixed updates.
+    let drawn = |entity, transform: &Transform, previous: Option<&PreviousTransform>, parent| {
+        let parent: Option<&Parent> = parent;
+        if parent.is_some() {
+            return combine(world, entity, &|entity| {
+                let transform = local_transform(world, entity);
+                match world.get::<PreviousTransform>(entity) {
+                    Some(previous) => previous.0.interpolate(&transform, alpha),
+                    None => transform,
+                }
+            });
+        }
+        Some(match previous {
+            Some(previous) => previous.0.interpolate(transform, alpha),
+            None => *transform,
+        })
     };
+    type Place<'a> = (
+        Entity,
+        &'a Transform,
+        Option<&'a PreviousTransform>,
+        Option<&'a Parent>,
+    );
 
-    let mut meshes = world.query::<(&MeshRenderer, &Transform, Option<&PreviousTransform>)>();
-    for (renderer, transform, previous) in meshes.iter() {
-        let matrix = matrix(transform, previous);
-        scene.draw(renderer.mesh, renderer.material, matrix);
-    }
-    let mut models = world.query::<(&ModelRenderer, &Transform, Option<&PreviousTransform>)>();
-    for (model, transform, previous) in models.iter() {
-        let matrix = matrix(transform, previous);
-        for part in model.0.parts().iter() {
-            scene.draw(part.mesh, part.material, matrix * part.transform);
+    let mut meshes = world.query::<(&MeshRenderer, Place)>();
+    for (renderer, (entity, transform, previous, parent)) in meshes.iter() {
+        if let Some(place) = drawn(entity, transform, previous, parent) {
+            scene.draw(renderer.mesh, renderer.material, place.matrix());
         }
     }
-    let mut lights = world.query::<(&Light, &Transform, Option<&PreviousTransform>)>();
-    for (light, transform, previous) in lights.iter() {
-        let position = matrix(transform, previous).w_axis.truncate();
-        scene.add_light(light.0, position);
+    let mut models = world.query::<(&ModelRenderer, Place)>();
+    for (model, (entity, transform, previous, parent)) in models.iter() {
+        if let Some(place) = drawn(entity, transform, previous, parent) {
+            let matrix = place.matrix();
+            for part in model.0.parts().iter() {
+                scene.draw(part.mesh, part.material, matrix * part.transform);
+            }
+        }
+    }
+    let mut lights = world.query::<(&Light, Place)>();
+    for (light, (entity, transform, previous, parent)) in lights.iter() {
+        if let Some(place) = drawn(entity, transform, previous, parent) {
+            scene.add_light(light.0, place.translation);
+        }
     }
 }
 
@@ -134,6 +194,32 @@ mod tests {
         draw_entities(&world, 0.25, &mut scene);
         assert_eq!(scene.lights.len(), 1);
         assert_eq!(scene.lights[0].position, Vec3::X * 0.5);
+    }
+
+    #[test]
+    fn children_are_drawn_where_their_parent_is_drawn() {
+        let mut world = World::new();
+        let car = world.spawn((
+            Transform::from_translation(Vec3::X * 2.0),
+            PreviousTransform::default(),
+        ));
+        let lamp = Transform::from_translation(Vec3::Y);
+        let lamp = world.spawn((Light::default(), lamp, Parent(car)));
+        // Without the parent, its transform means nothing.
+        let lost = world.spawn(());
+        world.spawn((Light::default(), Transform::default(), Parent(lost)));
+        world.despawn(lost).unwrap();
+
+        let mut scene = Scene::default();
+        draw_entities(&world, 0.25, &mut scene);
+        assert_eq!(scene.lights.len(), 1);
+        assert_eq!(scene.lights[0].position, Vec3::new(0.5, 1.0, 0.0));
+
+        let moved = PreviousTransform(Transform::from_translation(Vec3::Y * 3.0));
+        world.insert(lamp, moved).unwrap();
+        scene.lights.clear();
+        draw_entities(&world, 0.5, &mut scene);
+        assert_eq!(scene.lights[0].position, Vec3::new(1.0, 2.0, 0.0));
     }
 
     #[test]

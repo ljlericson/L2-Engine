@@ -12,7 +12,7 @@ use ron::{
 };
 use serde::{
     Deserialize, Deserializer, Serialize,
-    de::{DeserializeOwned, DeserializeSeed, MapAccess, Visitor},
+    de::{DeserializeSeed, MapAccess, Visitor},
 };
 
 #[derive(Deserialize)]
@@ -42,6 +42,13 @@ pub struct Named<T>(pub Vec<(String, T)>);
 /// The components of an entity by name: `(transform: (…), light: (…))`. Their values
 /// are parts of the file's text.
 pub struct Fields<'a>(pub Vec<(String, &'a str)>);
+
+impl<'a> Fields<'a> {
+    pub fn get(&self, name: &str) -> Option<&'a str> {
+        let (_, value) = self.0.iter().find(|(known, _)| known == name)?;
+        Some(value)
+    }
+}
 
 /// What is wrong with a file, and where.
 #[derive(Debug, PartialEq)]
@@ -94,7 +101,7 @@ pub fn parse(file: &str) -> Result<SceneFile<'_>, Problem> {
 }
 
 /// Reads a `part` of `file`, which must be a slice of it.
-pub fn parse_part<T: DeserializeOwned>(file: &str, part: &str) -> Result<T, Problem> {
+pub fn parse_part<'a, T: Deserialize<'a>>(file: &str, part: &'a str) -> Result<T, Problem> {
     options().from_str(part).map_err(|error| {
         let inner = Problem::from(error);
         let mut problem = Problem::new(file, part, inner.message);
@@ -197,8 +204,14 @@ impl Visitor<'_> for FieldName {
 #[derive(Default)]
 pub struct SceneText {
     pub materials: Vec<(String, String)>,
-    pub prefabs: Vec<(String, Vec<(String, String)>)>,
-    pub entities: Vec<Vec<(String, String)>>,
+    pub prefabs: Vec<(String, EntityText)>,
+    pub entities: Vec<EntityText>,
+}
+
+#[derive(Default)]
+pub struct EntityText {
+    pub components: Vec<(String, String)>,
+    pub children: Vec<EntityText>,
 }
 
 impl fmt::Display for SceneText {
@@ -210,27 +223,39 @@ impl fmt::Display for SceneText {
         }
         writeln!(f, "    }},")?;
         writeln!(f, "    prefabs: {{")?;
-        for (name, components) in &self.prefabs {
+        for (name, prefab) in &self.prefabs {
             write!(f, "        {}: ", quoted(name))?;
-            write_components(f, components)?;
+            prefab.write(f, 2)?;
         }
         writeln!(f, "    }},")?;
         writeln!(f, "    entities: [")?;
-        for components in &self.entities {
+        for entity in &self.entities {
             write!(f, "        ")?;
-            write_components(f, components)?;
+            entity.write(f, 2)?;
         }
         writeln!(f, "    ],")?;
         writeln!(f, ")")
     }
 }
 
-fn write_components(f: &mut fmt::Formatter<'_>, components: &[(String, String)]) -> fmt::Result {
-    writeln!(f, "(")?;
-    for (name, value) in components {
-        writeln!(f, "            {name}: {value},")?;
+impl EntityText {
+    /// The first line is already indented.
+    fn write(&self, f: &mut fmt::Formatter<'_>, level: usize) -> fmt::Result {
+        let indent = "    ".repeat(level);
+        writeln!(f, "(")?;
+        for (name, value) in &self.components {
+            writeln!(f, "{indent}    {name}: {value},")?;
+        }
+        if !self.children.is_empty() {
+            writeln!(f, "{indent}    children: [")?;
+            for child in &self.children {
+                write!(f, "{indent}        ")?;
+                child.write(f, level + 2)?;
+            }
+            writeln!(f, "{indent}    ],")?;
+        }
+        writeln!(f, "{indent}),")
     }
-    writeln!(f, "        ),")
 }
 
 pub fn quoted(text: &str) -> String {

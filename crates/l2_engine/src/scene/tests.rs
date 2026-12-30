@@ -7,7 +7,8 @@ use l2_render::{GpuContext, wgpu};
 
 use super::*;
 use crate::{
-    Light, MeshRenderer, ModelRenderer, SoundSource,
+    Light, MeshRenderer, ModelRenderer, PreviousTransform, SoundSource,
+    hierarchy::{children, detach},
     physics::{BodyKind, Collider, RigidBody, Shape, Velocity},
     test_util::TestDirectory,
 };
@@ -236,8 +237,16 @@ fn mistakes_are_explained_and_change_nothing() {
             "line 1, column 22: there is no prefab `tree`",
         ),
         (
-            "(prefabs: {\"a\": (), \"b\": (prefab: \"a\")})",
-            "line 1, column 35: a prefab cannot use another prefab",
+            "(entities: [(\n children: [\n  (), (children: [(health: -3)]),\n ],\n)])",
+            "line 3, column 29: health: Integer is out of bounds",
+        ),
+        (
+            "(entities: [(children: [(helth: 3)])])",
+            "line 1, column 33: unknown component `helth`",
+        ),
+        (
+            "(prefabs: {\"b\": (prefab: \"a\"), \"a\": ()})",
+            "line 1, column 26: there is no prefab `a`; prefabs can use those above them",
         ),
         (
             "(entities: [(mesh: (shape: Cube(size: 1), material: \"blue\"))])",
@@ -490,4 +499,237 @@ fn scenes_wait_for_missing_files() {
     test.reload_unchanged(id).unwrap();
     assert!(test.find("bell").is_some());
     assert!(test.scenes.affected(&changed).is_empty());
+}
+
+const CARS: &str = r#"(
+    prefabs: {
+        "wheel": (collider: (shape: Sphere(radius: 0.3)), health: 1),
+        "car": (
+            health: 10,
+            children: [
+                (prefab: "wheel", transform: (translation: (0, 0, 1))),
+                (name: "lamp", transform: (translation: (0, 1, 0)), children: [(name: "bulb", health: 2)]),
+            ],
+        ),
+        "truck": (prefab: "car", health: 20, children: [(name: "trailer", transform: ())]),
+    },
+    entities: [
+        (name: "car", prefab: "car", transform: (translation: (5, 0, 0))),
+        (
+            name: "truck",
+            prefab: "truck",
+            transform: (translation: (0, 0, 7)),
+            children: [
+                (name: "lamp", transform: (translation: (0, 2, 0))),
+                (name: "flag", transform: (translation: (0, 3, 0))),
+            ],
+        ),
+    ],
+)"#;
+
+impl Test {
+    /// The descendants of an entity, as names or `?`, with their heights in the world,
+    /// in alphabetical order.
+    fn tree(&self, entity: Entity) -> String {
+        let name = self.world.get::<Name>(entity);
+        let name = name.map_or("?".to_owned(), |name| name.0.clone());
+        let height = world_transform(&self.world, entity).unwrap().translation.y;
+        let children = children(&self.world, entity).into_iter();
+        let mut children: Vec<_> = children.map(|child| self.tree(child)).collect();
+        children.sort();
+        format!("{name} {height} [{}]", children.join(", "))
+    }
+
+    #[track_caller]
+    fn child(&self, parent: &str, name: &str) -> Entity {
+        let parent = self.find(parent).expect("no such parent");
+        let named = |entity: &Entity| {
+            let known = self.world.get::<Name>(*entity);
+            known.is_some_and(|known| known.0 == name)
+        };
+        let mut children = children(&self.world, parent).into_iter();
+        children.find(named).expect("no such child")
+    }
+
+    fn count(&self) -> usize {
+        self.world.query::<Entity>().iter().count()
+    }
+}
+
+#[test]
+fn entities_have_children() {
+    let mut test = Test::new("children");
+    let id = test.load(CARS).unwrap();
+    let [car, truck] = ["car", "truck"].map(|name| test.find(name).unwrap());
+    assert_eq!(test.tree(car), "car 0 [? 0 [], lamp 1 [bulb 1 []]]");
+    // The lamp was changed, the others were added.
+    let expected = "truck 0 [? 0 [], flag 3 [], lamp 2 [bulb 2 []], trailer 0 []]";
+    assert_eq!(test.tree(truck), expected);
+    assert_eq!(test.get::<Health>("truck"), Health(20));
+    let wheel = children(&test.world, truck)[0];
+    assert_eq!(test.world.get::<Health>(wheel).unwrap().0, 1);
+    let place = world_transform(&test.world, wheel).unwrap().translation;
+    assert_eq!(place, Vec3::new(0.0, 0.0, 8.0));
+
+    let bundle = Name("new".into());
+    let new = test.scenes.spawn_prefab(id, "car", bundle, &mut test.world);
+    assert_eq!(
+        test.tree(new.unwrap()),
+        "new 0 [? 0 [], lamp 1 [bulb 1 []]]"
+    );
+
+    test.scenes.unload(id, &mut test.world);
+    assert_eq!(test.count(), 0);
+}
+
+#[test]
+fn reloading_updates_children() {
+    let mut test = Test::new("reload_children");
+    let id = test.load(CARS).unwrap();
+    let [car, truck] = ["car", "truck"].map(|name| test.find(name).unwrap());
+    let lamps = ["car", "truck"].map(|name| test.child(name, "lamp"));
+    let trailer = test.child("truck", "trailer");
+    test.move_to("car", Vec3::Y * 10.0);
+    test.world
+        .get_mut::<Transform>(trailer)
+        .unwrap()
+        .translation
+        .y = 0.5;
+
+    // Only what comes from the changed line is different. The lamp of the truck has a
+    // place of its own.
+    let text = CARS
+        .replace("(translation: (0, 1, 0))", "(translation: (0, 4, 0))")
+        .replace("(name: \"flag\", transform: (translation: (0, 3, 0))),", "")
+        .replace("health: 2)]", "health: 2), (name: \"switch\")]");
+    test.reload(id, &text).unwrap();
+    let expected = "car 10 [? 10 [], lamp 14 [bulb 14 [], switch 14 []]]";
+    assert_eq!(test.tree(car), expected);
+    let expected = "truck 0 [? 0 [], lamp 2 [bulb 2 [], switch 2 []], trailer 0.5 []]";
+    assert_eq!(test.tree(truck), expected);
+    let now = ["car", "truck"].map(|name| test.child(name, "lamp"));
+    assert_eq!(now, lamps);
+
+    // Removing an entity removes everything below it.
+    let count = test.count();
+    let text = text.replace(
+        "(name: \"car\", prefab: \"car\", transform: (translation: (5, 0, 0))),",
+        "",
+    );
+    test.reload(id, &text).unwrap();
+    assert_eq!(test.count(), count - 5);
+    assert_eq!(test.find("car"), None);
+}
+
+#[test]
+fn reloading_respects_what_the_game_did_with_children() {
+    let mut test = Test::new("game_children");
+    let id = test.load(CARS).unwrap();
+    let car = test.find("car").unwrap();
+    let lamp = test.child("car", "lamp");
+    detach(&mut test.world, lamp);
+    let wheel = children(&test.world, car)[0];
+    test.world.despawn(wheel).unwrap();
+
+    let text = CARS.replace("health: 10", "health: 11");
+    test.reload(id, &text).unwrap();
+    assert_eq!(test.tree(car), "car 0 []");
+    assert!(test.world.contains(lamp));
+    // The wheel comes back when it is edited. The lamp stays detached.
+    test.reload(id, &text.replace("health: 1)", "health: 3)"))
+        .unwrap();
+    assert_eq!(test.tree(car), "car 0 [? 0 []]");
+    assert_eq!(test.tree(lamp), "lamp 1 [bulb 1 []]");
+}
+
+#[test]
+fn saved_children_can_be_loaded_again() {
+    let mut test = Test::new("save_children");
+    let id = test.load(CARS).unwrap();
+    let text = test.save(id, "unchanged.ron");
+    // Children that are like those of the prefab are not mentioned.
+    let entities = text.split_once("entities:").unwrap().1;
+    for (word, count) in [
+        ("prefab:", 2),
+        ("lamp", 1),
+        ("bulb", 0),
+        ("trailer", 0),
+        ("flag", 1),
+    ] {
+        assert_eq!(entities.matches(word).count(), count, "{word}\n{text}");
+    }
+
+    // A bulb deep inside is different, a truck has lost a wheel, a car was attached to it
+    // and another one is on something that is not part of the scene.
+    let bulb = children(&test.world, test.child("car", "lamp"))[0];
+    test.world.get_mut::<Health>(bulb).unwrap().0 = 77;
+    let truck = test.find("truck").unwrap();
+    let wheel = children(&test.world, truck)[0];
+    test.world.despawn(wheel).unwrap();
+    let ship = test
+        .world
+        .spawn(Transform::from_translation(Vec3::Y * 100.0));
+    for (name, parent) in [("towed", truck), ("cargo", ship)] {
+        let place = Transform::from_translation(Vec3::Y * 5.0);
+        let bundle = (Name(name.into()), Parent(parent), place);
+        let world = &mut test.world;
+        test.scenes.spawn_prefab(id, "car", bundle, world).unwrap();
+    }
+    let expected = [
+        "car 0 [? 0 [], lamp 1 [bulb 1 []]]",
+        "truck 0 [flag 3 [], lamp 2 [bulb 2 []], towed 5 [? 5 [], lamp 6 [bulb 6 []]], trailer 0 []]",
+        "cargo 105 [? 105 [], lamp 106 [bulb 106 []]]",
+    ];
+    let trees = |test: &Test| ["car", "truck", "cargo"].map(|n| test.tree(test.find(n).unwrap()));
+    assert_eq!(trees(&test), expected);
+
+    let text = test.save(id, "one.ron");
+    test.scenes.unload(id, &mut test.world);
+    assert_eq!(test.count(), 1);
+    let id = test.load_file("one.ron").unwrap();
+    assert_eq!(trees(&test), expected, "{text}");
+    let bulb = children(&test.world, test.child("car", "lamp"))[0];
+    assert_eq!(test.world.get::<Health>(bulb).unwrap().0, 77);
+    let car = text
+        .split_once("entities:")
+        .unwrap()
+        .1
+        .split_once("truck")
+        .unwrap()
+        .0;
+    assert!(
+        car.contains("prefab: \"car\"") && !car.contains("collider"),
+        "{text}"
+    );
+    assert_eq!(test.save(id, "two.ron"), text);
+}
+
+#[test]
+fn saving_over_the_file_keeps_track_of_children() {
+    let mut test = Test::new("save_over_children");
+    let id = test.load(CARS).unwrap();
+    let truck = test.find("truck").unwrap();
+    let wheel = children(&test.world, truck)[0];
+    test.world.despawn(wheel).unwrap();
+    let bundle = (Name("towed".into()), Parent(truck));
+    let world = &mut test.world;
+    test.scenes.spawn_prefab(id, "car", bundle, world).unwrap();
+    let flag = test.child("truck", "flag");
+
+    let text = test.save(id, "main.ron");
+    let entities = |test: &Test| test.world.query::<Entity>().iter().collect::<Vec<_>>();
+    let before = entities(&test);
+    test.reload_unchanged(id).unwrap();
+    assert_eq!(entities(&test), before);
+    test.reload(id, &text.replace("(0.0, 3.0, 0.0)", "(0.0, 9.0, 0.0)"))
+        .unwrap();
+    assert_eq!(entities(&test), before);
+    assert_eq!(
+        test.world.get::<Transform>(flag).unwrap().translation.y,
+        9.0
+    );
+    assert_eq!(
+        test.save(id, "main.ron"),
+        text.replace("(0.0, 3.0, 0.0)", "(0.0, 9.0, 0.0)")
+    );
 }

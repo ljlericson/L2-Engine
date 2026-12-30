@@ -21,6 +21,16 @@
 //!         (prefab: "crate", transform: (translation: (2, 0.5, 0), rotation: (0, 45, 0))),
 //!         // An entity's own components replace those of the prefab.
 //!         (prefab: "crate", transform: (translation: (4, 1, 0), scale: 2), rigid_body: (kind: Kinematic)),
+//!         (
+//!             name: "cart",
+//!             transform: (translation: (0, 1, 5)),
+//!             rigid_body: (),
+//!             // These are relative to the cart and move along with it.
+//!             children: [
+//!                 (mesh: (shape: Cube(size: 1), material: "wood"), collider: ()),
+//!                 (transform: (translation: (0, 0.8, 0)), light: (color: (20, 11, 5))),
+//!             ],
+//!         ),
 //!     ],
 //! )
 //! ```
@@ -32,6 +42,16 @@
 //! number, and models and sounds are paths that start at the directory of the scene
 //! file. Games add their own with
 //! [`Engine::register_component`](crate::Engine::register_component).
+//!
+//! # Children
+//!
+//! The entities in `children` have the outer one as their
+//! [`Parent`]. They can have children themselves.
+//!
+//! Prefabs can have children too, and a prefab can use those above it, for itself or for
+//! its children. An entity with such a prefab gets all of the prefab's children and can
+//! add more. A child with the same `name` as one of the prefab's children is not a new
+//! one, but changes that child: `(prefab: "car", children: [(name: "door", transform: (…))])`.
 //!
 //! # Reloading
 //!
@@ -64,11 +84,13 @@ pub use built_in::MeshShape;
 pub use component::{LoadContext, SaveContext, SceneComponent};
 
 use crate::{
-    PreviousTransform, Transform,
+    Transform,
+    hierarchy::{Parent, forget_movement, world_transform},
     library::{Library, absolute, read_file},
 };
+use built_in::TransformData;
 use component::{ComponentType, Insert, relative_path};
-use format::{Fields, Problem, SceneText};
+use format::{EntityText, Fields, Problem, SceneText};
 
 /// Refers to a scene loaded with [`Engine::load_scene`](crate::Engine::load_scene).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -94,12 +116,16 @@ pub struct SaveError {
 struct Origin {
     scene: SceneId,
     prefab: Option<String>,
+    /// The position among the children of the entity it was made for.
+    index: Option<usize>,
 }
 
 impl Component for Origin {}
 
 /// This refers to a prefab, not to a component.
 const PREFAB: &str = "prefab";
+/// These are not a component either.
+const CHILDREN: &str = "children";
 
 /// All loaded scenes.
 pub(crate) struct Scenes {
@@ -112,7 +138,7 @@ struct LoadedScene {
     path: PathBuf,
     contents: Contents,
     /// The entities of `contents.entities`. The game may have despawned some.
-    entities: Vec<Entity>,
+    entities: Vec<Tree>,
     /// The latest version of the file could not be used.
     outdated: bool,
 }
@@ -123,14 +149,24 @@ struct Contents {
     /// With paths as textures.
     materials: BTreeMap<String, Material<String>>,
     handles: BTreeMap<String, MaterialHandle>,
-    prefabs: BTreeMap<String, Components>,
+    /// Each one only uses those before it.
+    prefabs: Vec<(String, EntityData)>,
     entities: Vec<EntityData>,
 }
 
+#[derive(Clone, Default)]
 struct EntityData {
     prefab: Option<String>,
     /// Includes those of the prefab.
     components: Components,
+    /// Starts with those of the prefab.
+    children: Vec<EntityData>,
+}
+
+/// What was spawned for an [`EntityData`].
+struct Tree {
+    entity: Entity,
+    children: Vec<Tree>,
 }
 
 type Components = BTreeMap<String, Value>;
@@ -161,7 +197,8 @@ impl Default for Scenes {
 
 impl Scenes {
     pub fn register<T: SceneComponent>(&mut self, name: &str) {
-        let taken = name == PREFAB || self.types.iter().any(|known| known.name == name);
+        let reserved = [PREFAB, CHILDREN].contains(&name);
+        let taken = reserved || self.types.iter().any(|known| known.name == name);
         assert!(!taken, "there already is a component called `{name}`");
         self.types.push(ComponentType::new::<T>(name));
     }
@@ -181,7 +218,7 @@ impl Scenes {
         let id = SceneId(self.count);
         self.count += 1;
         let entities = contents.entities.iter();
-        let entities = entities.map(|data| spawn(id, data, world)).collect();
+        let entities = entities.map(|data| spawn(id, data, None, world)).collect();
         let scene = LoadedScene {
             path,
             contents,
@@ -225,58 +262,95 @@ impl Scenes {
         scene.outdated = result.is_err();
         let result = result.map(|(contents, updates)| {
             apply_materials(updates, resources.renderer);
-            self.update_entities(id, &mut scene, &contents, world);
+            let trees = std::mem::take(&mut scene.entities);
+            let (old, new) = (&scene.contents.entities, &contents.entities);
+            scene.entities = self.update_siblings(id, trees, old, new, None, world);
             scene.contents = contents;
         });
         self.loaded.insert(id, scene);
         result
     }
 
-    fn update_entities(
+    /// Updates the entities of a scene, or the children of one entity.
+    fn update_siblings(
         &self,
         id: SceneId,
-        scene: &mut LoadedScene,
-        new: &Contents,
+        trees: Vec<Tree>,
+        old: &[EntityData],
+        new: &[EntityData],
+        parent: Option<Entity>,
         world: &mut World,
-    ) {
-        let old = &scene.contents.entities;
-        let matches = match_entities(old, &new.entities);
-        for (i, entity) in scene.entities.iter().enumerate() {
-            if !matches.contains(&Some(i)) {
-                let _ = world.despawn(*entity);
+    ) -> Vec<Tree> {
+        let matches = match_entities(old, new);
+        let mut trees: Vec<_> = trees.into_iter().map(Some).collect();
+        for (i, tree) in trees.iter().enumerate() {
+            if let Some(tree) = tree
+                && !matches.contains(&Some(i))
+            {
+                despawn(tree, world);
             }
         }
-        let entities = new.entities.iter().zip(matches).map(|(data, old_index)| {
-            let Some(i) = old_index else {
-                return spawn(id, data, world);
-            };
-            let entity = scene.entities[i];
-            if world.contains(entity) {
-                self.update_entity(entity, &old[i], data, world);
-                let prefab = data.prefab.clone();
-                let _ = world.insert(entity, Origin { scene: id, prefab });
-                entity
-            } else if same_components(&old[i].components, &data.components) {
-                // The game had a reason to remove it.
-                entity
-            } else {
-                spawn(id, data, world)
-            }
-        });
-        scene.entities = entities.collect();
+        let mut updated = Vec::new();
+        for (index, (data, old_index)) in new.iter().zip(matches).enumerate() {
+            let place = parent.map(|parent| (parent, index));
+            let known = old_index.and_then(|i| Some((trees[i].take()?, &old[i])));
+            updated.push(match known {
+                Some((tree, old)) => self.update_entity(id, tree, old, data, place, world),
+                None => spawn(id, data, place, world),
+            });
+        }
+        updated
     }
 
-    fn update_entity(&self, entity: Entity, old: &EntityData, new: &EntityData, world: &mut World) {
+    fn update_entity(
+        &self,
+        id: SceneId,
+        tree: Tree,
+        old: &EntityData,
+        new: &EntityData,
+        place: Option<(Entity, usize)>,
+        world: &mut World,
+    ) -> Tree {
+        let entity = tree.entity;
+        if !world.contains(entity) {
+            if same_entity(old, new) {
+                // The game had a reason to remove it.
+                return tree;
+            }
+            despawn(&tree, world);
+            return spawn(id, new, place, world);
+        }
+        self.update_components(entity, &old.components, &new.components, world);
+        let origin = Origin {
+            scene: id,
+            prefab: new.prefab.clone(),
+            index: place.map(|(_, index)| index),
+        };
+        let _ = world.insert(entity, origin);
+        let (old, new) = (&old.children, &new.children);
+        Tree {
+            entity,
+            children: self.update_siblings(id, tree.children, old, new, Some(entity), world),
+        }
+    }
+
+    fn update_components(
+        &self,
+        entity: Entity,
+        old: &Components,
+        new: &Components,
+        world: &mut World,
+    ) {
         let transform = |world: &World| world.get::<Transform>(entity).map(|t| *t);
         let before = transform(world);
-        for (name, value) in &new.components {
-            let known = old.components.get(name);
+        for (name, value) in new {
+            let known = old.get(name);
             if known.is_none_or(|known| known.text != value.text) {
                 (value.insert)(world, entity);
             }
         }
-        for name in old.components.keys() {
-            if !new.components.contains_key(name)
+        for name in old.keys() {
+            if !new.contains_key(name)
                 && let Some(component) = self.types.iter().find(|known| known.name == *name)
             {
                 (component.remove)(world, entity);
@@ -286,9 +360,8 @@ impl Scenes {
         let after = transform(world);
         if after != before
             && let Some(after) = after
-            && let Some(mut previous) = world.get_mut::<PreviousTransform>(entity)
         {
-            previous.0 = after;
+            forget_movement(world, entity, after);
         }
     }
 
@@ -301,11 +374,15 @@ impl Scenes {
         bundle: impl Bundle,
         world: &mut World,
     ) -> Option<Entity> {
-        let components = self.loaded.get(&id)?.contents.prefabs.get(name)?;
-        let prefab = Some(name.to_owned());
-        let entity = world.spawn(Origin { scene: id, prefab });
-        insert_all(components, entity, world);
-        let _ = world.insert(entity, bundle);
+        let contents = &self.loaded.get(&id)?.contents;
+        let prefab = find_prefab(&contents.prefabs, name)?;
+        let Tree { entity, .. } = spawn(id, prefab, None, world);
+        let origin = Origin {
+            scene: id,
+            prefab: Some(name.to_owned()),
+            index: None,
+        };
+        let _ = world.insert(entity, (origin, bundle));
         Some(entity)
     }
 
@@ -357,59 +434,25 @@ impl Scenes {
             directory,
             materials: &contents.handles,
         };
-        let read_entities = || {
-            for (name, fields) in parsed.prefabs.0 {
-                let nested = fields.0.iter().find(|(name, _)| name == PREFAB);
-                if let Some((_, part)) = nested {
-                    let message = "a prefab cannot use another prefab".to_owned();
-                    return Err(Problem::new(&file, part, message));
-                }
-                let mut components = Components::new();
-                self.read_components(&file, &fields, &mut components, &mut context)?;
-                contents.prefabs.insert(name, components);
-            }
-            for fields in parsed.entities {
-                let mut components = Components::new();
-                let mut prefab = None;
-                if let Some((_, part)) = fields.0.iter().find(|(name, _)| name == PREFAB) {
-                    let name: String = format::parse_part(&file, part)?;
-                    let Some(shared) = contents.prefabs.get(&name) else {
-                        let message = format!("there is no prefab `{name}`");
-                        return Err(Problem::new(&file, part, message));
-                    };
-                    components.clone_from(shared);
-                    prefab = Some(name);
-                }
-                self.read_components(&file, &fields, &mut components, &mut context)?;
-                contents.entities.push(EntityData { prefab, components });
-            }
-            Ok(())
+        let mut reader = Reader {
+            types: &self.types,
+            file: &file,
+            prefabs: Vec::new(),
+            hint: "; prefabs can use those above them",
         };
-        read_entities().map_err(|problem| error(problem.to_string()))?;
-        Ok((contents, updates))
-    }
-
-    fn read_components(
-        &self,
-        file: &str,
-        fields: &Fields,
-        components: &mut Components,
-        context: &mut LoadContext,
-    ) -> Result<(), Problem> {
-        for (name, part) in fields.0.iter().filter(|(name, _)| name != PREFAB) {
-            let Some(component) = self.types.iter().find(|known| known.name == *name) else {
-                let known: Vec<_> = self.types.iter().map(|known| &*known.name).collect();
-                let known = known.join(", ");
-                let message = format!("unknown component `{name}`; there are {known}");
-                return Err(Problem::new(file, part, message));
-            };
-            let (text, insert) = (component.load)(file, part, context).map_err(|problem| {
-                let message = format!("{name}: {}", problem.message);
-                Problem { message, ..problem }
-            })?;
-            components.insert(name.clone(), Value { text, insert });
+        for (name, fields) in parsed.prefabs.0 {
+            let prefab = reader.read_entity(&fields, EntityData::default(), &mut context);
+            let prefab = prefab.map_err(|problem| error(problem.to_string()))?;
+            reader.prefabs.push((name, prefab));
         }
-        Ok(())
+        reader.hint = "";
+        for fields in parsed.entities {
+            let entity = reader.read_entity(&fields, EntityData::default(), &mut context);
+            let entity = entity.map_err(|problem| error(problem.to_string()))?;
+            contents.entities.push(entity);
+        }
+        contents.prefabs = reader.prefabs;
+        Ok((contents, updates))
     }
 
     /// Writes the current state of a scene's entities to a file.
@@ -434,7 +477,7 @@ impl Scenes {
             let directory = std::path::absolute(directory.join("."))?;
             fs::create_dir_all(&directory)?;
             let directory = directory.canonicalize()?;
-            let (text, entities) = self.describe(id, &scene, &directory, world, resources.library);
+            let (text, described) = self.describe(id, &scene, &directory, world, resources.library);
             // Write another file first, so that a crash cannot leave half of one.
             let mut temporary = path.as_os_str().to_owned();
             temporary.push(".new");
@@ -446,7 +489,7 @@ impl Scenes {
                 resources.library.watcher.ignore_change(&scene.path);
                 let read = self.read(&scene.path, &scene.contents, &mut resources);
                 scene.contents = read.map_err(std::io::Error::other)?.0;
-                scene.entities = entities;
+                scene.entities = described.iter().map(Described::tree).collect();
             }
             Ok(())
         };
@@ -463,7 +506,7 @@ impl Scenes {
         directory: &Path,
         world: &World,
         library: &Library,
-    ) -> (SceneText, Vec<Entity>) {
+    ) -> (SceneText, Vec<Described>) {
         let Contents {
             materials,
             handles,
@@ -488,51 +531,202 @@ impl Scenes {
             directory,
             materials: handles,
         };
-        for (name, components) in prefabs {
+        let mut described_prefabs = Vec::new();
+        for (name, prefab) in prefabs {
+            // Paths can be different in the new file.
             let mut world = World::new();
-            let entity = world.spawn(());
-            insert_all(components, entity, &mut world);
-            let components = self.describe_components(entity, &world, &context);
-            text.prefabs.push((name.clone(), components));
+            let Tree { entity, .. } = spawn(id, prefab, None, &mut world);
+            let describer = Describer::new(&self.types, id, &world, &context);
+            let prefab = describer.describe(entity);
+            text.prefabs
+                .push((name.clone(), prefab.to_text(&described_prefabs)));
+            described_prefabs.push((name.clone(), prefab));
         }
 
+        let describer = Describer::new(&self.types, id, world, &context);
         // Keep the order of the file. Entities that the game added follow after it.
-        let mut entities = members(id, world);
-        let order: BTreeMap<_, _> = scene.entities.iter().zip(0..).collect();
+        let mut entities = describer.roots();
+        let order: BTreeMap<_, _> = scene.entities.iter().map(|t| t.entity).zip(0..).collect();
         entities.sort_by_key(|entity| (order.get(entity).copied().unwrap_or(usize::MAX), *entity));
-        for entity in &entities {
-            let mut components = self.describe_components(*entity, world, &context);
-            let prefab = world.get::<Origin>(*entity).and_then(|o| o.prefab.clone());
-            let prefab = text
-                .prefabs
-                .iter()
-                .find(|(name, _)| Some(name) == prefab.as_ref());
-            // A file cannot say that a component of the prefab is missing.
-            if let Some((name, shared)) = prefab
-                && shared
-                    .iter()
-                    .all(|(name, _)| components.iter().any(|(known, _)| known == name))
-            {
-                components.retain(|component| !shared.contains(component));
-                // Right after the entity's name.
-                let position = usize::from(components.first().is_some_and(|(n, _)| n == "name"));
-                components.insert(position, (PREFAB.to_owned(), format::quoted(name)));
-            }
-            text.entities.push(components);
-        }
+        let entities = entities
+            .into_iter()
+            .map(|entity| describer.describe(entity));
+        let entities: Vec<_> = entities.collect();
+        let texts = entities.iter().map(|e| e.to_text(&described_prefabs));
+        text.entities = texts.collect();
         (text, entities)
     }
+}
 
-    fn describe_components(
+/// Reads the entities of a file.
+struct Reader<'a> {
+    types: &'a [ComponentType],
+    file: &'a str,
+    /// Those read so far.
+    prefabs: Vec<(String, EntityData)>,
+    /// Added to the message about a missing prefab.
+    hint: &'static str,
+}
+
+impl Reader<'_> {
+    /// `data` contains what the entity has already.
+    fn read_entity(
         &self,
-        entity: Entity,
-        world: &World,
-        context: &SaveContext,
-    ) -> Vec<(String, String)> {
+        fields: &Fields,
+        mut data: EntityData,
+        context: &mut LoadContext,
+    ) -> Result<EntityData, Problem> {
+        if let Some(part) = fields.get(PREFAB) {
+            let name: String = format::parse_part(self.file, part)?;
+            let Some(prefab) = find_prefab(&self.prefabs, &name) else {
+                let message = format!("there is no prefab `{name}`{}", self.hint);
+                return Err(Problem::new(self.file, part, message));
+            };
+            data.clone_from(prefab);
+            data.prefab = Some(name);
+        }
+        for (name, part) in &fields.0 {
+            if ![PREFAB, CHILDREN].contains(&name.as_str()) {
+                let value = self.read_component(name, part, context)?;
+                data.components.insert(name.clone(), value);
+            }
+        }
+        if let Some(part) = fields.get(CHILDREN) {
+            let inherited = data.children.len();
+            for fields in format::parse_part::<Vec<Fields>>(self.file, part)? {
+                // The name of a child of the prefab refers to that one.
+                let known = match fields.get("name") {
+                    Some(name) => {
+                        let name = self.read_component("name", name, context)?;
+                        let mut children = data.children[..inherited].iter();
+                        children.position(|child| child.name() == Some(&name.text))
+                    }
+                    None => None,
+                };
+                let start = known.map(|i| data.children[i].clone());
+                let child = self.read_entity(&fields, start.unwrap_or_default(), context)?;
+                match known {
+                    Some(i) => data.children[i] = child,
+                    None => data.children.push(child),
+                }
+            }
+        }
+        Ok(data)
+    }
+
+    fn read_component(
+        &self,
+        name: &str,
+        part: &str,
+        context: &mut LoadContext,
+    ) -> Result<Value, Problem> {
+        let Some(component) = self.types.iter().find(|known| known.name == *name) else {
+            let known: Vec<_> = self.types.iter().map(|known| &*known.name).collect();
+            let known = known.join(", ");
+            let message = format!("unknown component `{name}`; there are {known}");
+            return Err(Problem::new(self.file, part, message));
+        };
+        let (text, insert) = (component.load)(self.file, part, context).map_err(|problem| {
+            let message = format!("{name}: {}", problem.message);
+            Problem { message, ..problem }
+        })?;
+        Ok(Value { text, insert })
+    }
+}
+
+fn find_prefab<'a, T>(prefabs: &'a [(String, T)], name: &str) -> Option<&'a T> {
+    let (_, prefab) = prefabs.iter().find(|(known, _)| known == name)?;
+    Some(prefab)
+}
+
+/// Converts the entities of a scene to text.
+struct Describer<'a> {
+    types: &'a [ComponentType],
+    world: &'a World,
+    context: &'a SaveContext<'a>,
+    /// All entities of the scene, each with its children that belong to the scene too.
+    children: BTreeMap<Entity, Vec<Entity>>,
+}
+
+/// The current state of an entity.
+struct Described {
+    entity: Entity,
+    prefab: Option<String>,
+    index: Option<usize>,
+    /// By name, in the order of the component types.
+    components: Vec<(String, String)>,
+    /// Those that came from a file are in their original order. Others follow.
+    children: Vec<Described>,
+}
+
+impl<'a> Describer<'a> {
+    fn new(
+        types: &'a [ComponentType],
+        id: SceneId,
+        world: &'a World,
+        context: &'a SaveContext<'a>,
+    ) -> Self {
+        let members = members(id, world);
+        let mut children: BTreeMap<_, _> = members.iter().map(|e| (*e, Vec::new())).collect();
+        for entity in members {
+            if let Some(parent) = world.get::<Parent>(entity)
+                && let Some(siblings) = children.get_mut(&parent.0)
+            {
+                siblings.push(entity);
+            }
+        }
+        Self {
+            types,
+            world,
+            context,
+            children,
+        }
+    }
+
+    fn roots(&self) -> Vec<Entity> {
+        let is_root = |entity: &&Entity| {
+            let parent = self.world.get::<Parent>(**entity);
+            parent.is_none_or(|parent| !self.children.contains_key(&parent.0))
+        };
+        self.children.keys().filter(is_root).copied().collect()
+    }
+
+    fn describe(&self, entity: Entity) -> Described {
+        let origin = self.world.get::<Origin>(entity);
+        let siblings = self.children.get(&entity).into_iter().flatten();
+        let mut children: Vec<_> = siblings.map(|child| self.describe(*child)).collect();
+        children.sort_by_key(|child| (child.index.unwrap_or(usize::MAX), child.entity));
+        // The game may have brought together children of different entities.
+        for i in 1..children.len() {
+            let (before, rest) = children.split_at_mut(i);
+            if before.iter().any(|child| child.index == rest[0].index) {
+                rest[0].index = None;
+            }
+        }
+        children.sort_by_key(|child| (child.index.unwrap_or(usize::MAX), child.entity));
+        Described {
+            entity,
+            prefab: origin.as_ref().and_then(|origin| origin.prefab.clone()),
+            index: origin.as_ref().and_then(|origin| origin.index),
+            components: self.describe_components(entity),
+            children,
+        }
+    }
+
+    fn describe_components(&self, entity: Entity) -> Vec<(String, String)> {
+        // Its parent is not in the file, so its place must be relative to the world.
+        let parent = self.world.get::<Parent>(entity);
+        let alone = parent.is_some_and(|parent| !self.children.contains_key(&parent.0));
         let mut components = Vec::new();
-        for component in &self.types {
+        for component in self.types {
             let name = &component.name;
-            match (component.save)(world, entity, context) {
+            let text = (component.save)(self.world, entity, self.context);
+            match text {
+                Some(Some(_)) if alone && name == "transform" => {
+                    let place = world_transform(self.world, entity);
+                    let place = TransformData::new(&place.unwrap_or_default());
+                    components.extend(format::to_text(&place).ok().map(|t| (name.clone(), t)));
+                }
                 Some(Some(text)) => components.push((name.clone(), text)),
                 Some(None) => log::warn!(
                     "`{name}` of {entity:?} is not saved, because it was not loaded from a file"
@@ -541,6 +735,86 @@ impl Scenes {
             }
         }
         components
+    }
+}
+
+impl Described {
+    fn name(&self) -> Option<&str> {
+        let (_, name) = self.components.iter().find(|(name, _)| name == "name")?;
+        Some(name)
+    }
+
+    fn tree(&self) -> Tree {
+        Tree {
+            entity: self.entity,
+            children: self.children.iter().map(Self::tree).collect(),
+        }
+    }
+
+    /// Mentions only what is different from the entity's prefab, if possible.
+    fn to_text(&self, prefabs: &[(String, Self)]) -> EntityText {
+        if let Some(name) = &self.prefab
+            && let Some(prefab) = find_prefab(prefabs, name)
+            && let Some(mut text) = self.difference(prefab, prefabs)
+        {
+            // Right after the entity's name.
+            let named = text.components.first().is_some_and(|(n, _)| n == "name");
+            let prefab = (PREFAB.to_owned(), format::quoted(name));
+            text.components.insert(usize::from(named), prefab);
+            return text;
+        }
+        EntityText {
+            components: self.components.clone(),
+            children: self.children.iter().map(|c| c.to_text(prefabs)).collect(),
+        }
+    }
+
+    /// What to write if `base` is already there. `None` if a file cannot say it.
+    fn difference(&self, base: &Self, prefabs: &[(String, Self)]) -> Option<EntityText> {
+        let has = |(name, _): &(String, String)| self.components.iter().any(|(n, _)| n == name);
+        if !base.components.iter().all(has) {
+            return None;
+        }
+        let new = self.components.iter();
+        let mut text = EntityText {
+            components: new
+                .filter(|c| !base.components.contains(c))
+                .cloned()
+                .collect(),
+            children: Vec::new(),
+        };
+
+        let (inherited, added) = self.children.split_at_checked(base.children.len())?;
+        for (index, (child, base_child)) in inherited.iter().zip(&base.children).enumerate() {
+            if child.index != Some(index) {
+                return None;
+            }
+            let mut difference = child.difference(base_child, prefabs)?;
+            if difference.components.is_empty() && difference.children.is_empty() {
+                continue;
+            }
+            // Only a name can tell which child this is about.
+            let name = child.name()?;
+            let same_name = base.children.iter().filter(|c| c.name() == Some(name));
+            if base_child.name() != Some(name) || same_name.count() > 1 {
+                return None;
+            }
+            let name = ("name".to_owned(), name.to_owned());
+            difference.components.insert(0, name);
+            text.children.push(difference);
+        }
+        for child in added {
+            let ambiguous = child.name().is_some()
+                && base
+                    .children
+                    .iter()
+                    .any(|known| known.name() == child.name());
+            if ambiguous {
+                return None;
+            }
+            text.children.push(child.to_text(prefabs));
+        }
+        Some(text)
     }
 }
 
@@ -558,35 +832,66 @@ fn members(id: SceneId, world: &World) -> Vec<Entity> {
     members.map(|(entity, _)| entity).collect()
 }
 
-fn spawn(id: SceneId, data: &EntityData, world: &mut World) -> Entity {
-    let prefab = data.prefab.clone();
-    let entity = world.spawn(Origin { scene: id, prefab });
-    insert_all(&data.components, entity, world);
-    entity
-}
-
-fn insert_all(components: &Components, entity: Entity, world: &mut World) {
-    for value in components.values() {
+/// Spawns an entity and its children. `place` is its parent, and its position among the
+/// children of that.
+fn spawn(
+    id: SceneId,
+    data: &EntityData,
+    place: Option<(Entity, usize)>,
+    world: &mut World,
+) -> Tree {
+    let entity = world.spawn(Origin {
+        scene: id,
+        prefab: data.prefab.clone(),
+        index: place.map(|(_, index)| index),
+    });
+    if let Some((parent, _)) = place {
+        let _ = world.insert(entity, Parent(parent));
+    }
+    for value in data.components.values() {
         (value.insert)(world, entity);
+    }
+    let children = data.children.iter().enumerate();
+    let children = children.map(|(i, child)| spawn(id, child, Some((entity, i)), world));
+    Tree {
+        entity,
+        children: children.collect(),
     }
 }
 
-fn same_components(a: &Components, b: &Components) -> bool {
-    a.len() == b.len() && similarity(a, b) == a.len()
+fn despawn(tree: &Tree, world: &mut World) {
+    let _ = world.despawn(tree.entity);
+    for child in &tree.children {
+        despawn(child, world);
+    }
 }
 
-/// The number of equal components.
-fn similarity(a: &Components, b: &Components) -> usize {
+impl EntityData {
+    /// As text.
+    fn name(&self) -> Option<&str> {
+        Some(&self.components.get("name")?.text)
+    }
+}
+
+fn same_entity(a: &EntityData, b: &EntityData) -> bool {
+    a.components.len() == b.components.len()
+        && a.children.len() == b.children.len()
+        && similarity(a, b) == a.components.len() + a.children.len()
+}
+
+/// The number of equal components and children.
+fn similarity(a: &EntityData, b: &EntityData) -> usize {
     let same = |(name, value): &(&String, &Value)| {
-        let other = b.get(*name);
+        let other = b.components.get(*name);
         other.is_some_and(|other| other.text == value.text)
     };
-    a.iter().filter(same).count()
+    let children = a.children.iter().zip(&b.children);
+    let same_children = children.filter(|(a, b)| same_entity(a, b));
+    a.components.iter().filter(same).count() + same_children.count()
 }
 
 /// Finds the old version of every new entity.
 fn match_entities(old: &[EntityData], new: &[EntityData]) -> Vec<Option<usize>> {
-    let name = |data: &EntityData| Some(data.components.get("name")?.text.clone());
     let mut matches = vec![None; new.len()];
     // The unused old entities.
     let mut rest: Vec<usize> = (0..old.len()).collect();
@@ -599,15 +904,15 @@ fn match_entities(old: &[EntityData], new: &[EntityData]) -> Vec<Option<usize>> 
             }
         }
     };
-    let old_names: Vec<_> = old.iter().map(name).collect();
-    let new_names: Vec<_> = new.iter().map(name).collect();
+    let old_names: Vec<_> = old.iter().map(EntityData::name).collect();
+    let new_names: Vec<_> = new.iter().map(EntityData::name).collect();
     find(&mut matches, &|o, n| {
         old_names[o].is_some() && old_names[o] == new_names[n]
     });
     // Those that did not change must not be mistaken for others.
     let unnamed = |o: usize, n: usize| old_names[o].is_none() && new_names[n].is_none();
     find(&mut matches, &|o, n| {
-        unnamed(o, n) && same_components(&old[o].components, &new[n].components)
+        unnamed(o, n) && same_entity(&old[o], &new[n])
     });
 
     for (n, found) in matches.iter_mut().enumerate() {
@@ -616,7 +921,7 @@ fn match_entities(old: &[EntityData], new: &[EntityData]) -> Vec<Option<usize>> 
         }
         let candidates = rest.iter().enumerate().filter(|(_, o)| unnamed(**o, n));
         let scored = candidates.map(|(position, o)| {
-            let score = similarity(&old[*o].components, &new[n].components);
+            let score = similarity(&old[*o], &new[n]);
             (score, std::cmp::Reverse(position))
         });
         if let Some((1.., std::cmp::Reverse(position))) = scored.max() {

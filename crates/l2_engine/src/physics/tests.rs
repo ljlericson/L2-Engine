@@ -148,7 +148,7 @@ fn despawned_entities_leave_nothing_behind() {
     // Losing the collider counts too.
     sim.world.remove::<Collider>(floor);
     sim.step();
-    assert!(sim.physics.bodies.is_empty());
+    assert!(sim.physics.bodies.is_empty() && sim.physics.parts.is_empty());
     assert!(sim.physics.entities.is_empty());
     assert_eq!(sim.physics.simulation.bodies.len(), 0);
     assert_eq!(sim.physics.simulation.colliders.len(), 0);
@@ -520,4 +520,171 @@ fn colliders_follow_when_their_geometry_is_replaced() {
     geometry.replace(&outline(2.0));
     simulation.run(2.0);
     assert_near(simulation.position(entity).y, 1.0, 0.02);
+}
+
+/// A top of 2 m by 1 m on legs that are 0.9 m high.
+fn spawn_table(sim: &mut Simulation, position: Vec3, body: RigidBody) -> (Entity, [Entity; 5]) {
+    let transform = Transform::from_translation(position);
+    let table = sim.world.spawn((transform, body, Velocity::default()));
+    let mut part = |position, scale| {
+        let transform = Transform {
+            translation: position,
+            scale,
+            ..Default::default()
+        };
+        let parts = (transform, cube(1.0), Parent(table));
+        sim.world.spawn(parts)
+    };
+    let top = part(Vec3::Y * 0.95, Vec3::new(2.0, 0.1, 1.0));
+    let legs = [(-0.9, -0.4), (0.9, -0.4), (-0.9, 0.4), (0.9, 0.4)];
+    let [a, b, c, d] = legs.map(|(x, z)| part(Vec3::new(x, 0.45, z), Vec3::new(0.1, 0.9, 0.1)));
+    (table, [top, a, b, c, d])
+}
+
+#[test]
+fn colliders_of_children_form_one_body() {
+    let (mut sim, floor) = Simulation::new();
+    let (table, parts) = spawn_table(&mut sim, Vec3::Y * 0.5, RigidBody::dynamic());
+    let ball = sim.spawn(Vec3::Y * 3.0, Collider::sphere(0.1), RigidBody::dynamic());
+    let collisions = sim.run(3.0);
+    assert_near(sim.position(table).y, 0.0, 0.02);
+    assert_near(sim.position(ball).y, 1.1, 0.02);
+    // The parts themselves are hit, and they do not hit each other.
+    let hit = |a, b| {
+        let mut collisions = collisions.iter();
+        collisions.any(|c| c.other(a) == Some(b))
+    };
+    assert!(hit(floor, parts[1]) && hit(ball, parts[0]));
+    assert!(!hit(floor, parts[0]) && !hit(parts[0], parts[1]));
+    assert_eq!(
+        sim.world.get::<Transform>(parts[0]).unwrap().translation.y,
+        0.95
+    );
+
+    // 500 kg/m³
+    let mass = sim.physics.mass(table).unwrap();
+    assert_near(mass, 500.0 * (0.2 + 4.0 * 0.009), 0.1);
+    assert_eq!(sim.physics.mass(parts[3]), Some(mass));
+    let down = sim
+        .physics
+        .raycast(Vec3::new(0.5, 3.0, 0.0), Vec3::NEG_Y, 9.0);
+    assert_eq!(down.unwrap().entity, parts[0]);
+
+    // Push it over at the top.
+    let edge = Vec3::new(0.0, 1.0, 0.5);
+    let push = Vec3::NEG_Z * mass * 6.0;
+    sim.physics.apply_impulse_at(parts[0], push, edge);
+    sim.run(3.0);
+    let up = sim.world.get::<Transform>(table).unwrap().rotation * Vec3::Y;
+    assert!(up.y < 0.5, "{up}");
+}
+
+#[test]
+fn parts_can_come_and_go() {
+    let (mut sim, _) = Simulation::new();
+    let (table, parts) = spawn_table(&mut sim, Vec3::ZERO, RigidBody::dynamic());
+    sim.run(1.0);
+    let mass = sim.physics.mass(table).unwrap();
+    // Without two of its legs it falls over.
+    for leg in [parts[1], parts[3]] {
+        sim.world.despawn(leg).unwrap();
+    }
+    sim.step();
+    assert!(sim.physics.mass(table).unwrap() < mass);
+    sim.run(2.0);
+    let up = sim.world.get::<Transform>(table).unwrap().rotation * Vec3::Y;
+    assert!(up.y < 0.95, "{up}");
+
+    // The top becomes a thing of its own.
+    crate::hierarchy::detach(&mut sim.world, parts[0]);
+    sim.world.insert(parts[0], RigidBody::dynamic()).unwrap();
+    sim.run(2.0);
+    assert_near(sim.physics.mass(parts[0]).unwrap(), 100.0, 0.1);
+    // Two legs are left.
+    assert_near(sim.physics.mass(table).unwrap(), 9.0, 0.1);
+
+    for entity in [table, parts[0]] {
+        sim.world.despawn(entity).unwrap();
+    }
+    sim.step();
+    crate::hierarchy::despawn_orphans(&mut sim.world);
+    sim.step();
+    // Only the floor is left.
+    assert_eq!(sim.physics.parts.len(), 1);
+    assert_eq!(sim.physics.simulation.colliders.len(), 1);
+    assert_eq!(sim.physics.simulation.bodies.len(), 1);
+}
+
+#[test]
+fn colliders_move_with_a_parent_that_is_no_body() {
+    let (mut sim, _) = Simulation::new();
+    let ship = sim.world.spawn(Transform::from_translation(Vec3::X * 10.0));
+    let deck = Transform::from_translation(Vec3::Y * 2.0);
+    sim.world.spawn((deck, cube(2.0), Parent(ship)));
+    let ball = Collider::sphere(0.1);
+    let ball = sim.spawn(Vec3::new(10.0, 3.5, 0.0), ball, RigidBody::dynamic());
+    sim.run(1.0);
+    assert_near(sim.position(ball).y, 3.1, 0.02);
+    // The ball is asleep by now or not. Either way it notices.
+    sim.run(3.0);
+    sim.world.get_mut::<Transform>(ship).unwrap().translation.x = 20.0;
+    sim.run(2.0);
+    assert_near(sim.position(ball).y, 0.1, 0.02);
+}
+
+#[test]
+fn a_turning_parent_swings_its_parts() {
+    let (mut sim, _) = Simulation::new();
+    let start = Transform::from_translation(Vec3::Y);
+    let gate = sim.world.spawn((start, RigidBody::kinematic()));
+    let beam = Transform {
+        translation: Vec3::X * 2.0,
+        scale: Vec3::new(4.0, 0.2, 0.2),
+        ..Default::default()
+    };
+    sim.world.spawn((beam, cube(1.0), Parent(gate)));
+    let ball = Vec3::new(3.0, 0.9, 1.0);
+    let ball = sim.spawn(ball, Collider::sphere(0.9), RigidBody::dynamic());
+    for _ in 0..60 {
+        let turn = Quat::from_rotation_y(-DT);
+        sim.world.get_mut::<Transform>(gate).unwrap().rotation *= turn;
+        sim.step();
+    }
+    assert!(sim.position(ball).z > 2.0, "{}", sim.position(ball));
+}
+
+#[test]
+fn bodies_with_a_parent_move_freely_and_come_to_rest() {
+    let (mut sim, _) = Simulation::new();
+    let world = &mut sim.world;
+    let room = world.spawn(Transform {
+        translation: Vec3::new(5.0, 1.0, 0.0),
+        rotation: Quat::from_rotation_y(0.7),
+        scale: Vec3::splat(2.0),
+    });
+    let crates = [2.0, 4.0].map(|x| {
+        let entity = sim.spawn(Vec3::new(x, 2.0, 0.3), cube(0.5), RigidBody::dynamic());
+        sim.world.insert(entity, Parent(room)).unwrap();
+        entity
+    });
+    // A body that belongs to a moving body.
+    let small = sim.spawn(Vec3::Y * 0.4, cube(0.1), RigidBody::dynamic());
+    sim.world.insert(small, Parent(crates[0])).unwrap();
+    let place = |sim: &Simulation, entity| world_transform(&sim.world, entity).unwrap();
+    let before = place(&sim, crates[0]).translation;
+    sim.run(4.0);
+    let after = place(&sim, crates[0]);
+    assert_near(after.translation.y, 0.5, 0.02);
+    assert_near(after.translation.x, before.x, 0.05);
+    assert_eq!(after.scale, Vec3::splat(2.0));
+    assert_near(place(&sim, small).translation.y, 1.1, 0.02);
+    for entity in [crates[0], crates[1], small] {
+        let handle = sim.physics.bodies[&entity].handle;
+        assert!(sim.physics.simulation.bodies[handle].is_sleeping());
+    }
+
+    // They are carried along.
+    sim.world.get_mut::<Transform>(room).unwrap().translation.x += 3.0;
+    sim.run(1.0);
+    assert_near(place(&sim, crates[0]).translation.x, before.x + 3.0, 0.05);
 }

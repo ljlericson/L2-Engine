@@ -27,6 +27,7 @@ use winit::{
 use crate::{
     Input, KeyCode, Model, Time, components,
     gui::Gui,
+    hierarchy,
     library::{Library, read_file},
     physics::{Geometry, Physics},
     scene::{Resources, SaveError, SceneComponent, SceneId, Scenes},
@@ -490,6 +491,7 @@ impl<G: Game> Running<G> {
         for _ in 0..steps {
             components::store_previous_transforms(&self.engine.world);
             self.game.fixed_update(&mut self.engine);
+            hierarchy::despawn_orphans(&mut self.engine.world);
             let dt = self.engine.time.fixed_delta();
             self.engine.physics.step(&mut self.engine.world, dt);
         }
@@ -499,6 +501,7 @@ impl<G: Game> Running<G> {
             self.game.debug_ui(engine, ui);
         });
         self.engine.input.end_frame();
+        hierarchy::despawn_orphans(&mut self.engine.world);
 
         self.draw()?;
         self.update_audio();

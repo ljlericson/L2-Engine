@@ -4,6 +4,7 @@ use l2_engine::{
     BoxError, Engine, Transform,
     audio::{Place, Playback, Sound},
     ecs::{Commands, Component, Entity, World},
+    hierarchy::lineage,
     math::{Quat, Vec3},
     scene::{LoadContext, Name, SaveContext, SceneComponent},
 };
@@ -30,7 +31,7 @@ pub struct Lamp {
 }
 impl Component for Lamp {}
 
-/// What the entity sounds like when something hits it.
+/// What the entity sounds like when something hits it or a part of it.
 #[derive(Clone)]
 pub struct ImpactSound {
     pub sound: Sound,
@@ -75,7 +76,7 @@ impl SceneComponent for ImpactSound {
     }
 }
 
-/// Rotation around each world axis, in radians per second.
+/// Rotation around each axis of the world, or of the parent, in radians per second.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Spin(pub Vec3);
 impl Component for Spin {}
@@ -126,7 +127,8 @@ pub fn play_impacts(engine: &mut Engine) {
     impacts.sort_by(|(_, a), (_, b)| b.speed.total_cmp(&a.speed));
     for (entities, impact) in impacts.into_iter().take(MOST) {
         for entity in entities {
-            let Some(material) = engine.world.get::<ImpactSound>(entity) else {
+            let mut whole = lineage(&engine.world, entity);
+            let Some(material) = whole.find_map(|e| engine.world.get::<ImpactSound>(e)) else {
                 continue;
             };
             // A little different each time, depending on where it was hit.

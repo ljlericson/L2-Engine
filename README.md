@@ -36,5 +36,5 @@ change log levels.
 | `crates/l2_ecs` | Entity component system: worlds, components, queries and commands. |
 | `crates/l2_render` | Physically based renderer: materials, sun and point lights with soft shadows, sky, volumetric clouds, ambient occlusion, bloom, tone mapping and a 2D canvas on top. Independent of windowing. |
 | `crates/l2_ui` | User interface for games: layout (using [taffy](https://github.com/DioxusLabs/taffy)), text (using [cosmic-text](https://github.com/pop-os/cosmic-text)), buttons, sliders and menus. Includes the font Open Sans under the [Apache License](crates/l2_ui/fonts/LICENSE-OpenSans.txt). |
-| `crates/l2_engine` | Main loop, window, input, timing, scene files (using [RON](https://github.com/ron-rs/ron)) and live reloading, physics (using [rapier](https://rapier.rs)), debug windows (using [egui](https://www.egui.rs)), the `Game` trait and built-in components. |
+| `crates/l2_engine` | Main loop, window, input, timing, parent and child entities, scene files (using [RON](https://github.com/ron-rs/ron)) and live reloading, physics (using [rapier](https://rapier.rs)), debug windows (using [egui](https://www.egui.rs)), the `Game` trait and built-in components. |
 | `sandbox` | Small scene for trying out engine features. |

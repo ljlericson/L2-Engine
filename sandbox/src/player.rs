@@ -9,6 +9,7 @@ use l2_engine::{
     ecs::Entity,
     math::{EulerRot, Quat, Vec2, Vec3},
     render::Camera,
+    senses::Noise,
 };
 
 /// Radians per unit of mouse motion.
@@ -46,6 +47,9 @@ pub struct Player {
     /// How far the knees gave way after a jump, in meters, and how fast that changes.
     dip: Vec2,
     steps: [Sound; 3],
+    pub dead: bool,
+    /// From standing (0) to lying on the ground (1), after death.
+    fallen: f32,
 }
 
 /// The recoil: a spring that pulls the view back to where it was.
@@ -73,7 +77,14 @@ impl Player {
             bob: 0.0,
             dip: Vec2::ZERO,
             steps,
+            dead: false,
+            fallen: 0.0,
         }
+    }
+
+    /// Whether the player can hold something.
+    pub fn has_hands(&self) -> bool {
+        !self.flying && !self.dead
     }
 
     /// Continues as an entity of a scene that was just loaded, and looks where it faces.
@@ -84,6 +95,8 @@ impl Player {
         }
         self.entity = entity;
         self.flying = entity.is_none();
+        self.dead = false;
+        self.fallen = 0.0;
         if let Some(transform) = entity.and_then(|e| engine.world.get::<Transform>(e)) {
             let forward = transform.rotation * Vec3::NEG_Z;
             self.yaw = (-forward.x).atan2(-forward.z);
@@ -132,6 +145,12 @@ impl Player {
                     ..Default::default()
                 },
             );
+            // Those who crouch are nearly silent.
+            engine.noises.make(Noise {
+                position: self.eyes,
+                range: (2.6 * (speed - 1.0) + 2.5 * landing).max(1.0),
+                source: Some(entity),
+            });
         }
     }
 
@@ -148,7 +167,7 @@ impl Player {
         let limit = FRAC_PI_2 - 0.01;
         self.pitch = (self.pitch - self.look.y).clamp(-limit, limit);
 
-        if engine.input.key_just_pressed(KeyCode::KeyV) {
+        if engine.input.key_just_pressed(KeyCode::KeyV) && !self.dead {
             self.toggle_flying(engine);
         }
         if self.flying {
@@ -157,7 +176,10 @@ impl Player {
             self.walk(engine, aiming);
         }
 
-        let aim = f32::from(aiming && !self.flying);
+        if self.dead {
+            self.fallen = (self.fallen + 1.7 * dt).min(1.0);
+        }
+        let aim = f32::from(aiming && self.has_hands());
         self.aim += (aim - self.aim) * (1.0 - (-14.0 * dt).exp());
         self.kick.advance(dt);
         // Critically damped springs.
@@ -219,6 +241,7 @@ impl Player {
             0.0,
             input.axis(KeyCode::KeyW, KeyCode::KeyS),
         );
+        let keys = if self.dead { Vec3::ZERO } else { keys };
         character.crouch = input.key_down(KeyCode::ControlLeft) || input.key_down(KeyCode::KeyC);
         let forward = keys.z < 0.0;
         let speed = if character.is_crouched() {
@@ -229,7 +252,7 @@ impl Player {
             WALK_SPEED * if aiming { 0.6 } else { 1.0 }
         };
         character.movement = Quat::from_rotation_y(self.yaw) * keys.normalize_or_zero() * speed;
-        if input.key_just_pressed(KeyCode::Space) {
+        if input.key_just_pressed(KeyCode::Space) && !self.dead {
             character.jump();
         }
         self.eyes = place.translation + Vec3::Y * character.eye_height(alpha);
@@ -264,9 +287,12 @@ impl Player {
         let sway = self.sway();
         let bob = Vec3::new(sway.x * 0.012, sway.y * 0.016, 0.0) * (1.0 - 0.7 * self.aim);
         position += Quat::from_rotation_y(self.yaw) * bob + Vec3::Y * self.dip.x;
+        // Falls to the side, faster and faster.
+        let fallen = self.fallen * self.fallen;
+        position.y -= 1.35 * fallen;
         self.camera = Camera {
             position,
-            rotation: rotation * Quat::from_rotation_z(-sway.x * 0.002),
+            rotation: rotation * Quat::from_rotation_z(1.2 * fallen - sway.x * 0.002),
             fov_y: FIELD_OF_VIEW * (1.0 - 0.22 * self.aim + 0.04 * self.running),
             // The pistol is close to it.
             near: 0.02,
@@ -299,6 +325,10 @@ impl Player {
 
     pub fn forward(&self) -> Vec3 {
         self.camera.rotation * Vec3::NEG_Z
+    }
+
+    pub fn yaw(&self) -> f32 {
+        self.yaw
     }
 
     fn rotation(&self) -> Quat {

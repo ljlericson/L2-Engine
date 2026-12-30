@@ -7,7 +7,9 @@ use l2_engine::{
     ui::{Align, Anchor, Edges, Justify, Length, Style, TextStyle, Ui, srgb},
 };
 
-use crate::{BALLS, Sandbox, debug_panel::clock, pistol::MAGAZINE};
+use crate::{
+    BALLS, Sandbox, debug_panel::clock, enemies::is_fight, health::Health, pistol::MAGAZINE,
+};
 
 const HINTS: [(&str, &str); 11] = [
     ("WASD", "walk"),
@@ -32,8 +34,13 @@ impl Sandbox {
 
     pub fn show_hud(&self, engine: &Engine, ui: &mut Ui) {
         self.show_clock(ui);
+        if self.player.dead {
+            show_defeat(ui);
+            return;
+        }
         if !self.player.flying {
             self.show_ammunition(ui);
+            self.show_health(engine, ui);
         }
         if !engine.cursor_captured() {
             let note = Style {
@@ -139,6 +146,32 @@ impl Sandbox {
         });
     }
 
+    /// Only if there is something to worry about.
+    fn show_health(&self, engine: &Engine, ui: &mut Ui) {
+        let health = self.player.entity;
+        let health = health.and_then(|entity| engine.world.get::<Health>(entity));
+        let amount = health.map_or(1.0, |health| health.amount());
+        if amount >= 1.0 && !is_fight(&engine.world) {
+            return;
+        }
+        let panel = Style {
+            anchor: Some(Anchor::BOTTOM_LEFT),
+            margin: Edges::all(16.0),
+            width: 170.0.into(),
+            gap: 6.0,
+            blocks_clicks: false,
+            ..ui.theme.panel
+        };
+        let color = match amount {
+            ..0.35 => srgb(0xff6a55),
+            _ => srgb(0x7fd08a),
+        };
+        ui.container(panel, |ui| {
+            ui.text("Health", muted(ui));
+            ui.progress(amount, color);
+        });
+    }
+
     fn show_clock(&self, ui: &mut Ui) {
         let hours = self.settings.time_of_day;
         let panel = Style {
@@ -225,6 +258,27 @@ impl Sandbox {
             });
         });
     }
+}
+
+fn show_defeat(ui: &mut Ui) {
+    let panel = Style {
+        anchor: Some(Anchor::CENTER),
+        align: Align::Center,
+        padding: Edges::symmetric(36.0, 22.0),
+        gap: 6.0,
+        blocks_clicks: false,
+        ..ui.theme.panel
+    };
+    let title = TextStyle {
+        size: 34.0,
+        weight: 600,
+        color: srgb(0xff6a55),
+        ..ui.theme.text
+    };
+    ui.container(panel, |ui| {
+        ui.text("You were shot", title);
+        ui.text("Click to start again", muted(ui));
+    });
 }
 
 /// The name of a setting on the left and its value on the right, above its control.

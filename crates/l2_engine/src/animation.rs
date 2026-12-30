@@ -43,6 +43,7 @@ pub struct Animator {
     pub speed: f32,
     /// Each covers the ones before it more and more.
     layers: Vec<Layer>,
+    turns: Vec<(String, Quat)>,
 }
 
 impl Component for Animator {}
@@ -66,6 +67,7 @@ impl Default for Animator {
         Self {
             speed: 1.0,
             layers: Vec::new(),
+            turns: Vec::new(),
         }
     }
 }
@@ -138,6 +140,19 @@ impl Animator {
         }
     }
 
+    /// Turns a bone and everything attached to it, in addition to what the clips do. This
+    /// lets a character look or aim at something. It stays that way until this is called
+    /// again; [`Quat::IDENTITY`] ends it.
+    ///
+    /// The axes are those of the entity: around X, the character bends up and down, and
+    /// around Y to the sides.
+    pub fn turn_bone(&mut self, bone: &str, rotation: Quat) {
+        match self.turns.iter_mut().find(|(name, _)| name == bone) {
+            Some((_, turn)) => *turn = rotation,
+            None => self.turns.push((bone.to_owned(), rotation)),
+        }
+    }
+
     fn advance(&mut self, dt: f32, rig: &Rig) {
         for layer in &mut self.layers {
             layer.age += dt;
@@ -173,9 +188,26 @@ impl Animator {
         let Some(first) = layers.next() else {
             return rest;
         };
-        layers.fold(sample(first), |pose, layer| {
+        let mut pose = layers.fold(sample(first), |pose, layer| {
             pose.blend(&sample(layer), layer.weight())
-        })
+        });
+        for (bone, turn) in &self.turns {
+            let Some(bone) = rig.skeleton.find(bone) else {
+                continue;
+            };
+            if *turn == Quat::IDENTITY {
+                continue;
+            }
+            // The rotation of a bone is relative to its parent.
+            let parent = match rig.skeleton.bones()[bone].parent {
+                Some(parent) => rig.place(&pose)[parent],
+                None => rig.root,
+            };
+            let parent = to_transform(&parent).rotation;
+            let rotation = &mut pose.0[bone].rotation;
+            *rotation = (parent.inverse() * *turn * parent * *rotation).normalize();
+        }
+        pose
     }
 }
 
@@ -317,6 +349,12 @@ impl Animations {
             for layer in &animator.layers {
                 if rig.clip(&layer.clip).is_none() {
                     self.report("animation", &layer.clip, rig.clips.iter().map(Clip::name));
+                }
+            }
+            for (bone, _) in &animator.turns {
+                if rig.skeleton.find(bone).is_none() {
+                    let names = rig.skeleton.bones().iter().map(|bone| &*bone.name);
+                    self.report("bone", bone, names);
                 }
             }
             animator.advance(dt.unwrap_or(0.0), rig);

@@ -53,10 +53,10 @@ pub use shape::{Geometry, Shape};
 
 use crate::{
     PreviousTransform, Transform,
-    character::{CharacterController, Characters},
+    character::{CharacterController, Characters, is_character},
     components::Drawn,
     hierarchy::{Parent, lineage, local_transform, origin, place_in_parent, world_transform},
-    ragdoll::{BodyPart, Hooks, Ragdoll, Ragdolls},
+    ragdoll::{BodyPart, Hooks, Ragdoll, Ragdolls, is_body_part},
 };
 
 /// Makes an entity solid. Without a [`RigidBody`] it stands still, like a wall.
@@ -285,8 +285,14 @@ struct Impulse {
     point: Option<Vec3>,
 }
 
+impl Default for Physics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Physics {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             gravity: Vec3::new(0.0, -9.81, 0.0),
             simulation: rapier::PhysicsWorld::new(),
@@ -348,7 +354,6 @@ impl Physics {
         self.ragdolls.doll(entity)
     }
 
-    #[cfg(test)]
     pub(crate) fn simulation(&self) -> &rapier::PhysicsWorld {
         &self.simulation
     }
@@ -392,6 +397,22 @@ impl Physics {
             distance: hit.time_of_impact,
             body_part: self.ragdolls.part(&self.simulation.colliders[handle]),
         })
+    }
+
+    /// Whether nothing solid is between two points. People do not count.
+    pub fn is_clear(&self, from: Vec3, to: Vec3) -> bool {
+        let Some(direction) = (to - from).try_normalize() else {
+            return true;
+        };
+        let accept = |_, collider: &rapier::Collider| !is_person(collider);
+        let filter = rapier::QueryFilter::new()
+            .exclude_sensors()
+            .predicate(&accept);
+        let ray = rapier::Ray::new(vector(from), vector(direction));
+        let hit = self
+            .simulation
+            .cast_ray(&ray, from.distance(to), true, filter);
+        hit.is_none()
     }
 
     /// The name of the bone in the model of a [`Ragdoll`] that moves a part of its body. Use
@@ -438,8 +459,8 @@ impl Physics {
     }
 
     /// Advances the simulation by `dt` seconds. The engine does this after every
-    /// fixed update.
-    pub(crate) fn step(&mut self, world: &mut World, dt: f32) {
+    /// fixed update. It is only public for tests that run without a window.
+    pub fn step(&mut self, world: &mut World, dt: f32) {
         self.steps += 1;
         self.ragdolls
             .read(world, &mut self.simulation, &mut self.entities);
@@ -807,6 +828,11 @@ impl Body {
             angular: from_vector(simulated.angvel()),
         };
     }
+}
+
+/// Whether a collider is someone, or a part of someone.
+pub(crate) fn is_person(collider: &rapier::Collider) -> bool {
+    is_character(collider) || is_body_part(collider)
 }
 
 /// Finds the body that a collider belongs to, and the place of the collider relative to

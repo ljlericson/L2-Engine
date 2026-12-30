@@ -14,6 +14,7 @@ l2_assets = { path = "crates/l2_assets" }
 l2_audio = { path = "crates/l2_audio" }
 l2_ecs = { path = "crates/l2_ecs" }
 l2_engine = { path = "crates/l2_engine" }
+l2_navigation = { path = "crates/l2_navigation" }
 l2_render = { path = "crates/l2_render" }
 l2_ui = { path = "crates/l2_ui" }
 
@@ -76,4 +77,8 @@ opt-level = 3
 
 # Characters have many bones, and each of them is sampled and blended in every step.
 [profile.dev.package.l2_animation]
+opt-level = 3
+
+# A search looks at thousands of places at once.
+[profile.dev.package.l2_navigation]
 opt-level = 3

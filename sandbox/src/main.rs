@@ -2,7 +2,9 @@
 
 mod bullets;
 mod debug_panel;
+mod enemies;
 mod game_ui;
+mod health;
 mod pistol;
 mod player;
 mod random;
@@ -14,17 +16,22 @@ use std::{
     process::ExitCode,
 };
 
-use debug_panel::{FrameTime, LampSettings, PeopleSettings, Settings};
+use bullets::Bullets;
+use debug_panel::{LampSettings, PeopleSettings, Settings};
+use enemies::{Enemies, Enemy, Target};
+use health::Health;
 use l2_engine::{
     BoxError, Engine, Game, KeyCode, Light, MeshRenderer, Model, ModelRenderer, MouseButton,
     SoundSource, Transform, WindowConfig,
     animation::Animator,
     assets::{LoadError, ModelData, load_model},
     audio::{Group, Place, Playback, Sound},
+    character::CharacterController,
     ecs::{Commands, Entity},
     egui,
     math::{Mat4, Vec2, Vec2Swizzles, Vec3, Vec4},
     physics::{Collider, Geometry, Shape, Velocity},
+    profiler,
     ragdoll::Ragdoll,
     render::{
         Atmosphere, Camera, Canvas, Liquid, LiquidBurst, Material, PointLight, Rect, Scene, Sky,
@@ -86,10 +93,13 @@ struct Sandbox {
     splash_sound: Sound,
     player: Player,
     pistol: Pistol,
+    bullets: Bullets,
+    enemies: Enemies,
+    /// Seconds since the player has died.
+    defeat: Option<f32>,
     /// An index into [`BALLS`].
     next_ball: usize,
     settings: Settings,
-    frame_time: FrameTime,
     /// The game stands still while the menu is open.
     menu_open: bool,
     notice: Option<Notice>,
@@ -109,6 +119,7 @@ impl Game for Sandbox {
         systems::register(engine);
         engine.renderer.prepare_liquids();
         engine.register_component::<bullets::Surface>("surface");
+        engine.register_component::<Enemy>("enemy");
         let exhibit = match std::env::args_os().nth(1) {
             Some(path) => Some(load_exhibit(engine, path.as_ref())?),
             None => None,
@@ -131,9 +142,11 @@ impl Game for Sandbox {
             splash_sound: engine.load_sound(format!("{ASSETS}/sounds/splash.wav"))?,
             player: Player::new(steps),
             pistol: Pistol::new(engine)?,
+            bullets: Bullets::new(engine)?,
+            enemies: Enemies::new(engine)?,
+            defeat: None,
             next_ball: 0,
             settings: Settings::default(),
-            frame_time: FrameTime::default(),
             menu_open: false,
             notice: None,
         };
@@ -146,7 +159,17 @@ impl Game for Sandbox {
         systems::spin(&engine.world, dt);
         systems::stroll(&engine.world, self.player.position(), dt);
         bullets::bleed(&engine.world, dt);
-        self.player.fixed_update(engine);
+        {
+            let _scope = profiler::scope("player");
+            self.player.fixed_update(engine);
+        }
+        {
+            let _scope = profiler::scope("enemies");
+            let target = self.target(engine).filter(|_| self.settings.enemies);
+            self.enemies
+                .update(engine, self.scene, target, &mut self.bullets);
+        }
+        self.update_health(engine, dt);
         systems::expire(&mut engine.world, dt);
         systems::play_impacts(engine);
     }
@@ -161,7 +184,7 @@ impl Game for Sandbox {
                 engine.set_cursor_captured(!self.settings.panel_open);
             }
         }
-        self.frame_time.add(engine.time.delta());
+        engine.profiler.enabled = self.settings.panel_open;
         self.update_notice(engine);
         if engine.input.key_just_pressed(KeyCode::F5) {
             self.save(engine);
@@ -177,7 +200,12 @@ impl Game for Sandbox {
         let aiming = engine.input.mouse_down(MouseButton::Right);
         let aiming = aiming && captured && !self.pistol.is_reloading();
         self.player.update(engine, aiming);
-        self.pistol.update(engine, self.scene, &mut self.player);
+        self.pistol
+            .update(engine, self.scene, &mut self.player, &mut self.bullets);
+        self.update_defeat(engine);
+        if self.player.dead {
+            return;
+        }
         // This click does not fire the pistol yet.
         if !captured && engine.input.mouse_just_pressed(MouseButton::Left) {
             engine.set_cursor_captured(true);
@@ -215,6 +243,9 @@ impl Game for Sandbox {
 
     fn debug_ui(&mut self, engine: &mut Engine, ui: &mut egui::Ui) {
         let Settings { lamps, people, .. } = self.settings;
+        if self.settings.show_thoughts {
+            self.show_thoughts(engine, ui.ctx());
+        }
         if self.settings.panel_open {
             self.show_panel(engine, ui.ctx());
         }
@@ -239,7 +270,12 @@ impl Game for Sandbox {
         scene.clouds = settings.show_clouds.then_some(settings.clouds);
         scene.exposure = settings.exposure;
         scene.bloom = settings.bloom;
-        if !self.menu_open {
+        let health = self.player.entity;
+        let health = health.and_then(|entity| engine.world.get::<Health>(entity));
+        if let Some(health) = health.filter(|_| !self.player.flying) {
+            health.draw(self.player.yaw(), engine.window_size(), &mut scene.canvas);
+        }
+        if !self.menu_open && !self.player.dead {
             draw_crosshair(engine, 1.0 - self.player.aim, &mut scene.canvas);
         }
     }
@@ -361,9 +397,61 @@ impl Sandbox {
         }
         let player = systems::find(&engine.world, "player");
         self.player.enter(engine, player);
+        if let Some(player) = player
+            && engine.world.get::<Health>(player).is_none()
+        {
+            let _ = engine.world.insert(player, Health::default());
+        }
+        self.defeat = None;
+        for (_, place) in engine.world.query::<(&Enemy, &Transform)>().iter() {
+            // They should not have to wait for it later.
+            engine.navigation.prepare(place.translation, 16.0);
+        }
         update_lamps(engine, &self.settings.lamps);
         if self.settings.people != Settings::default().people {
             update_people(engine, &self.settings.people);
+        }
+    }
+
+    /// What the enemies attack.
+    fn target(&self, engine: &Engine) -> Option<Target> {
+        let entity = self.player.entity.filter(|_| self.player.has_hands())?;
+        let feet = engine.world.get::<Transform>(entity)?.translation;
+        let character = engine.world.get::<CharacterController>(entity)?;
+        Some(Target {
+            feet,
+            eyes: feet + Vec3::Y * character.eye_height(1.0),
+            velocity: character.velocity(),
+            crouched: character.is_crouched(),
+        })
+    }
+
+    fn update_health(&mut self, engine: &mut Engine, dt: f32) {
+        let health = self.player.entity;
+        let health = health.and_then(|entity| engine.world.get_mut::<Health>(entity));
+        let Some(mut health) = health else {
+            return;
+        };
+        health.update(dt);
+        if health.is_dead() && !self.player.dead && !self.player.flying {
+            self.player.dead = true;
+            self.defeat = Some(0.0);
+        }
+    }
+
+    /// Starts again after the player has died.
+    fn update_defeat(&mut self, engine: &mut Engine) {
+        let Some(seconds) = &mut self.defeat else {
+            return;
+        };
+        *seconds += engine.time.delta();
+        let input = &engine.input;
+        let wants =
+            input.mouse_just_pressed(MouseButton::Left) || input.key_just_pressed(KeyCode::Enter);
+        // Not with the last shot.
+        if *seconds > 1.0 && wants {
+            self.open(engine, self.level);
+            self.notice = None;
         }
     }
 

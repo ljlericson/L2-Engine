@@ -18,7 +18,7 @@ use l2_engine::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{ASSETS, random::Random, systems::Lifetime};
+use crate::{ASSETS, health::Health, random::Random, systems::Lifetime};
 
 /// In kg·m/s. A real bullet has about 3, and nobody would even notice the push. In films,
 /// people fly through windows.
@@ -97,6 +97,9 @@ impl Bullets {
             let Some(hit) = hit else {
                 return;
             };
+            if self.hurt(engine, &hit, direction, power, random) {
+                return;
+            }
             match hit.body_part {
                 Some(part) => self.hit_person(engine, &hit, part, direction, power, random),
                 None => {
@@ -106,6 +109,25 @@ impl Bullets {
             }
             passed.push(hit.entity);
         }
+    }
+
+    /// Returns whether it was someone with a [`Health`].
+    fn hurt(
+        &self,
+        engine: &mut Engine,
+        hit: &RayHit,
+        direction: Vec3,
+        power: f32,
+        random: &mut Random,
+    ) -> bool {
+        const DAMAGE: f32 = 0.1;
+        let Some(mut health) = engine.world.get_mut::<Health>(hit.entity) else {
+            return false;
+        };
+        health.hurt(DAMAGE * power, direction);
+        drop(health);
+        play(engine, &self.wound.sound, 1.0, hit.point, random);
+        true
     }
 
     fn hit_person(

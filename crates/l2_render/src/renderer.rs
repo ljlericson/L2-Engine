@@ -1,5 +1,6 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec3};
+use std::time::Duration;
 use wgpu::util::DeviceExt;
 
 use crate::{
@@ -12,17 +13,21 @@ use crate::{
     environment::{Environment, sunlight},
     frame::{FrameInputs, FrameRaw},
     gpu_util::{HDR_FORMAT, bind_group, constant_buffer, extent, texture, uniform_buffer},
-    lights::{self, FACES, LightRaw, LightShadowMaps, MAX_LIGHTS, MAX_SHADOWED},
+    lights::{self, LightRaw, LightShadowMaps, MAX_LIGHTS},
     liquid::LiquidSimulation,
     liquid_surface::LiquidSurface,
     particles::Particles,
     pipelines::{InstanceRaw, Pipelines, SAMPLES},
     post::{PostProcessing, PostTargets},
     scene::SkinInstance,
-    shadows::{CASCADES, Cascades, ShadowMaps, bounding_sphere},
+    shadows::{Cascades, ShadowMaps, bounding_sphere},
     skinning::{GpuSkin, Skinning},
     solids::Solids,
     texture::{GpuTexture, TextureUploader},
+    timer::GpuTimer,
+    visibility::{
+        CAMERA_VIEW, FIRST_CASCADE_VIEW, FIRST_LIGHT_VIEW, LightViews, VIEWS, Views, Visibility,
+    },
 };
 
 /// Refers to a mesh uploaded with [`Renderer::add_mesh`]. Only valid for the
@@ -116,16 +121,37 @@ struct Batch {
     instances: std::ops::Range<u32>,
 }
 
-/// The scene's instances, sorted into batches.
-struct DrawList {
-    batches: Vec<Batch>,
-    /// The bounding sphere of every instance.
-    bounds: Vec<(Vec3, f32)>,
+/// An instance in the scene.
+struct Object {
+    key: BatchKey,
+    transform: Mat4,
+    /// The center and radius of a sphere around it.
+    bounds: (Vec3, f32),
+    visibility: Visibility,
 }
 
-/// The first shadow map of a point light in `Renderer::views`.
-const FIRST_LIGHT_VIEW: usize = 1 + CASCADES;
-const VIEWS: usize = FIRST_LIGHT_VIEW + MAX_SHADOWED * FACES;
+/// The objects that can be seen from anywhere, sorted into batches.
+struct DrawList {
+    batches: Vec<Batch>,
+    /// Of each instance.
+    visibility: Vec<Visibility>,
+}
+
+/// What the renderer had to do for a frame. Returned by [`Renderer::stats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameStats {
+    /// How many [instances](Scene::instances) the scene has.
+    pub objects: usize,
+    /// How many of them may be in view of the camera.
+    pub in_view: usize,
+    /// How many are out of view, but may throw a shadow into it.
+    pub only_shadows: usize,
+    /// How often the GPU was told to draw some of them, for the picture as well as for
+    /// shadows. Fewer are better.
+    pub draw_calls: usize,
+    /// How many triangles that were, all in all.
+    pub triangles: u64,
+}
 
 /// What a pass over the scene's meshes writes.
 #[derive(Clone, Copy, PartialEq)]
@@ -199,6 +225,12 @@ pub struct Renderer {
     frame_number: u32,
     /// Of the previous frame.
     time: Option<f32>,
+
+    /// Whether to leave out what cannot be seen. This never changes the picture, so there
+    /// is no reason to turn it off other than to see how much time it saves.
+    pub culling: bool,
+    stats: FrameStats,
+    timer: Option<GpuTimer>,
 }
 
 impl Renderer {
@@ -293,6 +325,9 @@ impl Renderer {
             previous_view_projection: Mat4::IDENTITY,
             frame_number: 0,
             time: None,
+            culling: true,
+            stats: FrameStats::default(),
+            timer: None,
             pipelines,
             device,
         }
@@ -472,6 +507,28 @@ impl Renderer {
         }
     }
 
+    /// What the latest frame consisted of.
+    pub fn stats(&self) -> FrameStats {
+        self.stats
+    }
+
+    /// Whether to measure how long the GPU takes; see [`take_gpu_times`](Self::take_gpu_times).
+    /// By default, this is off. Some GPUs cannot do it, and then nothing happens.
+    pub fn set_gpu_timing(&mut self, enabled: bool) {
+        match enabled {
+            true if self.timer.is_none() => self.timer = GpuTimer::new(&self.device, &self.queue),
+            true => {}
+            false => self.timer = None,
+        }
+    }
+
+    /// Returns how long the GPU took for each part of a frame, in the order in which it did
+    /// them. This becomes known a few frames later. Each call returns another frame, the
+    /// oldest one first, or `None` if there are no more for now.
+    pub fn take_gpu_times(&mut self) -> Option<Vec<(&'static str, Duration)>> {
+        self.timer.as_mut()?.take(&self.device)
+    }
+
     /// Whether [`Scene::solids`] matter, because there is something that could touch them, or
     /// that sticks to them. Until then, there is no need to fill in the list.
     pub fn uses_solids(&self) -> bool {
@@ -526,10 +583,11 @@ impl Renderer {
 
     /// Draws `scene` into `target`, whose size in pixels must be `size`.
     pub fn render(&mut self, target: &wgpu::TextureView, size: (u32, u32), scene: &Scene) {
-        let list = self.upload_instances(scene);
+        let mut objects = self.collect_objects(scene);
         let aspect = size.0 as f32 / size.1 as f32;
-        let selected = lights::select(&scene.lights, &ViewVolume::of_camera(&scene.camera, aspect));
-        let shadowed: Vec<_> = lights::shadowed(&selected).collect();
+        let camera = ViewVolume::of_camera(&scene.camera, aspect);
+        let selected = lights::select(&scene.lights, &camera);
+        let shadowed: Vec<_> = lights::shadowed(&selected).map(LightViews::new).collect();
         let maps_replaced = self.light_shadow_maps.reserve(&self.device, shadowed.len());
         let targets = match self.targets.take() {
             Some(mut targets) if targets.size == size => {
@@ -549,7 +607,32 @@ impl Renderer {
             true => Vec3::ZERO,
             false => sunlight(&scene.sky, &scene.sun, to_sun, 0.0),
         };
-        let shadows = self.write_uniforms(scene, aspect, to_sun, sun_color, &list);
+        let cascades = (sun_color.max_element() > 0.0).then(|| {
+            let casters = objects.iter().filter(|object| object.key.casts_shadow);
+            let casters = casters.map(|object| object.bounds);
+            let distance = scene.shadow_distance.max(1.0);
+            Cascades::new(&scene.camera, aspect, to_sun, distance, casters)
+        });
+        let views = Views {
+            camera,
+            cascades: cascades.as_ref(),
+            lights: &shadowed,
+        };
+        for object in &mut objects {
+            object.visibility = views.of(object.bounds, object.key.casts_shadow, self.culling);
+        }
+        let mut stats = FrameStats {
+            objects: objects.len(),
+            ..Default::default()
+        };
+        objects.retain(|object| object.visibility.is_seen());
+        let in_view = objects
+            .iter()
+            .filter(|object| object.visibility.is_seen_by(CAMERA_VIEW));
+        stats.in_view = in_view.count();
+        stats.only_shadows = objects.len() - stats.in_view;
+        let list = self.upload_objects(scene, objects);
+        self.write_uniforms(scene, aspect, to_sun, sun_color, cascades.as_ref());
         self.write_lights(&selected);
 
         let mut encoder = self
@@ -557,10 +640,21 @@ impl Renderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame"),
             });
+        let mut timer = self.timer.take();
+        if let Some(timer) = &mut timer {
+            timer.start(&mut encoder);
+        }
+        let mut end_part = |encoder: &mut wgpu::CommandEncoder, name| {
+            if let Some(timer) = &mut timer {
+                timer.end_part(encoder, name);
+            }
+        };
         self.skinning.run(&mut encoder, |mesh| {
             self.meshes[mesh.0 as usize].skin.as_ref()
         });
+        end_part(&mut encoder, "moving characters");
         self.simulate(&mut encoder, scene);
+        end_part(&mut encoder, "moving liquids and particles");
         self.environment.update(
             &self.queue,
             &mut encoder,
@@ -569,33 +663,23 @@ impl Renderer {
             to_sun,
             scene.clouds.as_ref(),
         );
-        if shadows {
+        end_part(&mut encoder, "light of the sky");
+        if cascades.is_some() {
             for (i, layer) in self.shadow_maps.layers.iter().enumerate() {
+                let view = FIRST_CASCADE_VIEW + i;
                 let mut pass = begin_shadow_pass(&mut encoder, layer);
-                self.draw_batches(&mut pass, MeshPass::Shadow, 1 + i, &list, |_| true);
+                self.draw_batches(&mut pass, MeshPass::Shadow, view, &list, &mut stats);
             }
         }
-        for (i, instance) in shadowed.iter().enumerate() {
-            let position = instance.position;
-            for (side, (matrix, volume)) in lights::sides(instance).into_iter().enumerate() {
-                let index = i * FACES + side;
-                let view = FIRST_LIGHT_VIEW + index;
-                self.write_view(view, &matrix);
-                let mut pass =
-                    begin_shadow_pass(&mut encoder, &self.light_shadow_maps.sides[index]);
-                self.draw_batches(
-                    &mut pass,
-                    MeshPass::Shadow,
-                    view,
-                    &list,
-                    |(center, radius)| {
-                        let reach = instance.light.range + radius;
-                        center.distance_squared(position) < reach * reach
-                            && volume.contains(center, radius)
-                    },
-                );
-            }
+        end_part(&mut encoder, "shadows of the sun");
+        let sides = shadowed.iter().flat_map(|light| &light.sides);
+        for (i, (matrix, _)) in sides.enumerate() {
+            let view = FIRST_LIGHT_VIEW + i;
+            self.write_view(view, matrix);
+            let mut pass = begin_shadow_pass(&mut encoder, &self.light_shadow_maps.sides[i]);
+            self.draw_batches(&mut pass, MeshPass::Shadow, view, &list, &mut stats);
         }
+        end_part(&mut encoder, "shadows of lamps");
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("depth"),
@@ -607,10 +691,12 @@ impl Renderer {
                 )),
                 ..Default::default()
             });
-            self.draw_batches(&mut pass, MeshPass::Depth, 0, &list, |_| true);
+            self.draw_batches(&mut pass, MeshPass::Depth, CAMERA_VIEW, &list, &mut stats);
         }
+        end_part(&mut encoder, "depth");
         self.ambient_occlusion
             .draw(&mut encoder, &targets.ambient_occlusion);
+        end_part(&mut encoder, "ambient occlusion");
 
         let liquid = self.liquid.as_ref().map(|(liquid, _)| liquid);
         let stains = liquid.filter(|liquid| liquid.has_stains());
@@ -629,13 +715,14 @@ impl Renderer {
                 (&texture.view, &texture.sampler)
             },
         );
+        end_part(&mut encoder, "stains and decals");
 
         let cloud_view = match &scene.clouds {
             Some(clouds) => {
                 let renderer = self
                     .clouds
                     .get_or_insert_with(|| CloudRenderer::new(&self.device, &self.queue));
-                if shadows {
+                if cascades.is_some() {
                     let target = &self.cloud_shadow_map;
                     renderer.draw_shadows(&self.device, &mut encoder, &self.frame, target);
                 }
@@ -658,6 +745,7 @@ impl Renderer {
                 &self.no_clouds
             }
         };
+        end_part(&mut encoder, "clouds");
         let sky_bind_group = bind_group(
             &self.device,
             "sky",
@@ -690,11 +778,12 @@ impl Renderer {
                 ..Default::default()
             });
             pass.set_bind_group(2, &targets.lighting, &[]);
-            self.draw_batches(&mut pass, MeshPass::Color, 0, &list, |_| true);
+            self.draw_batches(&mut pass, MeshPass::Color, CAMERA_VIEW, &list, &mut stats);
             pass.set_pipeline(&self.pipelines.sky);
             pass.set_bind_group(0, &sky_bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
+        end_part(&mut encoder, "surfaces and sky");
         if let Some((liquid, surface)) = &mut self.liquid
             && liquid.is_active()
         {
@@ -709,6 +798,7 @@ impl Renderer {
                 &targets.lighting,
             );
         }
+        end_part(&mut encoder, "liquids");
         self.particles.draw(
             &self.device,
             &mut encoder,
@@ -718,7 +808,9 @@ impl Renderer {
             &targets.lighting,
             scene.time,
         );
+        end_part(&mut encoder, "particles");
         self.post.draw(&mut encoder, &targets.post, target);
+        end_part(&mut encoder, "bloom and tone mapping");
         self.canvas.draw(
             &self.device,
             &self.queue,
@@ -731,31 +823,34 @@ impl Renderer {
                 None => &self.white,
             },
         );
+        end_part(&mut encoder, "canvas");
+        if let Some(timer) = &mut timer {
+            timer.finish(&mut encoder);
+        }
         self.queue.submit([encoder.finish()]);
+        if let Some(timer) = &mut timer {
+            timer.submitted();
+        }
 
+        self.timer = timer;
+        self.stats = stats;
         self.targets = Some(targets);
         self.frame_number = self.frame_number.wrapping_add(1);
     }
 
-    /// Writes the data for all shaders and returns whether the sun shines.
+    /// Writes the data for all shaders. Without `cascades`, the sun does not shine.
     fn write_uniforms(
         &mut self,
         scene: &Scene,
         aspect: f32,
         to_sun: Vec3,
         sun_color: Vec3,
-        list: &DrawList,
-    ) -> bool {
-        let sun_shines = sun_color.max_element() > 0.0;
-        let cascades = sun_shines.then(|| {
-            let casters = list.bounds.iter().copied();
-            let distance = scene.shadow_distance.max(1.0);
-            Cascades::new(&scene.camera, aspect, to_sun, distance, casters)
-        });
+        cascades: Option<&Cascades>,
+    ) {
         let cloud_shadow = scene
             .clouds
             .as_ref()
-            .filter(|_| sun_shines)
+            .filter(|_| cascades.is_some())
             .map(|clouds| CloudShadow::new(clouds, scene.camera.position, to_sun));
 
         let view_projection = scene.camera.view_projection(aspect);
@@ -765,7 +860,7 @@ impl Renderer {
             previous_view_projection: self.previous_view_projection,
             to_sun,
             sun_color,
-            cascades: cascades.as_ref(),
+            cascades,
             cloud_shadow: cloud_shadow.as_ref(),
             number: self.frame_number,
         });
@@ -780,9 +875,8 @@ impl Renderer {
             .chain(cascade_matrices)
             .enumerate()
         {
-            self.write_view(i, &view);
+            self.write_view(CAMERA_VIEW + i, &view);
         }
-        cascades.is_some()
     }
 
     fn write_view(&self, index: usize, view_projection: &Mat4) {
@@ -800,35 +894,51 @@ impl Renderer {
             .write_buffer(&self.lights, LIGHTS_OFFSET, bytemuck::cast_slice(&raw));
     }
 
-    /// Uploads the scene's instances, grouped into as few draw calls as possible.
-    fn upload_instances(&mut self, scene: &Scene) -> DrawList {
-        let mut sorted: Vec<_> = scene
-            .instances
-            .iter()
-            .map(|instance| {
-                let material = &self.materials[instance.material.0 as usize];
-                let key = BatchKey {
+    /// Finds out where the scene's instances are and what they need.
+    fn collect_objects(&self, scene: &Scene) -> Vec<Object> {
+        let instances = scene.instances.iter().map(|instance| {
+            let material = &self.materials[instance.material.0 as usize];
+            let mesh = &self.meshes[instance.mesh.0 as usize];
+            let skin = instance.skin.filter(|skin| skin.count > 0);
+            let moved = skin.zip(mesh.skin.as_ref());
+            let bounds = match moved {
+                Some((bones, skin)) => {
+                    let range = bones.first as usize..(bones.first + bones.count) as usize;
+                    skin.bounds(&scene.bones[range])
+                }
+                None => mesh.bounds,
+            };
+            let transform = instance.transform;
+            Object {
+                key: BatchKey {
                     casts_shadow: instance.casts_shadow,
                     cutout: material.cutout,
-                    mirrored: instance.transform.determinant() < 0.0,
+                    mirrored: transform.determinant() < 0.0,
                     double_sided: material.double_sided,
                     material: instance.material,
                     mesh: instance.mesh,
-                    skin: instance.skin.filter(|skin| {
-                        let mesh = &self.meshes[instance.mesh.0 as usize];
-                        skin.count > 0 && mesh.skin.is_some()
-                    }),
-                };
-                (key, instance.transform)
-            })
-            .collect();
-        sorted.sort_by_key(|(key, _)| *key);
+                    skin: moved.map(|(bones, _)| bones),
+                },
+                transform,
+                bounds: match bounds {
+                    Some(bounds) => bounding_sphere(bounds, transform),
+                    None => (transform.w_axis.truncate(), 0.0),
+                },
+                visibility: Visibility::default(),
+            }
+        });
+        instances.collect()
+    }
 
-        let raw: Vec<_> = sorted
+    /// Uploads objects, grouped into as few draw calls as possible.
+    fn upload_objects(&mut self, scene: &Scene, mut objects: Vec<Object>) -> DrawList {
+        objects.sort_by_key(|object| (object.key, object.visibility));
+
+        let raw: Vec<_> = objects
             .iter()
-            .map(|&(_, transform)| InstanceRaw {
-                model: transform.to_cols_array_2d(),
-                normal: normal_matrix(transform),
+            .map(|object| InstanceRaw {
+                model: object.transform.to_cols_array_2d(),
+                normal: normal_matrix(object.transform),
             })
             .collect();
         let bytes: &[u8] = bytemuck::cast_slice(&raw);
@@ -839,25 +949,14 @@ impl Renderer {
         self.queue.write_buffer(&self.instances, 0, bytes);
 
         self.skinning.start();
-        let mut bounds = Vec::with_capacity(sorted.len());
         let mut batches = Vec::new();
-        for batch in sorted.chunk_by(|(a, _), (b, _)| a == b) {
-            let key = batch[0].0;
+        let mut end = 0;
+        for batch in objects.chunk_by(|a, b| a.key == b.key) {
+            let start = end;
+            end += batch.len() as u32;
+            let key = batch[0].key;
             let mesh = &self.meshes[key.mesh.0 as usize];
-            let moved = key.skin.zip(mesh.skin.as_ref());
-            let mesh_bounds = match moved {
-                Some((bones, skin)) => {
-                    let range = bones.first as usize..(bones.first + bones.count) as usize;
-                    skin.bounds(&scene.bones[range])
-                }
-                None => mesh.bounds,
-            };
-            let start = bounds.len() as u32;
-            bounds.extend(batch.iter().map(|(_, transform)| match mesh_bounds {
-                Some(bounds) => bounding_sphere(bounds, *transform),
-                None => (transform.w_axis.truncate(), 0.0),
-            }));
-            let moved_vertices = match moved {
+            let moved_vertices = match key.skin.zip(mesh.skin.as_ref()) {
                 Some((bones, skin)) => match self.skinning.add(key.mesh, skin, bones) {
                     Some(first) => Some(first),
                     // There is no room for it.
@@ -868,22 +967,26 @@ impl Renderer {
             batches.push(Batch {
                 key,
                 moved_vertices,
-                instances: start..bounds.len() as u32,
+                instances: start..end,
             });
         }
         self.skinning
             .upload(&self.device, &self.queue, &scene.bones);
-        DrawList { batches, bounds }
+        let visibility = objects.iter().map(|object| object.visibility).collect();
+        DrawList {
+            batches,
+            visibility,
+        }
     }
 
-    /// Draws the instances whose bounding sphere is `visible`.
+    /// Draws what is visible in a view.
     fn draw_batches(
         &self,
         pass: &mut wgpu::RenderPass,
         kind: MeshPass,
         view: usize,
         list: &DrawList,
-        visible: impl Fn((Vec3, f32)) -> bool,
+        stats: &mut FrameStats,
     ) {
         pass.set_bind_group(0, &self.frame_bind_group, &[view as u32 * self.view_stride]);
         pass.set_vertex_buffer(1, self.instances.slice(..));
@@ -894,10 +997,7 @@ impl Renderer {
                 instances,
             } = batch;
             let mesh = &self.meshes[key.mesh.0 as usize];
-            if kind == MeshPass::Shadow && !key.casts_shadow {
-                continue;
-            }
-            let is_visible = |i: &u32| visible(list.bounds[*i as usize]);
+            let is_visible = |i: &u32| list.visibility[*i as usize].is_seen_by(view);
             if mesh.index_count == 0 || !instances.clone().any(|i| is_visible(&i)) {
                 continue;
             }
@@ -921,6 +1021,8 @@ impl Renderer {
             while let Some(start) = rest.find(is_visible) {
                 let end = rest.find(|i| !is_visible(i)).unwrap_or(instances.end);
                 pass.draw_indexed(0..mesh.index_count, base_vertex, start..end);
+                stats.draw_calls += 1;
+                stats.triangles += u64::from(mesh.index_count / 3) * u64::from(end - start);
             }
         }
     }

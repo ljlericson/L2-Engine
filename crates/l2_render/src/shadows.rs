@@ -27,6 +27,16 @@ impl Cascade {
     pub fn texel_size(&self) -> f32 {
         self.width / MAP_SIZE as f32
     }
+
+    /// Whether any part of a sphere may be on the map. What is behind everything that is
+    /// visible, as seen from the sun, does not matter.
+    pub fn contains(&self, center: Vec3, radius: f32) -> bool {
+        let place = self.matrix.transform_point3(center);
+        let reach = 1.0 + 2.0 * radius / self.width;
+        place.x.abs() <= reach
+            && place.y.abs() <= reach
+            && place.z <= 1.0 + radius / self.depth_range
+    }
 }
 
 pub(crate) struct Cascades {
@@ -111,10 +121,16 @@ impl Cascades {
 /// A sphere around a transformed box.
 pub(crate) fn bounding_sphere(bounds: Bounds, transform: Mat4) -> (Vec3, f32) {
     let half = bounds.size() / 2.0;
-    let axis = |v: Vec4, length: f32| v.truncate().length() * length;
-    let radius = axis(transform.x_axis, half.x)
-        + axis(transform.y_axis, half.y)
-        + axis(transform.z_axis, half.z);
+    let [x, y, z] = [
+        transform.x_axis * half.x,
+        transform.y_axis * half.y,
+        transform.z_axis * half.z,
+    ]
+    .map(Vec4::truncate);
+    // The four corners on one side. Those on the other side are as far away.
+    let corners = [x + y + z, x + y - z, x - y + z, x - y - z];
+    let radius = corners.map(Vec3::length_squared).into_iter();
+    let radius = radius.fold(0.0, f32::max).sqrt();
     (transform.transform_point3(bounds.center()), radius)
 }
 
@@ -193,6 +209,23 @@ mod tests {
         }
         // Each cascade is sharper than the next.
         assert!(cascades.cascades.is_sorted_by(|a, b| a.width < b.width));
+    }
+
+    #[test]
+    fn bounding_spheres_touch_the_farthest_corner() {
+        let bounds = Bounds {
+            min: Vec3::new(-1.0, 0.0, 2.0),
+            max: Vec3::new(3.0, 1.0, 2.5),
+        };
+        // Turning after scaling unevenly also shears whatever was turned before.
+        let transform = Mat4::from_translation(Vec3::new(5.0, 6.0, 7.0))
+            * Mat4::from_scale(Vec3::new(1.0, 3.0, -0.5))
+            * Mat4::from_rotation_z(0.8);
+        let (center, radius) = bounding_sphere(bounds, transform);
+        let corners = bounds.corners().map(|p| transform.transform_point3(p));
+        let farthest = corners.map(|corner| corner.distance(center));
+        let farthest = farthest.into_iter().fold(0.0, f32::max);
+        assert!((radius - farthest).abs() < 1e-4, "{radius} {farthest}");
     }
 
     #[test]

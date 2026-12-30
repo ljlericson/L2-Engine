@@ -33,6 +33,8 @@ mod skinning;
 mod solids;
 mod surface;
 mod texture;
+mod timer;
+mod visibility;
 
 pub use camera::Camera;
 pub use canvas::{Canvas, CanvasVertex, Paint, Rect};
@@ -42,7 +44,7 @@ pub use liquid::{Liquid, LiquidBurst};
 pub use material::Material;
 pub use mesh::{Bounds, MeshData, Vertex, VertexSkin};
 pub use particles::{ParticleBurst, ParticleLook};
-pub use renderer::{MaterialHandle, MeshHandle, Renderer, TextureHandle};
+pub use renderer::{FrameStats, MaterialHandle, MeshHandle, Renderer, TextureHandle};
 pub use scene::{
     Atmosphere, Clouds, LightInstance, MeshInstance, PointLight, Scene, SkinInstance, Sky, Sun,
     ToneMapping,

@@ -1361,3 +1361,138 @@ fn some_objects_cast_no_shadow() {
     assert!(pixel(CENTER + 14, CENTER)[0] > 100);
     assert_ne!(pixel(CENTER, CENTER), [0; 3]);
 }
+
+/// Many different things in all directions around the camera, which looks along `angle`.
+fn crowded_scene(harness: &mut Harness, angle: f32) -> Scene {
+    let renderer = &mut harness.renderer;
+    let cube = renderer.add_mesh(&MeshData::cube(1.0));
+    let ball = renderer.add_mesh(&MeshData::sphere(0.6));
+    let mut bent = MeshData::cube(1.0);
+    let upper = |y: f32| u16::from(y > 0.0);
+    let skin = bent.vertices.iter().map(|vertex| VertexSkin {
+        bones: [upper(vertex.position.y), 0, 0, 0],
+        weights: [1.0, 0.0, 0.0, 0.0],
+    });
+    bent.skin = skin.collect();
+    let bent = renderer.add_mesh(&bent);
+    let materials = [Vec4::ONE, Vec4::new(1.0, 0.3, 0.1, 1.0)].map(|base_color| {
+        renderer.add_material(&Material {
+            base_color,
+            ..Default::default()
+        })
+    });
+
+    let mut scene = floor_scene(harness);
+    scene.camera.position = Vec3::Y * 2.0;
+    scene.camera.rotation = Quat::from_rotation_y(angle) * Quat::from_rotation_x(-0.2);
+    scene.sun = Sun {
+        color: Vec3::splat(2.0),
+        // Low, so that shadows are long.
+        direction: Vec3::new(1.0, -0.5, 0.3),
+        ..Default::default()
+    };
+    for i in 0..150 {
+        // Spread evenly, up to 35 meters away.
+        let i = i as f32;
+        let (sin, cos) = (i * 2.399_963).sin_cos();
+        let position = Vec3::new(cos, 0.0, sin) * (3.0 + i.sqrt() * 2.6) + Vec3::Y * (i % 5.0);
+        let place = Mat4::from_scale_rotation_translation(
+            Vec3::new(1.0, 1.0 + i % 3.0, 0.5),
+            Quat::from_rotation_y(i),
+            position,
+        );
+        let material = materials[i as usize % 2];
+        match i as u32 % 4 {
+            0 => scene.draw(ball, material, place),
+            1 => {
+                // The upper half is far away from the lower one.
+                let moved = Mat4::from_translation(Vec3::new(4.0, 1.0, 0.0));
+                let skin = scene.add_skin(&[Mat4::IDENTITY, moved]);
+                scene.draw_skinned(bent, material, place, skin);
+            }
+            _ => scene.draw(cube, material, place),
+        }
+    }
+    for x in [-6.0, 6.0] {
+        let light = PointLight {
+            color: Vec3::new(3.0, 6.0, 9.0),
+            range: 12.0,
+            ..Default::default()
+        };
+        scene.add_light(light, Vec3::new(x, 3.0, -4.0));
+    }
+    scene
+}
+
+#[test]
+fn leaving_out_what_is_not_visible_does_not_change_the_picture() {
+    let [mut with, mut without] = [Harness::new(), Harness::new()];
+    without.renderer.culling = false;
+    for i in 0..8 {
+        let angle = i as f32 * 0.8;
+        let [a, b] = [&mut with, &mut without].map(|harness| {
+            let scene = crowded_scene(harness, angle);
+            harness.render(&scene)
+        });
+        for (x, y) in (0..SIZE).flat_map(|y| (0..SIZE).map(move |x| (x, y))) {
+            assert_eq!(a(x, y), b(x, y), "at {x}, {y} for the angle {angle}");
+        }
+        let [a, b] = [&with, &without].map(|harness| harness.renderer.stats());
+        assert_eq!((a.objects, b.objects), (151, 151));
+        assert_eq!((b.in_view, b.only_shadows), (151, 0));
+        assert!(a.in_view < 60 && a.only_shadows > 0, "{a:?}");
+        assert!(a.triangles < b.triangles / 2, "{a:?} {b:?}");
+    }
+}
+
+#[test]
+fn what_the_camera_sees_of_a_mesh_takes_one_draw_call_per_pass() {
+    let mut harness = Harness::new();
+    let cube = harness.renderer.add_mesh(&MeshData::cube(0.1));
+    let red = harness.color(Vec3::X);
+    let mut scene = scene();
+    // Every other one is behind the camera.
+    for i in 0..100 {
+        let z = if i % 2 == 0 { 0.0 } else { 10.0 };
+        scene.draw(cube, red, Mat4::from_translation(Vec3::Z * z));
+    }
+    harness.render(&scene)(CENTER, CENTER);
+    let stats = harness.renderer.stats();
+    assert_eq!((stats.objects, stats.in_view), (100, 50));
+    // One for the depth and one for the color. There is no light for shadows.
+    assert_eq!((stats.draw_calls, stats.only_shadows), (2, 0));
+    assert_eq!(stats.triangles, 2 * 50 * 12);
+}
+
+#[test]
+fn the_gpu_reports_how_long_each_part_of_a_frame_took() {
+    let mut harness = Harness::new();
+    let scene = crowded_scene(&mut harness, 0.0);
+    let _ = harness.render(&scene);
+    assert_eq!(harness.renderer.take_gpu_times(), None);
+
+    harness.renderer.set_gpu_timing(true);
+    let supported = harness
+        .gpu
+        .device
+        .features()
+        .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+    // More than can be under way at the same time.
+    let mut frames = Vec::new();
+    for _ in 0..10 {
+        // This waits for the GPU.
+        let _ = harness.render(&scene);
+        frames.extend(harness.renderer.take_gpu_times());
+    }
+    if !supported {
+        assert!(frames.is_empty());
+        return;
+    }
+    assert!(frames.len() >= 9, "{} frames", frames.len());
+    for frame in &frames {
+        let names: Vec<_> = frame.iter().map(|(name, _)| *name).collect();
+        assert!(names.contains(&"depth") && names.contains(&"shadows of the sun"));
+        let total: f32 = frame.iter().map(|(_, time)| time.as_secs_f32()).sum();
+        assert!(total > 0.0 && total < 1.0, "{frame:?}");
+    }
+}

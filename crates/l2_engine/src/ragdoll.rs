@@ -62,7 +62,7 @@ use serde::{Deserialize, Serialize};
 pub use anatomy::BodyPart;
 use anatomy::{Anatomy, CHEST, PARTS, PELVIS};
 use body::{Body, Motion, Threat};
-pub(crate) use body::{Hooks, lies_on_ground};
+pub(crate) use body::{Hooks, is_body_part, lies_on_ground};
 use figure::{Figure, flat, heading, rotation_vector, smooth};
 use mind::{Decision, Mind, Phase, Situation};
 use rise::Rise;

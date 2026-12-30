@@ -10,11 +10,14 @@ use l2_engine::{
     physics::Velocity,
     render::{Camera, ParticleBurst, ParticleLook, PointLight},
     scene::SceneId,
+    senses::Noise,
 };
 
 use crate::{ASSETS, bullets::Bullets, player::Player, random::Random, systems::Lifetime};
 
 pub const MAGAZINE: u32 = 17;
+/// How far away a shot can be heard, in meters. In reality, it would be a lot farther.
+pub const SHOT_RANGE: f32 = 20.0;
 /// Seconds between two shots.
 const INTERVAL: f32 = 0.085;
 
@@ -36,7 +39,6 @@ pub struct Pistol {
     /// The mouse was clicked a moment before the pistol was ready.
     wants_shot: bool,
     random: Random,
-    bullets: Bullets,
     /// How far the pistol lags behind the view, in radians.
     lag: Vec2,
     sounds: Sounds,
@@ -105,7 +107,6 @@ impl Pistol {
             time: 0.0,
             wants_shot: false,
             random: Random::new(1),
-            bullets: Bullets::new(engine)?,
             lag: Vec2::ZERO,
             sounds,
         })
@@ -120,7 +121,13 @@ impl Pistol {
     }
 
     /// Runs once per frame, after the player has moved.
-    pub fn update(&mut self, engine: &mut Engine, scene: SceneId, player: &mut Player) {
+    pub fn update(
+        &mut self,
+        engine: &mut Engine,
+        scene: SceneId,
+        player: &mut Player,
+        bullets: &mut Bullets,
+    ) {
         let dt = engine.time.delta().min(0.1);
         let before = self.time;
         self.time += dt;
@@ -140,7 +147,7 @@ impl Pistol {
         }
 
         let input = &engine.input;
-        let usable = engine.cursor_captured() && !player.flying;
+        let usable = engine.cursor_captured() && player.has_hands();
         let clicked = usable && input.mouse_just_pressed(MouseButton::Left);
         let reload = usable && input.key_just_pressed(KeyCode::KeyR);
         let running = player.running > 0.6;
@@ -153,7 +160,7 @@ impl Pistol {
         if ready && self.wants_shot {
             self.wants_shot = false;
             if self.rounds > 0 {
-                self.fire(engine, scene, player);
+                self.fire(engine, scene, player, bullets);
             } else {
                 self.play(engine, "dry_empty", 0.0);
                 self.action = Action::Fire;
@@ -214,8 +221,7 @@ impl Pistol {
         let transform = Transform {
             translation: position,
             rotation: Quat::from_euler(EulerRot::YXZ, angles.y, angles.x, angles.z),
-            // Nobody holds a pistol while flying.
-            scale: Vec3::splat(if player.flying { 0.0 } else { 1.0 }),
+            scale: Vec3::splat(if player.has_hands() { 1.0 } else { 0.0 }),
         };
         if let Some(mut current) = engine.world.get_mut::<Transform>(self.view) {
             *current = transform;
@@ -233,7 +239,13 @@ impl Pistol {
         camera * bone_transform(&engine.world, self.view, name).unwrap_or_default()
     }
 
-    fn fire(&mut self, engine: &mut Engine, scene: SceneId, player: &mut Player) {
+    fn fire(
+        &mut self,
+        engine: &mut Engine,
+        scene: SceneId,
+        player: &mut Player,
+        bullets: &mut Bullets,
+    ) {
         let camera = player.camera();
         let muzzle = self.bone(engine, &camera, "muzzle");
         let port = self.bone(engine, &camera, "ejection");
@@ -259,7 +271,7 @@ impl Pistol {
         let away = spread * self.random.between(0.0, 1.0).sqrt();
         let direction = Vec3::new(away * turn.cos(), away * turn.sin(), -1.0);
         let direction = camera.rotation * direction.normalize();
-        self.bullets.fire(
+        bullets.fire(
             engine,
             player.entity,
             camera.position,
@@ -268,6 +280,11 @@ impl Pistol {
         );
 
         muzzle_effects(engine, muzzle.translation, camera.rotation * Vec3::NEG_Z);
+        engine.noises.make(Noise {
+            position: camera.position,
+            range: SHOT_RANGE,
+            source: player.entity,
+        });
         self.eject(engine, scene, player, port.translation);
         let side = self.random.between(-0.006, 0.009);
         player.kick(Vec2::new(side, self.random.between(0.024, 0.032)) * (1.0 - 0.3 * player.aim));
@@ -361,7 +378,8 @@ fn outside(player: &Player, point: Vec3) -> Vec3 {
     point + away * (RADIUS - offset.length()).max(0.0)
 }
 
-fn muzzle_effects(engine: &mut Engine, position: Vec3, forward: Vec3) {
+/// Fire, sparks, smoke and light in front of a barrel.
+pub fn muzzle_effects(engine: &mut Engine, position: Vec3, forward: Vec3) {
     let effects = &mut engine.effects;
     effects.particles(ParticleBurst {
         look: ParticleLook::Flame,

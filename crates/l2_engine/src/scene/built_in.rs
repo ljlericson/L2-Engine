@@ -12,6 +12,7 @@ use crate::{
     animation::{Animator, BoneAttachment},
     character::CharacterController,
     effects::{DecalRenderer, LiquidEmitter, ParticleEmitter},
+    navigation::Navigator,
     physics::{Collider, Geometry, RigidBody, Shape, Velocity},
     ragdoll::Ragdoll,
 };
@@ -27,6 +28,7 @@ pub(super) fn component_types() -> Vec<ComponentType> {
         ComponentType::new::<Animator>("animation"),
         ComponentType::new::<Ragdoll>("ragdoll"),
         ComponentType::new::<CharacterController>("character"),
+        ComponentType::new::<Navigator>("navigator"),
         ComponentType::new::<ViewModel>("view_model"),
         ComponentType::new::<Light>("light"),
         ComponentType::new::<DecalRenderer>("decal"),

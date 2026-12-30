@@ -1486,6 +1486,7 @@ dependencies = [
  "l2_assets",
  "l2_audio",
  "l2_ecs",
+ "l2_navigation",
  "l2_render",
  "l2_ui",
  "log",
@@ -1494,6 +1495,13 @@ dependencies = [
  "serde",
  "thiserror 2.0.27",
  "winit",
+]
+
+[[package]]
+name = "l2_navigation"
+version = "0.1.0"
+dependencies = [
+ "glam 0.34.4",
 ]
 
 [[package]]

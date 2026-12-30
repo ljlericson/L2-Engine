@@ -56,9 +56,13 @@ impl GpuContext {
         log::info!("using {} ({:?})", info.name, info.backend);
 
         let supported = adapter.limits();
+        // To measure how long things take. Not every GPU can.
+        let optional =
+            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("l2 device"),
+                required_features: adapter.features() & optional,
                 required_limits: wgpu::Limits {
                     // Allow textures as large as the hardware can handle.
                     max_texture_dimension_2d: supported.max_texture_dimension_2d,

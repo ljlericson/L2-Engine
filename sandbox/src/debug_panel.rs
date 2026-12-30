@@ -8,10 +8,12 @@ use l2_engine::{
     render::Clouds,
 };
 
-use crate::{Level, Sandbox, bullets, systems};
+use crate::{Level, Sandbox, bullets, enemies::thoughts, systems};
 
 pub struct Settings {
     pub panel_open: bool,
+    /// See [`Renderer::culling`](l2_engine::render::Renderer::culling).
+    pub culling: bool,
     /// In hours. The sun rises at 6 and sets at 18.
     pub time_of_day: f32,
     pub show_clouds: bool,
@@ -21,6 +23,10 @@ pub struct Settings {
     pub bloom: f32,
     pub lamps: LampSettings,
     pub people: PeopleSettings,
+    /// Whether they attack the player.
+    pub enemies: bool,
+    /// Whether to show what they think and where they can walk.
+    pub show_thoughts: bool,
     /// Upward acceleration in m/s².
     pub gravity: f32,
 }
@@ -46,6 +52,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             panel_open: false,
+            culling: true,
             time_of_day: 9.5,
             show_clouds: true,
             clouds: Clouds::default(),
@@ -62,29 +69,10 @@ impl Default for Settings {
                 strength: 1.0,
                 unconscious: false,
             },
+            enemies: true,
+            show_thoughts: false,
             gravity: -9.81,
         }
-    }
-}
-
-/// Averages the time between frames, so that it can be read.
-#[derive(Default)]
-pub struct FrameTime(f32);
-
-impl FrameTime {
-    pub fn add(&mut self, delta: f32) {
-        // Reaches a new value in about half a second.
-        let amount = if self.0 == 0.0 {
-            1.0
-        } else {
-            1.0 - (-delta * 5.0).exp()
-        };
-        self.0 += (delta - self.0) * amount;
-    }
-
-    fn describe(&self) -> String {
-        let fps = 1.0 / self.0.max(f32::MIN_POSITIVE);
-        format!("{:.1} ms per frame ({fps:.0} FPS)", self.0 * 1000.0)
     }
 }
 
@@ -104,16 +92,21 @@ impl Sandbox {
                     .show(ui, |ui| self.panel_contents(engine, ui));
             });
         self.settings.panel_open &= open;
+        engine.renderer.culling = self.settings.culling;
         engine.physics.gravity = Vec3::Y * self.settings.gravity;
     }
 
     fn panel_contents(&mut self, engine: &mut Engine, ui: &mut egui::Ui) {
         let lights = engine.world.query::<&Light>().iter().count();
-        ui.label(self.frame_time.describe());
-        ui.label(format!("{lights} point lights"));
-        ui.label(format!("{} sounds", engine.audio.playing()));
-
         let settings = &mut self.settings;
+        section(ui, "Performance", |ui| {
+            engine.show_profiler(ui);
+            ui.label(format!(
+                "{lights} point lights, {} sounds",
+                engine.audio.playing()
+            ));
+            ui.checkbox(&mut settings.culling, "Leave out what is not visible");
+        });
         section(ui, "Sky", |ui| {
             let time = Slider::new(&mut settings.time_of_day, 5.5..=18.5)
                 .custom_formatter(|hours, _| clock(hours))
@@ -155,6 +148,10 @@ impl Sandbox {
                 }
             });
         });
+        section(ui, "Enemies", |ui| {
+            ui.checkbox(&mut self.settings.enemies, "Attack you");
+            ui.checkbox(&mut self.settings.show_thoughts, "Show what they think");
+        });
         section(ui, "People", |ui| {
             let people = &mut self.settings.people;
             // At 0, they cannot even stand.
@@ -191,6 +188,60 @@ impl Sandbox {
             }
             ui.weak("F1 hides this window");
         });
+    }
+}
+
+impl Sandbox {
+    /// Draws the ways of all enemies on top of the scene, and where people can walk.
+    pub fn show_thoughts(&self, engine: &Engine, ctx: &egui::Context) {
+        /// How far around the camera the ground is shown, in meters.
+        const RADIUS: f32 = 9.0;
+
+        let screen = ctx.content_rect();
+        let camera = self.player.camera();
+        let view = camera.view_projection(screen.width() / screen.height().max(1.0));
+        let project = |point: Vec3| {
+            let clip = view * point.extend(1.0);
+            let place = clip.truncate() / clip.w;
+            let place = egui::vec2(place.x + 1.0, 1.0 - place.y) * screen.size() / 2.0;
+            (clip.w > camera.near).then(|| screen.min + place)
+        };
+        let layer = egui::LayerId::new(egui::Order::Background, egui::Id::unique("thoughts"));
+        let painter = ctx.layer_painter(layer);
+        let ground = egui::Color32::from_rgba_unmultiplied(90, 220, 255, 150);
+        for place in engine.navigation.places(self.player.position(), RADIUS) {
+            if let Some(point) = project(place + Vec3::Y * 0.03) {
+                painter.circle_filled(point, 1.5, ground);
+            }
+        }
+        let way = egui::Stroke::new(3.0, egui::Color32::from_rgb(255, 190, 40));
+        let belief = egui::Stroke::new(1.5, egui::Color32::from_rgb(255, 80, 60));
+        for thought in thoughts(&engine.world) {
+            let above = Vec3::Y * 0.1;
+            let mut from = thought.place;
+            for corner in &thought.path {
+                let ends = project(from + above).zip(project(*corner + above));
+                if let Some((a, b)) = ends {
+                    painter.line_segment([a, b], way);
+                    painter.circle_filled(b, 4.0, way.color);
+                }
+                from = *corner;
+            }
+            let head = project(thought.place + Vec3::Y * 2.05);
+            let Some(head) = head.filter(|_| !thought.text.is_empty()) else {
+                continue;
+            };
+            if let Some(place) = thought.sighting.and_then(|place| project(place + above)) {
+                painter.line_segment([head, place], belief);
+                painter.circle_stroke(place, 7.0, belief);
+            }
+            let font = egui::FontId::proportional(15.0);
+            let place = egui::Align2::CENTER_BOTTOM;
+            let text = painter.layout_no_wrap(thought.text, font, egui::Color32::WHITE);
+            let frame = place.anchor_size(head, text.size());
+            painter.rect_filled(frame.expand(3.0), 3.0, egui::Color32::from_black_alpha(170));
+            painter.galley(frame.min, text, egui::Color32::WHITE);
+        }
     }
 }
 

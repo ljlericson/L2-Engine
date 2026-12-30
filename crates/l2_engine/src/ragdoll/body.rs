@@ -542,6 +542,10 @@ pub(super) fn part(collider: &rapier::Collider) -> Option<usize> {
     owner(collider).map(|_| (collider.user_data & 0x7f) as usize)
 }
 
+pub(crate) fn is_body_part(collider: &rapier::Collider) -> bool {
+    owner(collider).is_some()
+}
+
 /// Whether a collider belongs to someone who lies on the ground, where others can step over
 /// them.
 pub(crate) fn lies_on_ground(collider: &rapier::Collider) -> bool {

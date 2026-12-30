@@ -79,6 +79,25 @@ fn clips_repeat_or_stay_at_their_end() {
 }
 
 #[test]
+fn bones_can_be_turned_in_addition_to_a_clip() {
+    let rig = arm();
+    let mut animator = Animator::new("turn");
+    let tip = |animator: &Animator| {
+        let hand = rig.place(&animator.pose(&rig))[1];
+        hand.transform_vector3(Vec3::X)
+    };
+    assert!(tip(&animator).abs_diff_eq(Vec3::Y, 1e-4));
+    // The axes do not depend on what the parents do.
+    animator.turn_bone("arm", Quat::from_rotation_x(FRAC_PI_2));
+    assert!(tip(&animator).abs_diff_eq(Vec3::Z, 1e-4));
+    animator.turn_bone("hand", Quat::from_rotation_y(FRAC_PI_2));
+    assert!(tip(&animator).abs_diff_eq(Vec3::X, 1e-4));
+    animator.turn_bone("arm", Quat::IDENTITY);
+    animator.turn_bone("hand", Quat::IDENTITY);
+    assert!(tip(&animator).abs_diff_eq(Vec3::Y, 1e-4));
+}
+
+#[test]
 fn clips_blend_into_each_other() {
     let rig = arm();
     let mut animator = Animator::new("slide");

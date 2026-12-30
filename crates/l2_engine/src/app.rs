@@ -33,8 +33,11 @@ use crate::{
     gui::Gui,
     hierarchy,
     library::{Library, read_file},
+    navigation::Navigation,
     physics::{Geometry, Physics},
+    profiler::{self, Profiler, scope},
     scene::{Resources, SaveError, SceneComponent, SceneId, Scenes},
+    senses::Noises,
     sound::SoundSources,
     ui_input,
 };
@@ -115,11 +118,14 @@ pub trait Game: Sized {
 pub struct Engine {
     pub world: World,
     pub physics: Physics,
+    pub navigation: Navigation,
+    pub noises: Noises,
     pub input: Input,
     pub time: Time,
     pub renderer: Renderer,
     pub audio: Audio,
     pub effects: Effects,
+    pub profiler: Profiler,
     /// Makes the user interface larger, in addition to the
     /// [`scale_factor`](Self::scale_factor).
     pub ui_scale: f32,
@@ -305,6 +311,12 @@ impl Engine {
         }
     }
 
+    /// Shows how long frames take and what for, in a window for development. The details need
+    /// the [profiler](Self::profiler) to be enabled.
+    pub fn show_profiler(&self, ui: &mut egui::Ui) {
+        self.profiler.show(ui, self.renderer.stats());
+    }
+
     /// Changes the look of the user interface's widgets.
     pub fn set_ui_theme(&mut self, theme: Theme) {
         self.interface.theme = theme;
@@ -463,11 +475,14 @@ impl<G: Game> Running<G> {
         let mut engine = Engine {
             world: World::new(),
             physics: Physics::new(),
+            navigation: Navigation::default(),
+            noises: Noises::default(),
             input: Input::default(),
             time: Time::new(),
             renderer: Renderer::new(&gpu, surface.format()),
             audio: Audio::new(),
             effects: Effects::default(),
+            profiler: Profiler::default(),
             ui_scale: 1.0,
             library: Library::default(),
             scenes: Scenes::default(),
@@ -498,31 +513,80 @@ impl<G: Game> Running<G> {
 
     fn frame(&mut self) -> Result<(), EngineError> {
         let now = Instant::now();
-        let steps = self.engine.time.advance(now - self.last_frame);
+        let delta = now - self.last_frame;
+        let steps = self.engine.time.advance(delta);
         self.last_frame = now;
-        self.engine.reload_changed();
-
-        for _ in 0..steps {
-            components::store_previous_transforms(&self.engine.world);
-            self.game.fixed_update(&mut self.engine);
-            hierarchy::despawn_orphans(&mut self.engine.world);
-            let dt = self.engine.time.fixed_delta();
-            self.animations.step(&mut self.engine.world, dt);
-            self.engine.physics.step(&mut self.engine.world, dt);
+        let Engine {
+            profiler, renderer, ..
+        } = &mut self.engine;
+        renderer.set_gpu_timing(profiler.enabled);
+        while let Some(times) = renderer.take_gpu_times() {
+            profiler.add_gpu_frame(times);
         }
-        self.game.update(&mut self.engine);
-        self.run_ui();
-        self.gui.run(&mut self.engine, |engine, ui| {
-            self.game.debug_ui(engine, ui);
-        });
+        profiler.start_frame(delta);
+        let result = self.run_frame(steps);
+        self.engine.profiler.end_frame();
+        self.engine.window.request_redraw();
+        result
+    }
+
+    fn run_frame(&mut self, steps: u32) -> Result<(), EngineError> {
+        self.engine.reload_changed();
+        for _ in 0..steps {
+            let _scope = scope("fixed updates");
+            self.fixed_update();
+        }
+        {
+            let _scope = scope("update");
+            self.game.update(&mut self.engine);
+        }
+        {
+            let _scope = scope("user interface");
+            self.run_ui();
+        }
+        {
+            let _scope = scope("development windows");
+            self.gui.run(&mut self.engine, |engine, ui| {
+                self.game.debug_ui(engine, ui);
+            });
+        }
         self.engine.input.end_frame();
         hierarchy::despawn_orphans(&mut self.engine.world);
-        self.animations.prepare(&mut self.engine.world);
-
+        {
+            let _scope = scope("animation");
+            self.animations.prepare(&mut self.engine.world);
+        }
         self.draw()?;
+        let _scope = scope("sound");
         self.update_audio();
-        self.engine.window.request_redraw();
         Ok(())
+    }
+
+    fn fixed_update(&mut self) {
+        components::store_previous_transforms(&self.engine.world);
+        self.engine.noises.step();
+        {
+            let _scope = scope("game");
+            self.game.fixed_update(&mut self.engine);
+        }
+        hierarchy::despawn_orphans(&mut self.engine.world);
+        let dt = self.engine.time.fixed_delta();
+        {
+            let _scope = scope("navigation");
+            let Engine {
+                navigation,
+                world,
+                physics,
+                ..
+            } = &mut self.engine;
+            navigation.step(world, physics, dt);
+        }
+        {
+            let _scope = scope("animation");
+            self.animations.step(&mut self.engine.world, dt);
+        }
+        let _scope = scope("physics");
+        self.engine.physics.step(&mut self.engine.world, dt);
     }
 
     fn update_audio(&mut self) {
@@ -552,8 +616,13 @@ impl<G: Game> Running<G> {
         let Some(surface) = &mut self.surface else {
             return Ok(());
         };
-        match surface.acquire(&self.gpu) {
+        let acquired = {
+            let _scope = scope(profiler::WAITING);
+            surface.acquire(&self.gpu)
+        };
+        match acquired {
             Acquired::Frame { texture, view } => {
+                let collecting = scope("collecting what to draw");
                 self.scene.clear();
                 self.scene.time = self.engine.time.elapsed().as_secs_f32();
                 let alpha = self.engine.time.alpha();
@@ -575,15 +644,23 @@ impl<G: Game> Running<G> {
                 self.engine.effects = effects;
                 self.engine.interface.paint(&mut self.scene.canvas);
                 self.gui.paint(&mut self.scene.canvas);
-                self.engine
-                    .renderer
-                    .render(&view, surface.size(), &self.scene);
+                drop(collecting);
+                {
+                    let _scope = scope("rendering");
+                    self.engine
+                        .renderer
+                        .render(&view, surface.size(), &self.scene);
+                }
+                let _scope = scope(profiler::WAITING);
                 // Lets winit pace redraws to the compositor on Wayland.
                 self.engine.window.pre_present_notify();
                 self.gpu.queue.present(texture);
             }
             // Without a frame there is no vsync wait, so avoid spinning a core.
-            Acquired::Skip => thread::sleep(Duration::from_millis(5)),
+            Acquired::Skip => {
+                let _scope = scope(profiler::WAITING);
+                thread::sleep(Duration::from_millis(5));
+            }
             Acquired::Lost => {
                 log::warn!("window surface lost, recreating it");
                 let size = surface.size();

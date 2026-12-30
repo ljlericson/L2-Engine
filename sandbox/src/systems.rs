@@ -11,6 +11,7 @@ use l2_engine::{
     physics::RigidBody,
     ragdoll::{Ragdoll, RagdollState},
     scene::{LoadContext, Name, SaveContext, SceneComponent},
+    senses::Noise,
 };
 use serde::{Deserialize, Serialize};
 
@@ -269,6 +270,11 @@ pub fn play_impacts(engine: &mut Engine) {
                 ..Default::default()
             };
             engine.audio.play_with(&material.sound, playback);
+            engine.noises.make(Noise {
+                position: impact.position,
+                range: (2.5 * material.volume * impact.speed).min(15.0),
+                source: None,
+            });
         }
     }
 }

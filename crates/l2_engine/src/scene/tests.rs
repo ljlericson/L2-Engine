@@ -1026,3 +1026,27 @@ fn doors_and_ropes_can_be_saved_while_they_move() {
     let original = physics.joint_position(door).unwrap();
     assert!((angle - original).abs() < 2.0, "{angle} {original}");
 }
+
+#[test]
+fn new_code_can_register_its_components_again() {
+    let mut scenes = Scenes::default();
+    let register = |scenes: &mut Scenes| {
+        scenes.register::<Health>("health");
+        scenes.register::<Shard>("shard");
+    };
+    register(&mut scenes);
+    let names = |scenes: &Scenes| -> Vec<_> {
+        scenes
+            .types
+            .iter()
+            .map(|known| known.name.clone())
+            .collect()
+    };
+    let before = names(&scenes);
+    scenes.register_again();
+    register(&mut scenes);
+    assert_eq!(names(&scenes), before);
+    // But only once.
+    let twice = || scenes.register::<Health>("health");
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(twice)).is_err());
+}

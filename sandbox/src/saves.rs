@@ -9,7 +9,7 @@ use l2_engine::{
     BoxError, Engine, Preload,
     files::GameFiles,
     math::{Vec3, Vec4},
-    scene,
+    scene::{self, SceneId},
     ui::{Align, Edges, Justify, Length, Style, TextField, TextStyle, Ui, srgb},
 };
 use serde::{Deserialize, Serialize};
@@ -24,7 +24,8 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Level {
     Main,
-    /// The game that was going on before the level was edited.
+    /// The game that was going on before the level was edited, or before the sandbox was started
+    /// again with new code.
     Parked,
     /// A saved game. The first one is for the keys that save and load at once.
     Saved(u8),
@@ -42,7 +43,7 @@ impl Level {
     pub fn path(self, files: &GameFiles) -> PathBuf {
         match self {
             Self::Main => files.asset("main.scene.ron"),
-            Self::Parked => files.user("before_editing.scene.ron"),
+            Self::Parked => files.user("parked.scene.ron"),
             Self::QUICK => files.user("quick.scene.ron"),
             Self::Saved(slot) => files.user(format!("game_{slot}.scene.ron")),
         }
@@ -108,10 +109,46 @@ pub struct Slot {
     about: Option<String>,
 }
 
+/// Where the sandbox begins.
+fn first_level(engine: &Engine) -> Level {
+    let continues = engine.continues() && Level::Parked.path(&engine.files).is_file();
+    match continues {
+        true => Level::Parked,
+        false => Level::Main,
+    }
+}
+
+/// Loads the scene that the sandbox begins with.
+pub fn first_scene(engine: &mut Engine) -> Result<(Level, SceneId, Progress), BoxError> {
+    let level = first_level(engine);
+    match load(engine, level) {
+        Ok((scene, progress)) => Ok((level, scene, progress)),
+        // The new code may not understand what the old one has written.
+        Err(error) if level != Level::Main => {
+            log::warn!("starting from the beginning: {error}");
+            let (scene, progress) = load(engine, Level::Main)?;
+            Ok((Level::Main, scene, progress))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn load(engine: &mut Engine, level: Level) -> Result<(SceneId, Progress), BoxError> {
+    let scene = engine.load_scene(level.path(&engine.files))?;
+    match engine.scene_state::<Progress>(scene) {
+        Ok(progress) => Ok((scene, progress.unwrap_or_default())),
+        Err(error) => {
+            engine.unload_scene(scene);
+            Err(error.into())
+        }
+    }
+}
+
 /// Everything that the sandbox needs before it can begin.
-pub fn first_files(files: &GameFiles) -> [PathBuf; 4] {
+pub fn first_files(engine: &Engine) -> [PathBuf; 4] {
+    let files = &engine.files;
     [
-        Level::Main.path(files),
+        first_level(engine).path(files),
         files.asset("glock.glb"),
         files.asset("sounds"),
         files.asset("marks"),
@@ -177,14 +214,7 @@ impl Sandbox {
     }
 
     fn enter(&mut self, engine: &mut Engine, level: Level) -> Result<(), BoxError> {
-        let scene = engine.load_scene(level.path(&engine.files))?;
-        let progress = match engine.scene_state::<Progress>(scene) {
-            Ok(progress) => progress.unwrap_or_default(),
-            Err(error) => {
-                engine.unload_scene(scene);
-                return Err(error.into());
-            }
-        };
+        let (scene, progress) = load(engine, level)?;
         // If others are there, they come along.
         engine.share_scene(scene);
         engine.unload_scene(self.scene);
@@ -195,7 +225,7 @@ impl Sandbox {
         Ok(())
     }
 
-    fn restore(&mut self, progress: &Progress) {
+    pub fn restore(&mut self, progress: &Progress) {
         self.played = progress.played;
         self.player
             .restore(progress.pitch, progress.crouching, progress.flying);
@@ -220,6 +250,23 @@ impl Sandbox {
             time_of_day: self.settings.time_of_day,
             clouds: self.settings.clouds.coverage,
         }
+    }
+
+    /// Lets the game go on after it has started again with new code.
+    pub fn keep(&mut self, engine: &mut Engine) -> Result<(), BoxError> {
+        if engine.multiplayer.is_online() {
+            return Err("others are there".into());
+        }
+        if self.editor.is_some() {
+            return Err("the editor is open".into());
+        }
+        if self.opening.is_some() {
+            return Err("it is still loading".into());
+        }
+        if self.player.dead {
+            return Err("you were shot".into());
+        }
+        Ok(self.park(engine)?)
     }
 
     pub fn save(&mut self, engine: &mut Engine, level: Level) {

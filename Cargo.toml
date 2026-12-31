@@ -14,6 +14,7 @@ l2_assets = { path = "crates/l2_assets" }
 l2_audio = { path = "crates/l2_audio" }
 l2_ecs = { path = "crates/l2_ecs" }
 l2_engine = { path = "crates/l2_engine" }
+l2_live = { path = "crates/l2_live" }
 l2_navigation = { path = "crates/l2_navigation" }
 l2_net = { path = "crates/l2_net" }
 l2_render = { path = "crates/l2_render" }
@@ -45,8 +46,11 @@ gltf = { version = "1.4", default-features = false, features = [
     "utils",
 ] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+libloading = "0.8"
 log = "0.4"
 pollster = "1.0"
+proc-macro2 = "1.0"
+quote = "1.0"
 rapier3d = "0.36"
 ron = "0.12"
 serde = { version = "1.0", features = ["derive"] }
@@ -61,6 +65,7 @@ symphonia = { version = "0.6", default-features = false, features = [
     "vorbis",
     "wav",
 ] }
+syn = { version = "2.0", features = ["extra-traits", "full", "visit"] }
 taffy = { version = "0.17", default-features = false, features = [
     "flexbox",
     "std",

@@ -113,7 +113,7 @@ pub(crate) mod remote;
 mod tests;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -191,6 +191,8 @@ const CHILDREN: &str = "children";
 /// All loaded scenes.
 pub(crate) struct Scenes {
     types: Vec<ComponentType>,
+    /// The names of those that can be registered again.
+    outdated: BTreeSet<String>,
     loaded: BTreeMap<SceneId, LoadedScene>,
     count: u32,
 }
@@ -254,6 +256,7 @@ impl Default for Scenes {
     fn default() -> Self {
         Self {
             types: built_in::component_types(),
+            outdated: BTreeSet::new(),
             loaded: BTreeMap::new(),
             count: 0,
         }
@@ -262,10 +265,24 @@ impl Default for Scenes {
 
 impl Scenes {
     pub fn register<T: SceneComponent>(&mut self, name: &str) {
-        let reserved = [PREFAB, CHILDREN].contains(&name);
-        let taken = reserved || self.types.iter().any(|known| known.name == name);
+        let component = ComponentType::new::<T>(name);
+        let known = self.types.iter_mut().find(|known| known.name == name);
+        if self.outdated.remove(name)
+            && let Some(known) = known
+        {
+            *known = component;
+            return;
+        }
+        let taken = [PREFAB, CHILDREN].contains(&name) || known.is_some();
         assert!(!taken, "there already is a component called `{name}`");
-        self.types.push(ComponentType::new::<T>(name));
+        self.types.push(component);
+    }
+
+    /// Lets new code of the game register its components, which replace those of the old one.
+    pub fn register_again(&mut self) {
+        let built_in = built_in::component_types().len();
+        let types = self.types.iter().skip(built_in);
+        self.outdated = types.map(|known| known.name.clone()).collect();
     }
 
     pub fn load(

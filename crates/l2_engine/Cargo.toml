@@ -17,6 +17,7 @@ l2_navigation.workspace = true
 l2_net.workspace = true
 l2_render.workspace = true
 l2_ui.workspace = true
+libloading.workspace = true
 log.workspace = true
 rapier3d.workspace = true
 ron.workspace = true

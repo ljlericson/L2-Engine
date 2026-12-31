@@ -164,7 +164,7 @@ impl Sandbox {
     /// Says what was reloaded, or why it was not.
     pub fn show_messages(&self, engine: &Engine, ui: &mut Ui) {
         let errors: Vec<_> = engine.reload_errors().collect();
-        if errors.is_empty() && self.notice.is_none() {
+        if errors.is_empty() && self.notice.is_none() && !engine.is_building() {
             return;
         }
         let panel = Style {
@@ -181,6 +181,9 @@ impl Sandbox {
         ui.container(panel, |ui| {
             for error in &errors {
                 ui.text(*error, wrong);
+            }
+            if engine.is_building() {
+                ui.text("Building the new code …", muted(ui));
             }
             // An older notice would seem to contradict an error.
             if let Some(notice) = &self.notice

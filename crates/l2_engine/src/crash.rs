@@ -221,7 +221,9 @@ fn report_panic(panic: &PanicHookInfo) {
     let ends = thread::current().id() == watch.thread;
     let message = panic.payload_as_str().unwrap_or("unknown");
     let thread = thread::current();
-    let thread = thread.name().unwrap_or("without a name").to_owned();
+    // The main thread has no name if another program has loaded the game.
+    let usual = if ends { "main" } else { "without a name" };
+    let thread = thread.name().unwrap_or(usual).to_owned();
     let place = match panic.location() {
         Some(place) => format!("{place}, in the thread `{thread}`"),
         None => format!("in the thread `{thread}`"),

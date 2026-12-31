@@ -4,8 +4,13 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+# For `cargo run -p live`.
+live = ["dep:l2_live"]
+
 [dependencies]
 env_logger.workspace = true
 l2_engine.workspace = true
+l2_live = { workspace = true, optional = true }
 log.workspace = true
 serde.workspace = true

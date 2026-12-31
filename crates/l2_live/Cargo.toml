@@ -1,0 +1,15 @@
+[package]
+name = "l2_live"
+description = "The engine as a library of its own, which every version of a game's code shares."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["dylib"]
+doc = false
+doctest = false
+test = false
+
+[dependencies]
+l2_engine.workspace = true

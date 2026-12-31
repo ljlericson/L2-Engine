@@ -111,6 +111,28 @@ where it was. The editor only touches the values that you change, so comments an
 of things in the file stay. Materials and prefabs can be changed in the file itself, even
 while the editor is open.
 
+## Changing the code while playing
+
+```sh
+cargo run -p live -- sandbox
+```
+
+This starts the sandbox, and builds it again whenever you save one of its source files. The
+first time takes a few minutes, because the engine is built in another way for this.
+
+- If only the insides of functions have changed, or there are new functions, the new code takes
+  over in the middle of the game, and everything stays where it is. For example, change
+  `THROW_SPEED` in [lib.rs](sandbox/src/lib.rs) and throw another crate.
+- If types have changed, or the engine, the game saves itself, starts again, and goes on from
+  there. It waits with that while you play with others, while the editor is open, or if you were
+  shot.
+- If something is wrong with the code, the game goes on and shows the errors. The terminal has
+  them in full.
+
+Code that only runs at the start, such as the one that loads sounds, does not run again. Close
+the window to stop. [live.rs](crates/l2_engine/src/live.rs) describes what a game of your own
+needs for this, and what else to know. So far, this was only tried on Linux.
+
 ## Giving it to others
 
 ```sh
@@ -147,5 +169,7 @@ change log levels.
 | `crates/l2_render` | Physically based renderer: materials, glass that tints, bends and blurs what is behind it, sun and point lights with soft shadows, sky, volumetric clouds, ambient occlusion, bloom, tone mapping, smooth edges and a 2D canvas on top. On the GPU, it also moves the surfaces of characters, particles such as smoke, sparks and fire, and liquids that flow, form pools and leave stains. Leaves out what cannot be seen, shows simpler versions of distant meshes, has settings from low to high quality, and measures how long the GPU takes. Independent of windowing. |
 | `crates/l2_ui` | User interface for games: layout (using [taffy](https://github.com/DioxusLabs/taffy)), text (using [cosmic-text](https://github.com/pop-os/cosmic-text)), buttons, sliders, text fields and menus that work with a mouse, a keyboard or a gamepad. Includes the font Open Sans under the [Apache License](crates/l2_ui/fonts/LICENSE-OpenSans.txt). |
 | `crates/l2_engine` | Main loop, window, keyboard, mouse and gamepads (using [gilrs](https://gitlab.com/gilrs-project/gilrs)), controls that players can change, settings that are kept in a file, timing, parent and child entities, animated characters whose movements blend and whose feet find the ground, their physical bodies (ragdolls that keep their balance), a character controller, characters that find their way, see and hear, acoustics that follow from the surroundings, emitters for particles and liquids, scene files (using [RON](https://github.com/ron-rs/ron)) with live reloading, saved games, an editor for them, loading in the background, playing with others, crash reports, a profiler, a resolution that adapts to the speed of the GPU, physics (using [rapier](https://rapier.rs)) with doors, wheels and other joints, motors, and ropes that can be cut, debug windows (using [egui](https://www.egui.rs)), the `Game` trait and built-in components. |
+| `crates/l2_live` | The engine as a shared library, for changing the code while playing. |
 | `sandbox` | Small scene for trying out engine features. |
+| `tools/live` | Runs a game and replaces its code when that changes. |
 | `tools/package` | Packs a game with everything it needs, to give it to others. |

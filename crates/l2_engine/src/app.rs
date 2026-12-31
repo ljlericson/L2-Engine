@@ -36,6 +36,7 @@ use crate::{
     gui::Gui,
     hierarchy,
     library::{Library, absolute, read_file},
+    live::{self, AnyGame, Change, Code, Live, State},
     loading::Preload,
     multiplayer::{Multiplayer, Parts},
     navigation::Navigation,
@@ -93,7 +94,11 @@ impl Default for WindowConfig {
 /// A game run by the engine. Each frame calls `fixed_update` zero or more
 /// times, each followed by a [`physics`](crate::physics) step, then `update`,
 /// `ui` and `render` once.
-pub trait Game: Sized {
+pub trait Game: Sized + 'static {
+    /// Makes the game's components [known](Engine::register_component). This runs before
+    /// `new`, and again whenever [the code is replaced](mod@crate::live).
+    fn register(_engine: &mut Engine) {}
+
     /// Loads resources and creates the initial state.
     fn new(engine: &mut Engine) -> Result<Self, BoxError>;
 
@@ -129,6 +134,15 @@ pub trait Game: Sized {
     ///
     /// Sounds are heard from where the camera is.
     fn render(&self, engine: &Engine, scene: &mut Scene);
+
+    /// Saves what is going on, because the game has to start again with new code; see
+    /// [`live`](mod@crate::live). In `new`, [`Engine::continues`] then tells to go on with it.
+    ///
+    /// In case of an error, the game goes on with the old code, shows the error, and tries
+    /// again a moment later. By default, the game starts from the beginning.
+    fn keep(&mut self, _engine: &mut Engine) -> Result<(), BoxError> {
+        Ok(())
+    }
 }
 
 /// The engine services available to a game.
@@ -167,6 +181,9 @@ pub struct Engine {
     pub(crate) cursor_captured: bool,
     exit: bool,
     failure: Option<BoxError>,
+    /// `None` if the code stays the same.
+    live: Option<Live>,
+    has_new_code: bool,
 }
 
 impl Engine {
@@ -421,6 +438,22 @@ impl Engine {
         }
     }
 
+    /// Whether new code is being built. See [`live`](mod@crate::live).
+    pub fn is_building(&self) -> bool {
+        self.live.as_ref().is_some_and(Live::is_building)
+    }
+
+    /// Whether the code of the game was replaced in this frame. See [`live`](mod@crate::live).
+    pub fn has_new_code(&self) -> bool {
+        self.has_new_code
+    }
+
+    /// Whether the game has just started again with new code, after it has
+    /// [kept](Game::keep) what was going on.
+    pub fn continues(&self) -> bool {
+        self.live.is_some() && std::env::var_os(live::CONTINUES).is_some()
+    }
+
     /// Shows how long frames take and what for, in a window for development. The details need
     /// the [profiler](Self::profiler) to be enabled.
     pub fn show_profiler(&self, ui: &mut egui::Ui) {
@@ -518,7 +551,7 @@ impl Engine {
 /// Writes a [report](crate::crash) if the game crashes or returns an error.
 pub fn run<G: Game>(config: WindowConfig) -> Result<(), EngineError> {
     crash::watch(&config.files, &config.title, &config.version);
-    let result = run_watched::<G>(config);
+    let result = run_watched(config, Code::of::<G>());
     if let Err(error) = &result {
         crash::report_error(error);
     }
@@ -526,10 +559,11 @@ pub fn run<G: Game>(config: WindowConfig) -> Result<(), EngineError> {
     result
 }
 
-fn run_watched<G: Game>(config: WindowConfig) -> Result<(), EngineError> {
+fn run_watched(config: WindowConfig, code: Code) -> Result<(), EngineError> {
     let event_loop = EventLoop::new()?;
-    let mut app = App::<G> {
+    let mut app = App {
         config,
+        code,
         running: None,
         error: None,
     };
@@ -539,14 +573,15 @@ fn run_watched<G: Game>(config: WindowConfig) -> Result<(), EngineError> {
 
 /// Adapts [`Game`] to winit, which only allows creating windows once its event
 /// loop is running.
-struct App<G> {
+struct App {
     config: WindowConfig,
-    running: Option<Running<G>>,
+    code: Code,
+    running: Option<Running>,
     error: Option<EngineError>,
 }
 
-struct Running<G> {
-    game: G,
+struct Running {
+    game: Box<dyn AnyGame>,
     engine: Engine,
     gui: Gui,
     keyboard: Keyboard,
@@ -564,19 +599,19 @@ struct Running<G> {
     last_frame: Instant,
 }
 
-impl<G: Game> App<G> {
+impl App {
     fn fail(&mut self, event_loop: &ActiveEventLoop, error: EngineError) {
         self.error = Some(error);
         event_loop.exit();
     }
 }
 
-impl<G: Game> ApplicationHandler for App<G> {
+impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.running.is_some() {
             return;
         }
-        match Running::new(event_loop, &self.config) {
+        match Running::new(event_loop, &self.config, self.code) {
             Ok(running) => self.running = Some(running),
             Err(error) => self.fail(event_loop, error),
         }
@@ -640,14 +675,29 @@ impl<G: Game> ApplicationHandler for App<G> {
     }
 }
 
+/// The game while there is none.
+struct Nothing;
+
+impl Game for Nothing {
+    fn new(_: &mut Engine) -> Result<Self, BoxError> {
+        Ok(Self)
+    }
+
+    fn render(&self, _: &Engine, _: &mut Scene) {}
+}
+
 /// Other modes would change the resolution of the screen, which takes long, and Wayland does
 /// not have them.
 fn borderless(fullscreen: bool) -> Option<Fullscreen> {
     fullscreen.then_some(Fullscreen::Borderless(None))
 }
 
-impl<G: Game> Running<G> {
-    fn new(event_loop: &ActiveEventLoop, config: &WindowConfig) -> Result<Self, EngineError> {
+impl Running {
+    fn new(
+        event_loop: &ActiveEventLoop,
+        config: &WindowConfig,
+        code: Code,
+    ) -> Result<Self, EngineError> {
         let attributes = Window::default_attributes()
             .with_title(&config.title)
             .with_inner_size(LogicalSize::new(config.size.0, config.size.1))
@@ -695,10 +745,12 @@ impl<G: Game> Running<G> {
             cursor_captured: false,
             exit: false,
             failure: None,
+            live: Live::connect(),
+            has_new_code: false,
         };
         engine.set_live_reload(cfg!(debug_assertions));
         let gui = Gui::new(&engine.window, &engine.renderer);
-        let game = G::new(&mut engine).map_err(EngineError::Game)?;
+        let game = code.start(&mut engine).map_err(EngineError::Game)?;
         engine.window.request_redraw();
 
         Ok(Self {
@@ -762,6 +814,7 @@ impl<G: Game> Running<G> {
         } = &mut self.engine;
         library.receive(LOADING_TIME, renderer);
         self.engine.reload_changed();
+        self.reload_code();
         {
             let _scope = scope("multiplayer");
             let (multiplayer, mut parts) = self.engine.multiplayer();
@@ -801,6 +854,58 @@ impl<G: Game> Running<G> {
         let _scope = scope("sound");
         self.place_listener();
         Ok(())
+    }
+
+    /// Replaces the game's code if there is a new version. None of it is running right now.
+    fn reload_code(&mut self) {
+        self.engine.has_new_code = false;
+        let Some(live) = &mut self.engine.live else {
+            return;
+        };
+        // For errors.
+        let name = PathBuf::from("the code of the game");
+        let error = match live.look(Instant::now()) {
+            None => return,
+            Some(Change::State(State::Failed(problem))) => Some(problem),
+            Some(Change::State(_)) => None,
+            Some(Change::Code(path)) => match live::load(&path) {
+                Ok(code) if self.take_over(code) => {
+                    log::info!("the game has new code");
+                    self.engine.has_new_code = true;
+                    None
+                }
+                Ok(_) => Some("The new code is for another game".into()),
+                Err(error) => Some(format!("Could not load the new code: {error}")),
+            },
+            Some(Change::Restart) => match self.game.keep(&mut self.engine) {
+                Ok(()) => {
+                    if let Some(live) = &self.engine.live {
+                        live.leave();
+                    }
+                    self.engine.exit = true;
+                    None
+                }
+                Err(error) => Some(format!(
+                    "The game has to start again for the new code, but not yet: {error}"
+                )),
+            },
+        };
+        match error {
+            Some(error) => self.engine.reload_errors.insert(name, error),
+            None => self.engine.reload_errors.remove(&name),
+        };
+    }
+
+    /// Returns whether this was possible.
+    fn take_over(&mut self, code: Code) -> bool {
+        // Something has to be there in the meantime.
+        let game = mem::replace(&mut self.game, Box::new(Nothing));
+        // SAFETY: The tool only offers code whose types are the same in memory. Otherwise, it
+        // asks for a restart.
+        let result = unsafe { code.take_over(game, &mut self.engine) };
+        let done = result.is_ok();
+        self.game = result.unwrap_or_else(|old| old);
+        done
     }
 
     fn fixed_update(&mut self) {

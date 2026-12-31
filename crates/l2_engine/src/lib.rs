@@ -5,8 +5,8 @@
 //! how the surroundings change [what the player hears](Acoustics), [smoke, sparks and
 //! liquids](effects), [scene files](scene) with an [`editor`] and saved games, [where a
 //! game's files are](files), [loading in the background](Engine::preload), [playing with
-//! others](multiplayer), [reports about crashes](crash), a [`profiler`], the [`Game`] trait,
-//! and the components the engine itself understands.
+//! others](multiplayer), [reports about crashes](crash), a [`profiler`], [new
+//! code while the game runs](mod@live), the [`Game`] trait, and the components the engine itself understands.
 
 mod acoustics;
 pub mod animation;
@@ -24,6 +24,7 @@ mod gui;
 pub mod hierarchy;
 mod input;
 mod library;
+pub mod live;
 mod loading;
 mod model;
 pub mod multiplayer;

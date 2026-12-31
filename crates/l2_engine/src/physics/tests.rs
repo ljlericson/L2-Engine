@@ -2,34 +2,34 @@ use l2_render::{MeshData, SolidShape};
 
 use super::*;
 
-const DT: f32 = 1.0 / 60.0;
+pub const DT: f32 = 1.0 / 60.0;
 
-struct Simulation {
-    physics: Physics,
-    world: World,
+pub struct Simulation {
+    pub physics: Physics,
+    pub world: World,
 }
 
 impl Simulation {
     /// An empty world with a floor at height 0.
-    fn new() -> (Self, Entity) {
+    pub fn new() -> (Self, Entity) {
         let mut world = World::new();
         let floor = world.spawn((Transform::default(), Collider::new(Shape::HalfSpace)));
         let physics = Physics::new();
         (Self { physics, world }, floor)
     }
 
-    fn spawn(&mut self, position: Vec3, collider: Collider, body: RigidBody) -> Entity {
+    pub fn spawn(&mut self, position: Vec3, collider: Collider, body: RigidBody) -> Entity {
         let transform = Transform::from_translation(position);
         self.world
             .spawn((transform, collider, body, Velocity::default()))
     }
 
-    fn step(&mut self) {
+    pub fn step(&mut self) {
         self.physics.step(&mut self.world, DT);
     }
 
     /// Returns all collisions along the way.
-    fn run(&mut self, seconds: f32) -> Vec<Collision> {
+    pub fn run(&mut self, seconds: f32) -> Vec<Collision> {
         let mut collisions = Vec::new();
         for _ in 0..(seconds / DT).round() as u32 {
             self.step();
@@ -38,21 +38,21 @@ impl Simulation {
         collisions
     }
 
-    fn position(&self, entity: Entity) -> Vec3 {
+    pub fn position(&self, entity: Entity) -> Vec3 {
         self.world.get::<Transform>(entity).unwrap().translation
     }
 
-    fn velocity(&self, entity: Entity) -> Velocity {
+    pub fn velocity(&self, entity: Entity) -> Velocity {
         *self.world.get::<Velocity>(entity).unwrap()
     }
 }
 
-fn cube(size: f32) -> Collider {
+pub fn cube(size: f32) -> Collider {
     Collider::cuboid(Vec3::splat(size))
 }
 
 #[track_caller]
-fn assert_near(actual: f32, expected: f32, tolerance: f32) {
+pub fn assert_near(actual: f32, expected: f32, tolerance: f32) {
     assert!(
         (actual - expected).abs() <= tolerance,
         "expected {expected} ± {tolerance}, got {actual}"
@@ -150,7 +150,7 @@ fn despawned_entities_leave_nothing_behind() {
     sim.step();
     assert!(sim.physics.bodies.is_empty() && sim.physics.parts.is_empty());
     assert!(sim.physics.entities.is_empty());
-    assert_eq!(sim.physics.simulation.bodies.len(), 0);
+    assert_eq!(sim.physics.body_count(), 0);
     assert_eq!(sim.physics.simulation.colliders.len(), 0);
 }
 
@@ -612,7 +612,7 @@ fn parts_can_come_and_go() {
     // Only the floor is left.
     assert_eq!(sim.physics.parts.len(), 1);
     assert_eq!(sim.physics.simulation.colliders.len(), 1);
-    assert_eq!(sim.physics.simulation.bodies.len(), 1);
+    assert_eq!(sim.physics.body_count(), 1);
 }
 
 #[test]

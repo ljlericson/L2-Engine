@@ -12,6 +12,7 @@ use crate::{Sandbox, actions::PlayerAction};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
+    fullscreen: bool,
     graphics: Graphics,
     /// Whether to draw fewer pixels to keep the frame rate.
     auto_resolution: bool,
@@ -48,6 +49,7 @@ impl Default for Preferences {
     fn default() -> Self {
         let auto = AutoResolution::default();
         Self {
+            fullscreen: false,
             graphics: Graphics::Automatic,
             auto_resolution: auto.enabled,
             frame_rate: auto.frame_rate,
@@ -84,6 +86,7 @@ impl Sandbox {
             })
             .unwrap_or_default();
         let saved = &self.saved;
+        engine.set_fullscreen(saved.fullscreen);
         match saved.graphics {
             Graphics::Automatic => {}
             Graphics::Low => engine.renderer.set_quality(Quality::LOW),
@@ -106,6 +109,7 @@ impl Sandbox {
     fn preferences(&self, engine: &Engine) -> Preferences {
         let quality = engine.renderer.quality();
         Preferences {
+            fullscreen: engine.fullscreen(),
             graphics: match quality {
                 _ if quality == self.usual_quality => Graphics::Automatic,
                 Quality::LOW => Graphics::Low,

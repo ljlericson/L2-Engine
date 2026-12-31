@@ -524,7 +524,7 @@ fn only_people_can_be_ragdolls() {
     assert_eq!(sim.physics.mass(sim.person), Some(75.0));
     sim.world.despawn(sim.person).unwrap();
     sim.physics.step(&mut sim.world, DT);
-    assert_eq!(sim.physics.simulation().bodies.len(), 1);
+    assert_eq!(sim.physics.body_count(), 1);
 }
 
 #[test]

@@ -36,12 +36,42 @@
 //! ```
 //!
 //! The engine's components are called `name`, `transform`, `bone`, `mesh`, `model`,
-//! `animation`, `light`, `collider`, `rigid_body`, `velocity` and `sound_source`. They have the same fields
-//! as in Rust, and fields that are left out have their usual value. There are a few
-//! differences: rotations are in degrees around X, Y and Z, a scale can be a single
-//! number, and models and sounds are paths that start at the directory of the scene
-//! file. Games add their own with
+//! `animation`, `light`, `collider`, `rigid_body`, `velocity`, `joint`, `rope` and
+//! `sound_source`. They have the same fields as in Rust, and fields that are left out have
+//! their usual value. There are a few differences: rotations are in degrees around X, Y and
+//! Z, a scale can be a single number, and models and sounds are paths that start at the
+//! directory of the scene file. Games add their own with
 //! [`Engine::register_component`](crate::Engine::register_component).
+//!
+//! # Doors and ropes
+//!
+//! [Joints](crate::physics::Joint) and [ropes](crate::physics::Rope) can name what they are
+//! connected to:
+//!
+//! ```ron
+//! // The hinge is where the entity is. A weak motor closes the door.
+//! (
+//!     transform: (translation: (2, 0, 0)),
+//!     rigid_body: (),
+//!     joint: (
+//!         kind: Hinge(axis: (0, 1, 0), range: (-100, 100)),
+//!         motor: (goal: Position(0), force: 12),
+//!     ),
+//!     children: [(prefab: "crate", transform: (translation: (0.5, 1, 0), scale: (1, 2, 0.05)))],
+//! ),
+//! // Hangs from the ceiling.
+//! (
+//!     prefab: "crate",
+//!     name: "cargo",
+//!     transform: (translation: (5, 1, 0)),
+//!     rope: (at: (0, 0.5, 0), to: Point((5, 3, 0)), material: "wood"),
+//! ),
+//! // A second rope from somewhere else.
+//! (
+//!     transform: (translation: (6, 3, 0)),
+//!     rope: (to: Body(to: Named("cargo"), at: (0.5, 0.5, 0)), material: "wood"),
+//! ),
+//! ```
 //!
 //! # Children
 //!

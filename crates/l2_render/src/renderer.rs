@@ -18,7 +18,7 @@ use crate::{
     liquid_surface::LiquidSurface,
     particles::{Particles, Side},
     pipelines::{InstanceRaw, Pipelines, SAMPLES},
-    post::{PostProcessing, PostTargets},
+    post::{PostProcessing, PostTargets, Source},
     scene::SkinInstance,
     shadows::{CASCADES, Cascades, ShadowMaps, bounding_sphere},
     simplify::simplify,
@@ -232,6 +232,9 @@ enum Tolerance {
 /// Everything whose size depends on the size of the screen.
 struct Targets {
     size: (u32, u32),
+    screen_size: (u32, u32),
+    /// See [`Quality::smooth_edges`].
+    smooth_edges: bool,
     depth: wgpu::TextureView,
     multisampled: wgpu::TextureView,
     scene: wgpu::Texture,
@@ -758,14 +761,18 @@ impl Renderer {
         let maps_replaced = self.light_shadow_maps.reserve(&self.device, shadowed.len())
             | mem::take(&mut self.lighting_changed);
         let mut targets = match self.targets.take() {
-            Some(mut targets) if targets.size == size => {
+            Some(mut targets)
+                if targets.size == size
+                    && targets.screen_size == screen_size
+                    && targets.smooth_edges == self.quality.smooth_edges =>
+            {
                 if maps_replaced {
                     targets.lighting =
                         self.create_lighting(&targets.ambient_occlusion.result, &targets.details);
                 }
                 targets
             }
-            _ => self.create_targets(size),
+            _ => self.create_targets(size, screen_size),
         };
         let maps = self.light_shadow_maps.assign(&shadowed);
         let shadowed = maps.iter().zip(shadowed);
@@ -976,10 +983,14 @@ impl Renderer {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &targets.multisampled,
                     depth_slice: None,
-                    resolve_target: Some(&targets.scene_view),
+                    // Smooth edges need a better average than the GPU has built in.
+                    resolve_target: (!targets.smooth_edges).then_some(&targets.scene_view),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Discard,
+                        store: match targets.smooth_edges {
+                            true => wgpu::StoreOp::Store,
+                            false => wgpu::StoreOp::Discard,
+                        },
                     },
                 })],
                 depth_stencil_attachment: Some(depth_attachment(
@@ -997,6 +1008,8 @@ impl Renderer {
             pass.set_bind_group(0, &sky_bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
+        self.post
+            .resolve(&mut encoder, &targets.post, &targets.scene_view);
         end_part(&mut encoder, "surfaces and sky");
         if let Some((liquid, surface)) = &mut self.liquid
             && liquid.is_active()
@@ -1196,6 +1209,7 @@ impl Renderer {
             size,
             enlarged: size != screen_size,
             shadow_samples: self.quality.shadow_samples,
+            smooth_edges: self.quality.smooth_edges,
             number: self.frame_number,
         });
         self.previous_view_projection = view_projection;
@@ -1446,7 +1460,7 @@ impl Renderer {
         pass.draw_indexed(indices, base_vertex, instances);
     }
 
-    fn create_targets(&self, size: (u32, u32)) -> Targets {
+    fn create_targets(&self, size: (u32, u32), screen_size: (u32, u32)) -> Targets {
         let device = &self.device;
         let multisampled = |label, format, usage| {
             device
@@ -1486,17 +1500,30 @@ impl Renderer {
             self.ambient_occlusion
                 .create_targets(device, size, &self.frame, &depth);
 
+        let multisampled = multisampled(
+            "multisampled scene",
+            HDR_FORMAT,
+            wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let smooth_edges = self.quality.smooth_edges;
+
         Targets {
             size,
-            multisampled: multisampled(
-                "multisampled scene",
-                HDR_FORMAT,
-                wgpu::TextureUsages::TEXTURE_BINDING,
-            ),
+            screen_size,
+            smooth_edges,
             lighting: self.create_lighting(&ambient_occlusion.result, &details),
-            post: self
-                .post
-                .create_targets(device, size, &self.frame, &scene_view),
+            post: self.post.create_targets(
+                device,
+                &Source {
+                    size,
+                    frame: &self.frame,
+                    scene: &scene_view,
+                    multisampled: &multisampled,
+                    smooth_edges,
+                    enlarged: size != screen_size,
+                },
+            ),
+            multisampled,
             depth,
             scene,
             scene_view,

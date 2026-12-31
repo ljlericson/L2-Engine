@@ -1889,3 +1889,35 @@ fn distant_meshes_become_simpler_without_looking_different() {
     let (_, farther) = render(0.4, 30.0);
     assert!(farther < fewer);
 }
+
+#[test]
+fn edges_of_bright_things_are_smooth() {
+    let mut harness = Harness::new();
+    let cube = harness.renderer.add_mesh(&MeshData::cube(2.4));
+    // Fifty times as bright as white, like a lamp.
+    let lamp = harness.color(Vec3::splat(50.0));
+    let mut scene = scene();
+    scene.tone_mapping = ToneMapping::default();
+    scene.draw(cube, lamp, Mat4::from_rotation_z(0.2));
+    let mut render = |smooth_edges| {
+        harness.renderer.set_quality(Quality {
+            smooth_edges,
+            ..Quality::HIGH
+        });
+        harness.render(&scene)
+    };
+    let pictures = [false, true].map(&mut render);
+    // How many of the columns have something between black and white at the upper edge, which
+    // is not level.
+    let [rough, smooth] = pictures.each_ref().map(|pixel| {
+        let columns = CENTER - 10..CENTER + 10;
+        let gray = |x: &u32| (0..CENTER).any(|y| (50..200).contains(&pixel(*x, y)[0]));
+        columns.filter(gray).count()
+    });
+    assert!(rough < 8 && smooth > 15, "{rough} and {smooth} of 20");
+    let [rough, smooth] = pictures;
+    for (x, y) in [(0, 0), (CENTER, CENTER), (CENTER, 2)] {
+        let difference = rough(x, y)[0].abs_diff(smooth(x, y)[0]);
+        assert!(difference <= 2, "{x} {y}: {difference}");
+    }
+}

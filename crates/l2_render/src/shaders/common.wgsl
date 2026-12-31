@@ -30,7 +30,8 @@ struct Frame {
     // x: exposure, y: bloom, z: tone mapping mode, w: 1 if the scene has fewer pixels than
     // the screen.
     post: vec4f,
-    // xy: the size of the scene in pixels, z: how often shadow maps are looked at.
+    // xy: the size of the scene in pixels, z: how often shadow maps are looked at, w: 1 if
+    // edges next to bright lights are smooth.
     screen: vec4f,
 }
 

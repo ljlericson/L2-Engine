@@ -97,16 +97,40 @@ impl Bullets {
         direction: Vec3,
         random: &mut Random,
     ) {
+        /// How close to a rope is close enough to cut it.
+        const NEAR: f32 = 0.012;
+        let reach = self.fly(engine, shooter, origin, direction, random);
+        let physics = &mut engine.physics;
+        if let Some(rope) = physics.find_rope(origin, direction, reach, NEAR) {
+            physics.cut_rope(rope.entity, rope.point);
+            if let Some(hole) = self.holes.get(Surface::Wood as usize) {
+                play(engine, &hole.sound, 0.4, rope.point, random);
+            }
+        }
+    }
+
+    /// Returns how far it got.
+    fn fly(
+        &mut self,
+        engine: &mut Engine,
+        shooter: Option<Entity>,
+        origin: Vec3,
+        direction: Vec3,
+        random: &mut Random,
+    ) -> f32 {
+        const REACH: f32 = 300.0;
         let mut passed: Vec<_> = shooter.into_iter().collect();
+        let mut reach = 0.0;
         let mut powers = [1.0, 0.6, 0.35].into_iter().peekable();
         while let Some(&power) = powers.peek() {
             let physics = &engine.physics;
-            let hit = physics.raycast_where(origin, direction, 300.0, |e| !passed.contains(&e));
+            let hit = physics.raycast_where(origin, direction, REACH, |e| !passed.contains(&e));
             let Some(hit) = hit else {
-                return;
+                return REACH;
             };
+            reach = hit.distance;
             if self.hurt(engine, &hit, direction, power, random) {
-                return;
+                return reach;
             }
             let push = direction * PUSH_GLASS;
             if self.glass.shatter(engine, hit.entity, hit.point, push) {
@@ -118,12 +142,13 @@ impl Bullets {
                 Some(part) => self.hit_person(engine, &hit, part, direction, power, random),
                 None => {
                     self.hit_thing(engine, &hit, direction, power, random);
-                    return;
+                    return reach;
                 }
             }
             passed.push(hit.entity);
             powers.next();
         }
+        reach
     }
 
     /// Returns whether it was someone with a [`Health`].

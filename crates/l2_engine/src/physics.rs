@@ -30,9 +30,16 @@
 //! [`Collision`] or [`RayHit`], the entity is the part that was hit, and everything
 //! that expects a body also accepts one of its parts.
 //!
+//! A [`Joint`] connects a body to something else, such as a door to its frame. A [`Rope`] ties
+//! it to something.
+//!
 //! Units are meters, kilograms and seconds. The simulation itself is done by
 //! [rapier](https://rapier.rs), which is not part of the interface.
 
+#[cfg(test)]
+mod hanging_tests;
+mod joint;
+mod rope;
 mod shape;
 #[cfg(test)]
 mod tests;
@@ -45,11 +52,17 @@ use std::{
 
 use glam::{Quat, Vec3};
 use l2_ecs::{Commands, Component, Entity, With, Without, World};
-use l2_render::Solid;
+use l2_render::{MaterialHandle, Solid};
 use rapier3d::prelude as rapier;
 use serde::{Deserialize, Serialize};
 
+pub use joint::{Anchor, Goal, Joint, JointKind, Motor, Rest};
+pub use rope::{Rope, RopeEnd, RopeHit};
+pub(crate) use rope::{Tie, Ties, bones as rope_bones, is_rope, tube as rope_tube};
 pub use shape::{Geometry, Shape};
+
+use joint::Joints;
+use rope::Ropes;
 
 use crate::{
     PreviousTransform, Transform,
@@ -229,15 +242,21 @@ pub struct Physics {
     pub gravity: Vec3,
     simulation: rapier::PhysicsWorld,
     /// Ordered, so that the same game gives the same result on every run.
-    bodies: BTreeMap<Entity, Body>,
+    bodies: Bodies,
     parts: BTreeMap<Entity, Part>,
     entities: HashMap<rapier::ColliderHandle, Entity>,
     ragdolls: Ragdolls,
     characters: Characters,
+    joints: Joints,
+    ropes: Ropes,
+    /// Never moves, and is not solid.
+    ground: rapier::RigidBodyHandle,
     impulses: Vec<Impulse>,
     collisions: Vec<Collision>,
     steps: u64,
 }
+
+type Bodies = BTreeMap<Entity, Body>;
 
 /// An entity's body, with the component values it was last synchronized to. Any
 /// difference from the current components was made by the game.
@@ -300,9 +319,14 @@ impl Default for Physics {
 
 impl Physics {
     pub fn new() -> Self {
+        let mut simulation = rapier::PhysicsWorld::new();
+        let ground = simulation.insert_body(rapier::RigidBodyBuilder::fixed());
         Self {
             gravity: Vec3::new(0.0, -9.81, 0.0),
-            simulation: rapier::PhysicsWorld::new(),
+            simulation,
+            ground,
+            joints: Joints::default(),
+            ropes: Ropes::default(),
             bodies: BTreeMap::new(),
             parts: BTreeMap::new(),
             entities: HashMap::new(),
@@ -346,6 +370,49 @@ impl Physics {
         });
     }
 
+    /// How far a [hinge](JointKind::Hinge) is turned, in degrees, or a
+    /// [slider](JointKind::Slider) is moved, in meters. `None` for everything else and before
+    /// the first step.
+    pub fn joint_position(&self, entity: Entity) -> Option<f32> {
+        self.joints.position(entity, &self.simulation)
+    }
+
+    /// Entities whose [`Joint`] or [`Rope`] had to hold more than its strength in the latest
+    /// step. Such an entity has lost its [`Joint`]. A broken rope hangs in two pieces.
+    pub fn broken(&self) -> impl Iterator<Item = Entity> {
+        let broken = self.joints.broken().iter().chain(self.ropes.broken());
+        broken.copied()
+    }
+
+    /// Finds the first [`Rope`] along a ray, which may miss it by `margin` in meters. This does
+    /// not look for anything that is in the way.
+    pub fn find_rope(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        margin: f32,
+    ) -> Option<RopeHit> {
+        let direction = direction.try_normalize()?;
+        self.ropes.find(origin, direction, max_distance, margin)
+    }
+
+    /// Cuts the [`Rope`] of an entity where it is closest to a point in the world. Both pieces
+    /// stay, until the component is removed or changed. From then on, it describes what the
+    /// entity still has: a [loose](RopeEnd::Loose) rope that is shorter. Returns whether there
+    /// was a rope.
+    pub fn cut_rope(&mut self, entity: Entity, point: Vec3) -> bool {
+        self.ropes.cut(entity, point, &mut self.simulation)
+    }
+
+    /// See [`Ropes::drawn`].
+    pub(crate) fn drawn_ropes(
+        &self,
+        alpha: f32,
+    ) -> impl Iterator<Item = (f32, MaterialHandle, Vec<Vec3>)> {
+        self.ropes.drawn(alpha)
+    }
+
     /// The mass of a dynamic body or [`Ragdoll`] in kilograms. `None` for other entities
     /// and before the first step.
     pub fn mass(&self, entity: Entity) -> Option<f32> {
@@ -359,6 +426,12 @@ impl Physics {
     #[cfg(test)]
     pub(crate) fn doll(&self, entity: Entity) -> &crate::ragdoll::Doll {
         self.ragdolls.doll(entity)
+    }
+
+    /// How many bodies are simulated, without the one that things are fixed to.
+    #[cfg(test)]
+    pub(crate) fn body_count(&self) -> usize {
+        self.simulation.bodies.len() - 1
     }
 
     pub(crate) fn simulation(&self) -> &rapier::PhysicsWorld {
@@ -389,7 +462,9 @@ impl Physics {
         accept: impl Fn(Entity) -> bool,
     ) -> Option<RayHit> {
         let direction = direction.try_normalize()?;
-        let accept = |handle, _: &rapier::Collider| accept(self.entities[&handle]);
+        let accept = |handle, collider: &rapier::Collider| {
+            !is_rope(collider) && accept(self.entities[&handle])
+        };
         let filter = rapier::QueryFilter::new()
             .exclude_sensors()
             .predicate(&accept);
@@ -413,7 +488,7 @@ impl Physics {
             return true;
         };
         let accept = |_, collider: &rapier::Collider| {
-            collider.user_data != SEE_THROUGH && !is_person(collider)
+            collider.user_data != SEE_THROUGH && !is_person(collider) && !is_rope(collider)
         };
         let filter = rapier::QueryFilter::new()
             .exclude_sensors()
@@ -427,7 +502,7 @@ impl Physics {
 
     /// Like [`raycast`](Self::raycast) for sound, which people do not stop.
     pub(crate) fn sound_ray(&self, from: Vec3, direction: Vec3, reach: f32) -> Option<RayHit> {
-        let accept = |_, collider: &rapier::Collider| !is_person(collider);
+        let accept = |_, collider: &rapier::Collider| !is_person(collider) && !is_rope(collider);
         let filter = rapier::QueryFilter::new()
             .exclude_sensors()
             .predicate(&accept);
@@ -448,7 +523,7 @@ impl Physics {
     /// one ends, in meters. 0 if there is nothing. What the sound itself is in does not
     /// count, since that is probably what makes it.
     pub(crate) fn thickness_between(&self, listener: Vec3, sound: Vec3) -> f32 {
-        let accept = |_, collider: &rapier::Collider| !is_person(collider);
+        let accept = |_, collider: &rapier::Collider| !is_person(collider) && !is_rope(collider);
         let filter = rapier::QueryFilter::new()
             .exclude_sensors()
             .predicate(&accept);
@@ -531,6 +606,11 @@ impl Physics {
         self.read_components(world);
         self.remove_missing();
         self.finish_bodies();
+        let simulation = &mut self.simulation;
+        self.joints
+            .read(world, &self.bodies, simulation, self.ground);
+        self.ropes
+            .read(world, &self.bodies, simulation, self.ground, self.gravity);
         self.push();
 
         let events = Events::default();
@@ -548,10 +628,15 @@ impl Physics {
             self.ragdolls.push(entity, impulse, Some(point));
         }
         self.ragdolls.act(world, &mut self.simulation, dt);
-        self.simulation.step_with_events(&Hooks, &events);
+        let hooks = Hooks {
+            ties: self.ropes.ties(),
+        };
+        self.simulation.step_with_events(&hooks, &events);
 
         self.store_collisions(events);
         self.write_components(world);
+        self.joints.write(world, &mut self.simulation, dt);
+        self.ropes.write(&mut self.simulation, dt);
         self.ragdolls.write(world, &self.simulation);
     }
 
@@ -724,7 +809,12 @@ impl Physics {
         self.collisions.clear();
         for (event, impact) in &events {
             let colliders = [event.collider1(), event.collider2()];
-            let entities = colliders.map(|handle| self.entities[&handle]);
+            // Ropes are not in there. They touch things all the time.
+            let entities = colliders.map(|handle| self.entities.get(&handle).copied());
+            let [Some(first), Some(second)] = entities else {
+                continue;
+            };
+            let entities = [first, second];
             if entities[0] == entities[1] {
                 // Someone who touches themselves.
                 continue;

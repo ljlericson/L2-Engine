@@ -11,7 +11,7 @@ use crate::{
     animation::{Animator, BoneAttachment},
     effects::{DecalRenderer, LiquidEmitter, ParticleEmitter},
     hierarchy::{children, detach},
-    physics::{BodyKind, Collider, RigidBody, Shape, Velocity},
+    physics::{Anchor, BodyKind, Collider, Joint, Physics, RigidBody, Rope, Shape, Velocity},
     ragdoll::{BodyPart, Ragdoll},
     test_util::TestDirectory,
 };
@@ -835,4 +835,59 @@ fn effects_can_be_saved_and_loaded_again() {
     again.directory.write("poster.png", png);
     again.load(&saved).unwrap();
     check(&again);
+}
+
+#[test]
+fn doors_and_ropes_can_be_saved_while_they_move() {
+    let mut test = Test::new("doors");
+    let text = r#"(
+        materials: { "hemp": (roughness: 0.9) },
+        entities: [
+            (
+                name: "door",
+                transform: (translation: (2, 1, 0)),
+                rigid_body: (),
+                joint: (
+                    kind: Hinge(axis: (0, 1, 0), range: (-100, 100)),
+                    motor: (goal: Speed(60), force: 1000),
+                ),
+                children: [(transform: (translation: (0.5, 0, 0)), collider: (shape: Cuboid(size: (1, 1.8, 0.05))))],
+            ),
+            (name: "cargo", transform: (translation: (5, 1, 0)), collider: (), rigid_body: (),
+             rope: (at: (0, 0.5, 0), to: Point((5, 3, 0)), material: "hemp")),
+            (name: "hook", transform: (translation: (5.5, 3, 0)),
+             rope: (to: Body(to: Named("cargo"), at: (0.5, 0.5, 0)), radius: 0.02)),
+            (name: "wheel", transform: (translation: (9, 1, 0)), collider: (), rigid_body: (),
+             joint: (to: Named("door"), kind: Ball, strength: 900)),
+        ],
+    )"#;
+    let id = test.load(text).unwrap();
+    assert!(test.get::<Rope>("cargo").material.is_some());
+    assert_eq!(test.get::<Joint>("wheel").strength, 900.0);
+    assert_eq!(test.get::<Joint>("wheel").to, Anchor::Named("door".into()));
+
+    let mut physics = Physics::default();
+    let mut run = |world: &mut World, steps: usize| {
+        for _ in 0..steps {
+            physics.step(world, 1.0 / 60.0);
+        }
+    };
+    let door = test.find("door").unwrap();
+    test.world.remove::<Joint>(test.find("wheel").unwrap());
+    run(&mut test.world, 60);
+    let saved = test.save(id, "saved.ron");
+
+    let mut again = Test::new("doors_again");
+    again.load(&saved).unwrap();
+    assert_eq!(again.get::<Joint>("door"), test.get::<Joint>("door"));
+    assert!(again.get::<Joint>("door").rest.is_some());
+    assert_eq!(again.get::<Rope>("hook"), test.get::<Rope>("hook"));
+    let mut others = Physics::default();
+    others.step(&mut again.world, 1.0 / 60.0);
+    let copy = again.find("door").unwrap();
+    let angle = others.joint_position(copy).unwrap();
+    assert!((50.0..70.0).contains(&angle), "{angle}");
+    run(&mut test.world, 1);
+    let original = physics.joint_position(door).unwrap();
+    assert!((angle - original).abs() < 2.0, "{angle} {original}");
 }

@@ -24,6 +24,7 @@ pub mod physics;
 pub mod profiler;
 pub mod ragdoll;
 mod resolution;
+mod rope_meshes;
 pub mod scene;
 pub mod senses;
 pub mod settings;

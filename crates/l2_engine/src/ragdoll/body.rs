@@ -8,7 +8,7 @@ use rapier3d::{parry::bounding_volume::BoundingVolume, prelude as rapier};
 use super::{anatomy::*, figure::*};
 use crate::{
     character::is_character,
-    physics::{from_vector, vector},
+    physics::{Tie, Ties, from_vector, vector},
 };
 
 /// Bodies do not get faster than this, in m/s and rad/s.
@@ -553,15 +553,25 @@ pub(crate) fn lies_on_ground(collider: &rapier::Collider) -> bool {
 }
 
 /// Decides which parts of a body can touch each other.
-pub(crate) struct Hooks;
+pub(crate) struct Hooks<'a> {
+    pub ties: &'a Ties,
+}
 
-impl rapier::PhysicsHooks for Hooks {
+impl rapier::PhysicsHooks for Hooks<'_> {
     fn filter_contact_pair(
         &self,
         context: &rapier::PairFilterContext,
     ) -> Option<rapier::SolverFlags> {
         let first = &context.colliders[context.collider1];
         let second = &context.colliders[context.collider2];
+        let is_tied = |rope, body: Option<rapier::RigidBodyHandle>| {
+            let ends = self.ties.get(&rope);
+            body.is_some() && ends.is_some_and(|ends| ends.contains(&body.map(Tie::Body)))
+        };
+        if is_tied(context.collider1, second.parent()) || is_tied(context.collider2, first.parent())
+        {
+            return None;
+        }
         let touch = match (part(first), part(second)) {
             (Some(a), Some(b)) => owner(first) != owner(second) || can_touch(a, b),
             (Some(_), None) => !(is_character(second) && lies_on_ground(first)),
@@ -569,5 +579,21 @@ impl rapier::PhysicsHooks for Hooks {
             (None, None) => true,
         };
         touch.then_some(rapier::SolverFlags::COMPUTE_RIGID_IMPULSES)
+    }
+
+    /// Only runs for ropes.
+    fn modify_solver_contacts(&self, context: &mut rapier::ContactModificationContext) {
+        let colliders = [context.collider1, context.collider2];
+        let Some(contacts) = context.rigid_mut() else {
+            return;
+        };
+        let segments = [contacts.manifold.subshape1, contacts.manifold.subshape2];
+        let at_knot = |(rope, segment)| {
+            let ends = self.ties.get(rope);
+            ends.is_some_and(|ends| ends.contains(&Some(Tie::Knot(segment))))
+        };
+        if colliders.iter().zip(segments).any(at_knot) {
+            contacts.solver_contacts.clear();
+        }
     }
 }

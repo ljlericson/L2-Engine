@@ -319,7 +319,11 @@ impl TransparencyRenderer {
         let behind = shader(
             device,
             "behind glass",
-            &[common, include_str!("shaders/behind.wgsl")],
+            &[
+                common,
+                include_str!("shaders/resolve.wgsl"),
+                include_str!("shaders/behind.wgsl"),
+            ],
         );
         let picture = |filterable| wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Float { filterable },
@@ -526,7 +530,13 @@ impl TransparencyRenderer {
                     (4, TextureView(picture.multisampled)),
                 ],
             ),
-            finish: group(&self.finish, &[(4, TextureView(picture.multisampled))]),
+            finish: group(
+                &self.finish,
+                &[
+                    (0, frame.as_entire_binding()),
+                    (4, TextureView(picture.multisampled)),
+                ],
+            ),
             size,
             shrink: shrink.collect(),
             fill: group(&self.fill, &[(1, TextureView(&mips[0]))]),

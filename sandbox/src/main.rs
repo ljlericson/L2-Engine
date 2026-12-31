@@ -201,6 +201,9 @@ impl Game for Sandbox {
     }
 
     fn update(&mut self, engine: &mut Engine) {
+        if engine.input.key_just_pressed(KeyCode::F11) {
+            engine.set_fullscreen(!engine.fullscreen());
+        }
         self.update_preferences(engine);
         if self.update_menu(engine) {
             // What was pressed for this does nothing else.

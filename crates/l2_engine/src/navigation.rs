@@ -51,7 +51,7 @@ use crate::{
     Transform,
     character::CharacterController,
     hierarchy::Parent,
-    physics::{Physics, from_vector, is_person, vector},
+    physics::{Physics, from_vector, is_person, is_rope, vector},
     ragdoll::{Ragdoll, RagdollState},
 };
 
@@ -272,7 +272,10 @@ impl Navigation {
     fn look_around(&mut self, simulation: &rapier::PhysicsWorld) {
         let mut changes = Vec::new();
         for (handle, collider) in simulation.colliders.iter() {
-            if collider.is_sensor() || !collider.is_enabled() || is_person(collider) {
+            if collider.is_sensor() || !collider.is_enabled() {
+                continue;
+            }
+            if is_person(collider) || is_rope(collider) {
                 continue;
             }
             let bounds = collider.compute_aabb();
@@ -280,6 +283,14 @@ impl Navigation {
             let body = collider.parent().map(|body| &simulation.bodies[body]);
             let is_loose = body.is_some_and(|body| body.is_dynamic());
             if is_loose && (max - min).max_element() < Self::SMALL {
+                continue;
+            }
+            // Doors can be pushed open.
+            if is_loose
+                && collider
+                    .parent()
+                    .is_some_and(|body| can_swing(simulation, body))
+            {
                 continue;
             }
             let shape = collider.shape() as *const dyn rapier::Shape as *const () as usize;
@@ -908,4 +919,13 @@ impl Navigator {
             None => self.end(NavigatorState::Blocked),
         }
     }
+}
+
+/// Whether a body hangs on something that lets it move, like a door.
+fn can_swing(simulation: &rapier::PhysicsWorld, body: rapier::RigidBodyHandle) -> bool {
+    let mut joints = simulation.impulse_joints.attached_joints(body);
+    // What hangs is always the second of the two.
+    joints.any(|(_, second, _, joint)| {
+        second == body && joint.data.locked_axes != rapier::JointAxesMask::LOCKED_FIXED_AXES
+    })
 }

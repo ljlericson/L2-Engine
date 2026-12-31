@@ -13,6 +13,10 @@ pub struct Quality {
     /// 1. It is then enlarged to fill the screen. This has the largest effect of all. The
     /// [canvas](crate::Canvas) always has the full resolution.
     pub resolution: f32,
+    /// Every pixel always has four samples, which smooths the outlines of objects. This also
+    /// smooths outlines next to bright lights, reflections, the edges of shadows and what is
+    /// seen through glass.
+    pub smooth_edges: bool,
     /// The width of each of the sun's shadow maps in pixels. More make shadows sharper.
     pub sun_shadow_size: u32,
     /// The width of each side of the shadow maps of lamps.
@@ -37,6 +41,7 @@ impl Quality {
 
     pub const LOW: Self = Self {
         resolution: 0.7,
+        smooth_edges: true,
         sun_shadow_size: 1024,
         lamp_shadow_size: 256,
         lamp_shadows: 2,
@@ -49,6 +54,7 @@ impl Quality {
 
     pub const MEDIUM: Self = Self {
         resolution: 0.85,
+        smooth_edges: true,
         sun_shadow_size: 1536,
         lamp_shadow_size: 384,
         lamp_shadows: 4,
@@ -61,6 +67,7 @@ impl Quality {
 
     pub const HIGH: Self = Self {
         resolution: 1.0,
+        smooth_edges: true,
         sun_shadow_size: 2048,
         lamp_shadow_size: 512,
         lamp_shadows: Self::MAX_LAMP_SHADOWS,

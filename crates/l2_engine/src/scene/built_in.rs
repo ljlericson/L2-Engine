@@ -13,7 +13,7 @@ use crate::{
     character::CharacterController,
     effects::{DecalRenderer, LiquidEmitter, ParticleEmitter},
     navigation::Navigator,
-    physics::{Collider, Geometry, RigidBody, Shape, Velocity},
+    physics::{Collider, Geometry, Joint, RigidBody, Rope, RopeEnd, Shape, Velocity},
     ragdoll::Ragdoll,
 };
 
@@ -37,6 +37,8 @@ pub(super) fn component_types() -> Vec<ComponentType> {
         ComponentType::new::<Collider>("collider"),
         ComponentType::new::<RigidBody>("rigid_body"),
         ComponentType::new::<Velocity>("velocity"),
+        ComponentType::new::<Joint>("joint"),
+        ComponentType::new::<Rope>("rope"),
         ComponentType::new::<SoundSource>("sound_source"),
     ]
 }
@@ -408,6 +410,77 @@ impl SceneComponent for Collider {
             sensor: self.sensor,
             see_through: self.see_through,
             absorption: self.absorption,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename = "Rope", default, deny_unknown_fields)]
+pub struct RopeData {
+    at: Vec3,
+    to: RopeEnd,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    length: Option<f32>,
+    radius: f32,
+    density: f32,
+    strength: f32,
+    /// One of the scene's materials.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    material: Option<String>,
+}
+
+impl Default for RopeData {
+    fn default() -> Self {
+        let Rope {
+            at,
+            to,
+            length,
+            radius,
+            density,
+            strength,
+            material: _,
+        } = Rope::new(RopeEnd::Loose);
+        Self {
+            at,
+            to,
+            length,
+            radius,
+            density,
+            strength,
+            material: None,
+        }
+    }
+}
+
+impl SceneComponent for Rope {
+    type Data = RopeData;
+
+    fn load(data: RopeData, context: &mut LoadContext) -> Result<Self, BoxError> {
+        let material = data.material.map(|name| context.material(&name));
+        Ok(Self {
+            at: data.at,
+            to: data.to,
+            length: data.length,
+            radius: data.radius,
+            density: data.density,
+            strength: data.strength,
+            material: material.transpose()?,
+        })
+    }
+
+    fn save(&self, context: &SaveContext) -> Option<RopeData> {
+        let material = match self.material {
+            Some(material) => Some(context.material_name(material)?),
+            None => None,
+        };
+        Some(RopeData {
+            at: self.at,
+            to: self.to.clone(),
+            length: self.length,
+            radius: self.radius,
+            density: self.density,
+            strength: self.strength,
+            material,
         })
     }
 }

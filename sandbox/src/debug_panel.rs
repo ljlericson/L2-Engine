@@ -323,6 +323,7 @@ fn graphics(engine: &mut Engine, ui: &mut egui::Ui) {
         ui.add(rate.text("Frames per second"));
     });
     ui.add(Slider::new(&mut quality.resolution, 0.25..=1.0).text("Resolution"));
+    ui.checkbox(&mut quality.smooth_edges, "Smooth edges");
     let samples = Slider::new(&mut quality.shadow_samples, 4..=64);
     ui.add(samples.text("Samples of shadows"));
     let lamps = Slider::new(&mut quality.lamp_shadows, 0..=Quality::MAX_LAMP_SHADOWS);

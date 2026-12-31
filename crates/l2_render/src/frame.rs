@@ -48,6 +48,7 @@ pub(crate) struct FrameInputs<'a> {
     /// Whether the screen has more pixels than that.
     pub enlarged: bool,
     pub shadow_samples: u32,
+    pub smooth_edges: bool,
     /// Counts up, to vary noise between frames.
     pub number: u32,
 }
@@ -83,7 +84,7 @@ impl FrameRaw {
                 inputs.size.0 as f32,
                 inputs.size.1 as f32,
                 inputs.shadow_samples as f32,
-                0.0,
+                f32::from(inputs.smooth_edges),
             ],
             ..Zeroable::zeroed()
         };

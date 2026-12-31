@@ -298,7 +298,22 @@ impl Sandbox {
                 let auto = &mut engine.auto_resolution;
                 let label = format!("Fewer pixels to keep {:.0} FPS", auto.frame_rate);
                 clicked |= ui.checkbox(&label, &mut auto.enabled);
-                clicked |= ui.checkbox("Debug window (F1)", &mut settings.panel_open);
+                let half = Style {
+                    width: Length::Fraction(0.5),
+                    ..Default::default()
+                };
+                ui.container(row, |ui| {
+                    ui.container(half, |ui| {
+                        let mut fullscreen = engine.fullscreen();
+                        if ui.checkbox("Fullscreen (F11)", &mut fullscreen) {
+                            engine.set_fullscreen(fullscreen);
+                            clicked = true;
+                        }
+                    });
+                    ui.container(half, |ui| {
+                        clicked |= ui.checkbox("Debug window (F1)", &mut settings.panel_open);
+                    });
+                });
                 ui.container(Style::row(8.0), |ui| {
                     if wide_button(ui, "Resume", 3) {
                         clicked = true;

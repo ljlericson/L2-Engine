@@ -22,7 +22,7 @@ use winit::{
     dpi::LogicalSize,
     event::{DeviceEvent, DeviceId, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop},
-    window::{CursorGrabMode, Window, WindowId},
+    window::{CursorGrabMode, Fullscreen, Window, WindowId},
 };
 
 use crate::{
@@ -36,6 +36,7 @@ use crate::{
     navigation::Navigation,
     physics::{Geometry, Physics},
     profiler::{self, Profiler, scope},
+    rope_meshes::RopeMeshes,
     scene::{Resources, SaveError, SceneComponent, SceneId, Scenes},
     senses::Noises,
     sound::SoundSources,
@@ -63,6 +64,8 @@ pub struct WindowConfig {
     pub title: String,
     /// Initial size in logical (DPI-independent) pixels.
     pub size: (u32, u32),
+    /// Whether it covers the whole screen at first. See [`Engine::set_fullscreen`].
+    pub fullscreen: bool,
 }
 
 impl Default for WindowConfig {
@@ -70,6 +73,7 @@ impl Default for WindowConfig {
         Self {
             title: "L2-Engine".into(),
             size: (1280, 720),
+            fullscreen: false,
         }
     }
 }
@@ -140,6 +144,8 @@ pub struct Engine {
     reload_errors: BTreeMap<PathBuf, String>,
     interface: Interface,
     pub(crate) window: Arc<Window>,
+    /// What was asked for, until the window has done it.
+    wants_fullscreen: Option<bool>,
     pub(crate) cursor_captured: bool,
     exit: bool,
 }
@@ -148,6 +154,23 @@ impl Engine {
     /// Closes the game at the end of this frame.
     pub fn exit(&mut self) {
         self.exit = true;
+    }
+
+    /// Whether the window covers the whole screen, or is about to. Players can also change
+    /// this without the game, with a shortcut of their desktop.
+    pub fn fullscreen(&self) -> bool {
+        let actual = || self.window.fullscreen().is_some();
+        self.wants_fullscreen.unwrap_or_else(actual)
+    }
+
+    /// Covers the whole screen that the window is on, or turns it into a window again. The
+    /// screen keeps its resolution. To draw fewer pixels than it has, change the
+    /// [quality](l2_render::Quality::resolution).
+    pub fn set_fullscreen(&mut self, fullscreen: bool) {
+        if fullscreen != self.fullscreen() {
+            self.wants_fullscreen = Some(fullscreen);
+            self.window.set_fullscreen(borderless(fullscreen));
+        }
     }
 
     /// Loads a glTF model (`.gltf` or `.glb`) and uploads it. Loading the same file
@@ -417,6 +440,7 @@ struct Running<G> {
     device: InputDevice,
     animations: Animations,
     sound_sources: SoundSources,
+    ropes: RopeMeshes,
     scene: Scene,
     /// `None` only while being recreated.
     surface: Option<WindowSurface>,
@@ -495,11 +519,18 @@ impl<G: Game> ApplicationHandler for App<G> {
     }
 }
 
+/// Other modes would change the resolution of the screen, which takes long, and Wayland does
+/// not have them.
+fn borderless(fullscreen: bool) -> Option<Fullscreen> {
+    fullscreen.then_some(Fullscreen::Borderless(None))
+}
+
 impl<G: Game> Running<G> {
     fn new(event_loop: &ActiveEventLoop, config: &WindowConfig) -> Result<Self, EngineError> {
         let attributes = Window::default_attributes()
             .with_title(&config.title)
-            .with_inner_size(LogicalSize::new(config.size.0, config.size.1));
+            .with_inner_size(LogicalSize::new(config.size.0, config.size.1))
+            .with_fullscreen(borderless(config.fullscreen));
         let window = Arc::new(event_loop.create_window(attributes)?);
 
         let instance = wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
@@ -531,6 +562,7 @@ impl<G: Game> Running<G> {
             reload_errors: BTreeMap::new(),
             interface: Interface::new(),
             window,
+            wants_fullscreen: None,
             cursor_captured: false,
             exit: false,
         };
@@ -547,6 +579,7 @@ impl<G: Game> Running<G> {
             device: InputDevice::default(),
             animations: Animations::default(),
             sound_sources: SoundSources::default(),
+            ropes: RopeMeshes::default(),
             scene: Scene::default(),
             surface: Some(surface),
             gpu,
@@ -579,6 +612,10 @@ impl<G: Game> Running<G> {
             self.device = device;
             self.engine.show_cursor();
         }
+        let fullscreen = self.engine.window.fullscreen().is_some();
+        self.engine
+            .wants_fullscreen
+            .take_if(|wanted| *wanted == fullscreen);
         let result = self.run_frame(steps);
         self.engine.profiler.end_frame();
         self.engine.window.request_redraw();
@@ -699,6 +736,13 @@ impl<G: Game> Running<G> {
                 self.scene.time = self.engine.time.elapsed().as_secs_f32();
                 let alpha = self.engine.time.alpha();
                 let mut effects = mem::take(&mut self.engine.effects);
+                {
+                    let Engine {
+                        physics, renderer, ..
+                    } = &mut self.engine;
+                    let ropes = physics.drawn_ropes(alpha);
+                    self.ropes.draw(ropes, renderer, &mut self.scene);
+                }
                 let Engine { world, physics, .. } = &self.engine;
                 self.scene.gravity = physics.gravity;
                 let mut drawn = Drawn::new(world, alpha);

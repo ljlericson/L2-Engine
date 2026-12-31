@@ -1,4 +1,4 @@
-//! Bloom and the conversion of the finished scene to screen colors.
+//! Bloom, the conversion of the finished scene to screen colors, and smoothing its edges.
 
 use crate::gpu_util::{
     HDR_FORMAT, bind_group, fullscreen_pass, fullscreen_pipeline, linear_sampler, render_target,
@@ -6,13 +6,33 @@ use crate::gpu_util::{
 };
 
 const MAX_BLOOM_MIPS: u32 = 7;
+/// For square roots of colors. With 8 bits, there would be bands in the sky.
+const PICTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgb10a2Unorm;
 
 pub(crate) struct PostProcessing {
     first_downsample: wgpu::RenderPipeline,
     downsample: wgpu::RenderPipeline,
     upsample: wgpu::RenderPipeline,
+    /// Does everything at once if edges are not smoothed.
     finish: wgpu::RenderPipeline,
+    resolve: wgpu::RenderPipeline,
+    tone_map: wgpu::RenderPipeline,
+    smooth: wgpu::RenderPipeline,
+    smooth_and_finish: wgpu::RenderPipeline,
+    enlarge: wgpu::RenderPipeline,
     sampler: wgpu::Sampler,
+}
+
+/// What the scene consists of.
+pub(crate) struct Source<'a> {
+    pub size: (u32, u32),
+    pub frame: &'a wgpu::Buffer,
+    pub scene: &'a wgpu::TextureView,
+    /// With several samples per pixel.
+    pub multisampled: &'a wgpu::TextureView,
+    pub smooth_edges: bool,
+    /// Whether the screen has more pixels.
+    pub enlarged: bool,
 }
 
 /// The textures for one screen size.
@@ -23,7 +43,20 @@ pub(crate) struct PostTargets {
     downsample: Vec<wgpu::BindGroup>,
     /// `upsample[i]` reads mip `i + 1`.
     upsample: Vec<wgpu::BindGroup>,
-    finish: wgpu::BindGroup,
+    finish: Finish,
+}
+
+/// How to get the picture onto the screen.
+enum Finish {
+    Direct(wgpu::BindGroup),
+    Smooth {
+        resolve: wgpu::BindGroup,
+        tone_map: wgpu::BindGroup,
+        tone_mapped: wgpu::TextureView,
+        smooth: wgpu::BindGroup,
+        /// The smooth picture and how to read it, if it has to be enlarged.
+        enlarge: Option<(wgpu::TextureView, wgpu::BindGroup)>,
+    },
 }
 
 impl PostProcessing {
@@ -34,7 +67,26 @@ impl PostProcessing {
             "bloom",
             &[common, include_str!("shaders/bloom.wgsl")],
         );
-        let post = shader(device, "post", &[common, include_str!("shaders/post.wgsl")]);
+        let last_steps = include_str!("shaders/finish.wgsl");
+        let post = shader(
+            device,
+            "post",
+            &[common, last_steps, include_str!("shaders/post.wgsl")],
+        );
+        let smooth = shader(
+            device,
+            "smooth",
+            &[common, last_steps, include_str!("shaders/smooth.wgsl")],
+        );
+        let resolve = shader(
+            device,
+            "resolve",
+            &[
+                common,
+                include_str!("shaders/resolve.wgsl"),
+                include_str!("shaders/resolve_scene.wgsl"),
+            ],
+        );
         // Each mip becomes the average of itself and everything smaller.
         let half = wgpu::BlendComponent {
             src_factor: wgpu::BlendFactor::Constant,
@@ -56,18 +108,24 @@ impl PostProcessing {
             downsample: bloom_pipeline("fs_downsample", HDR_FORMAT.into()),
             upsample: bloom_pipeline("fs_upsample", blended),
             finish: fullscreen_pipeline(device, &post, "fs_post", target_format.into()),
+            resolve: fullscreen_pipeline(device, &resolve, "fs_resolve", HDR_FORMAT.into()),
+            tone_map: fullscreen_pipeline(device, &post, "fs_tone_map", PICTURE_FORMAT.into()),
+            smooth: fullscreen_pipeline(device, &smooth, "fs_smooth", PICTURE_FORMAT.into()),
+            smooth_and_finish: fullscreen_pipeline(
+                device,
+                &smooth,
+                "fs_smooth_and_finish",
+                target_format.into(),
+            ),
+            enlarge: fullscreen_pipeline(device, &smooth, "fs_enlarge", target_format.into()),
             sampler: linear_sampler(device, wgpu::AddressMode::ClampToEdge),
         }
     }
 
-    pub fn create_targets(
-        &self,
-        device: &wgpu::Device,
-        (width, height): (u32, u32),
-        frame: &wgpu::Buffer,
-        scene: &wgpu::TextureView,
-    ) -> PostTargets {
+    pub fn create_targets(&self, device: &wgpu::Device, source: &Source) -> PostTargets {
         use wgpu::BindingResource::{Sampler, TextureView};
+        let Source { scene, .. } = *source;
+        let (width, height) = source.size;
         let size = (width.div_ceil(2), height.div_ceil(2));
         let count = (size.0.min(size.1).ilog2() + 1).min(MAX_BLOOM_MIPS);
         let texture = render_target(device, "bloom", size, count, HDR_FORMAT);
@@ -100,18 +158,92 @@ impl PostProcessing {
                 .iter()
                 .map(|source| bloom_bind_group(&self.upsample, source))
                 .collect(),
-            finish: bind_group(
+            finish: self.create_finish(device, source, &mips[0]),
+            mips,
+        }
+    }
+
+    fn create_finish(
+        &self,
+        device: &wgpu::Device,
+        source: &Source,
+        bloom: &wgpu::TextureView,
+    ) -> Finish {
+        use wgpu::BindingResource::{Sampler, TextureView};
+        // Not a closure, because each call borrows something else.
+        fn group(
+            device: &wgpu::Device,
+            pipeline: &wgpu::RenderPipeline,
+            resources: &[(u32, wgpu::BindingResource)],
+        ) -> wgpu::BindGroup {
+            bind_group(
                 device,
                 "post",
-                &self.finish.get_bind_group_layout(0),
-                &[
-                    (0, frame.as_entire_binding()),
-                    (1, TextureView(scene)),
-                    (2, TextureView(&mips[0])),
-                    (3, Sampler(&self.sampler)),
-                ],
+                &pipeline.get_bind_group_layout(0),
+                resources,
+            )
+        }
+        let frame = || (0, source.frame.as_entire_binding());
+        let sampler = || (3, Sampler(&self.sampler));
+        let scene = [
+            frame(),
+            (1, TextureView(source.scene)),
+            (2, TextureView(bloom)),
+            sampler(),
+        ];
+        if !source.smooth_edges {
+            return Finish::Direct(group(device, &self.finish, &scene));
+        }
+        let picture = |label| {
+            render_target(device, label, source.size, 1, PICTURE_FORMAT)
+                .create_view(&Default::default())
+        };
+        let tone_mapped = picture("tone mapped");
+        let smooth = match source.enlarged {
+            // It does not need the settings of the frame.
+            true => group(
+                device,
+                &self.smooth,
+                &[(1, TextureView(&tone_mapped)), sampler()],
             ),
-            mips,
+            false => group(
+                device,
+                &self.smooth_and_finish,
+                &[frame(), (1, TextureView(&tone_mapped)), sampler()],
+            ),
+        };
+        let enlarge = source.enlarged.then(|| {
+            let smooth = picture("smooth");
+            let bind_group = group(
+                device,
+                &self.enlarge,
+                &[frame(), (1, TextureView(&smooth)), sampler()],
+            );
+            (smooth, bind_group)
+        });
+        Finish::Smooth {
+            resolve: group(
+                device,
+                &self.resolve,
+                &[frame(), (1, TextureView(source.multisampled))],
+            ),
+            tone_map: group(device, &self.tone_map, &scene),
+            tone_mapped,
+            smooth,
+            enlarge,
+        }
+    }
+
+    /// Averages the samples of all pixels, if that was not done while drawing them.
+    pub fn resolve(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        targets: &PostTargets,
+        scene: &wgpu::TextureView,
+    ) {
+        if let Finish::Smooth { resolve, .. } = &targets.finish {
+            let clear = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
+            fullscreen_pass(encoder, "resolve", scene, clear, &self.resolve, resolve);
         }
     }
 
@@ -154,13 +286,27 @@ impl PostProcessing {
             pass.set_bind_group(0, bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
-        fullscreen_pass(
-            encoder,
-            "post",
-            output,
-            clear,
-            &self.finish,
-            &targets.finish,
-        );
+        let mut run = |label, target, pipeline, bind_group| {
+            fullscreen_pass(encoder, label, target, clear, pipeline, bind_group);
+        };
+        match &targets.finish {
+            Finish::Direct(bind_group) => run("post", output, &self.finish, bind_group),
+            Finish::Smooth {
+                tone_map,
+                tone_mapped,
+                smooth,
+                enlarge,
+                ..
+            } => {
+                run("tone mapping", tone_mapped, &self.tone_map, tone_map);
+                match enlarge {
+                    Some((picture, enlarge)) => {
+                        run("smoothing", picture, &self.smooth, smooth);
+                        run("enlarging", output, &self.enlarge, enlarge);
+                    }
+                    None => run("smoothing", output, &self.smooth_and_finish, smooth),
+                }
+            }
+        }
     }
 }

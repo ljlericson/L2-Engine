@@ -46,7 +46,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     PreviousTransform, Transform,
     hierarchy::Parent,
-    physics::{from_vector, vector},
+    physics::{from_vector, is_rope, vector},
     ragdoll::{Ragdoll, lies_on_ground},
 };
 
@@ -533,10 +533,14 @@ impl Walk<'_> {
         queries.intersect_shape(place, &shape).next().is_none()
     }
 
-    /// Everything but the character itself, and people on the ground, whom it steps over.
+    /// Everything but the character itself, people on the ground, whom it steps over, and
+    /// ropes, which it pushes aside.
     fn solid(&self) -> impl Fn(rapier::ColliderHandle, &rapier::Collider) -> bool + use<'_> {
         let (entity, entities) = (self.entity, self.entities);
-        move |handle, collider| entities.get(&handle) != Some(&entity) && !lies_on_ground(collider)
+        move |handle, collider| {
+            let is_own = entities.get(&handle) == Some(&entity);
+            !is_own && !lies_on_ground(collider) && !is_rope(collider)
+        }
     }
 
     /// How far it has to move to get out of what it is stuck in.

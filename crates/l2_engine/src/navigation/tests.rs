@@ -364,3 +364,37 @@ fn preparing_sees_what_was_just_loaded() {
     assert!(!sim.can_stand(2.0, 0.0));
     assert!(sim.can_stand(-2.0, 0.0));
 }
+
+#[test]
+fn people_walk_through_doors() {
+    use crate::physics::{Joint, JointKind, Motor};
+
+    let mut sim = Simulation::new();
+    // A long wall with a gap, and a door in it that closes on its own.
+    sim.wall(Vec3::new(3.0, 0.0, -40.0), Vec3::new(3.2, 2.5, -0.6));
+    sim.wall(Vec3::new(3.0, 0.0, 0.6), Vec3::new(3.2, 2.5, 40.0));
+    let panel = Collider {
+        offset: Vec3::new(0.0, 1.05, 0.57),
+        density: 220.0,
+        ..Collider::cuboid(Vec3::new(0.05, 2.0, 1.14))
+    };
+    let joint = Joint {
+        motor: Some(Motor::to_position(0.0, 25.0)),
+        ..Joint::new(JointKind::Hinge {
+            axis: Vec3::Y,
+            range: (-105.0, 105.0),
+        })
+    };
+    let place = Transform::from_translation(Vec3::new(3.1, 0.0, -0.57));
+    let door = (place, panel, RigidBody::dynamic(), joint);
+    let door = sim.world.spawn(door);
+    let person = sim.person(Vec3::ZERO);
+    sim.prepare(8.0);
+    for goal in [Vec3::new(6.0, 0.0, 0.0), Vec3::ZERO] {
+        sim.send(person, goal);
+        sim.run_until_arrival(person, 6.0);
+    }
+    sim.run(4.0);
+    let angle = sim.physics.joint_position(door).unwrap();
+    assert!(angle.abs() < 3.0, "{angle}");
+}

@@ -1,8 +1,12 @@
 //! Converts components to what is written in a file, and back.
 
-use std::{collections::BTreeMap, path::Path, rc::Rc};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
-use l2_assets::LoadError;
+use l2_assets::{LoadError, LoadErrorKind};
 use l2_audio::Sound;
 use l2_ecs::{Component, Entity, World};
 use l2_render::{ColorSpace, MaterialHandle, MeshHandle, Renderer, Sampling, TextureHandle};
@@ -12,7 +16,7 @@ use super::{
     MeshShape,
     format::{Problem, parse_part, to_text},
 };
-use crate::{BoxError, Model, library::Library, physics::Geometry};
+use crate::{BoxError, Model, library::Library, loading, physics::Geometry};
 
 /// A component that can be part of a scene file. Make it known with
 /// [`Engine::register_component`](crate::Engine::register_component).
@@ -46,6 +50,10 @@ pub trait SceneComponent: Component + Clone {
     /// What is written in the file.
     type Data: Serialize + DeserializeOwned;
 
+    /// The names of other components that the game makes from this one, for example the
+    /// mesh of something with a random shape. They are left out of files that have this one.
+    const MAKES: &'static [&'static str] = &[];
+
     fn load(data: Self::Data, context: &mut LoadContext) -> Result<Self, BoxError>;
 
     /// `None` if a file cannot describe the component, for example because it uses a
@@ -66,27 +74,39 @@ impl<T: Component + Clone + Serialize + DeserializeOwned> SceneComponent for T {
 }
 
 /// Finds what components in a scene file refer to. Paths start at the directory of
-/// the scene file.
+/// the scene file, or at the game's assets if they begin with `assets:`.
 pub struct LoadContext<'a> {
     pub(super) library: &'a mut Library,
     pub(super) renderer: &'a mut Renderer,
     pub(super) directory: &'a Path,
     pub(super) materials: &'a BTreeMap<String, MaterialHandle>,
+    /// The text comes from another computer, so it may only refer to the game's own files.
+    pub(super) remote: bool,
 }
 
 impl LoadContext<'_> {
     pub fn sound(&mut self, path: &str) -> Result<Sound, LoadError> {
-        self.library.sound(&self.directory.join(path))
+        self.library.sound(&self.resolve(path)?)
+    }
+
+    fn resolve(&self, path: &str) -> Result<PathBuf, LoadError> {
+        if self.remote && !loading::is_inside(path) {
+            return Err(LoadError {
+                path: path.into(),
+                kind: LoadErrorKind::Invalid("it does not belong to the game".into()),
+            });
+        }
+        Ok(loading::resolve(path, self.directory, &self.library.assets))
     }
 
     pub fn model(&mut self, path: &str) -> Result<Model, LoadError> {
-        let path = self.directory.join(path);
+        let path = self.resolve(path)?;
         self.library.model(&path, self.renderer)
     }
 
     /// The triangles of a model.
     pub fn geometry(&mut self, path: &str) -> Result<Geometry, LoadError> {
-        let path = self.directory.join(path);
+        let path = self.resolve(path)?;
         self.library.geometry(&path, self.renderer)
     }
 
@@ -95,7 +115,7 @@ impl LoadContext<'_> {
         path: &str,
         color_space: ColorSpace,
     ) -> Result<TextureHandle, LoadError> {
-        let path = self.directory.join(path);
+        let path = self.resolve(path)?;
         let sampling = Sampling::default();
         self.library
             .texture(&path, color_space, sampling, self.renderer)
@@ -148,22 +168,8 @@ impl SaveContext<'_> {
     }
 
     fn relative(&self, path: &Path) -> String {
-        relative_path(self.directory, path)
+        loading::describe(path, self.directory, &self.library.assets)
     }
-}
-
-/// How to get from a directory to a file. Both paths must be absolute.
-pub(super) fn relative_path(directory: &Path, file: &Path) -> String {
-    let same = directory.components().zip(file.components());
-    let same = same.take_while(|(a, b)| a == b).count();
-    if same == 0 {
-        // On Windows, they can be on different drives.
-        return file.to_string_lossy().into_owned();
-    }
-    let up = directory.components().skip(same).map(|_| "..".into());
-    let down = file.components().skip(same);
-    let down = down.map(|part| part.as_os_str().to_string_lossy());
-    up.chain(down).collect::<Vec<_>>().join("/")
 }
 
 /// Adds a component with a certain value to an entity.
@@ -176,6 +182,9 @@ pub(super) struct ComponentType {
     pub load: LoadFn,
     pub save: SaveFn,
     pub remove: fn(&mut World, Entity),
+    pub has: fn(&World, Entity) -> bool,
+    /// See [`SceneComponent::MAKES`].
+    pub makes: &'static [&'static str],
 }
 
 type LoadFn = fn(&str, &str, &mut LoadContext) -> Result<(String, Insert), Problem>;
@@ -196,6 +205,8 @@ impl ComponentType {
             remove: |world, entity| {
                 world.remove::<T>(entity);
             },
+            has: |world, entity| world.get::<T>(entity).is_some(),
+            makes: T::MAKES,
         }
     }
 }
@@ -213,18 +224,4 @@ fn load<T: SceneComponent>(
         let _ = world.insert(entity, component.clone());
     };
     Ok((text, Rc::new(insert)))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn paths_start_at_the_directory_of_the_scene() {
-        let relative = |file| relative_path(Path::new("/game/levels"), Path::new(file));
-        assert_eq!(relative("/game/levels/rock.glb"), "rock.glb");
-        assert_eq!(relative("/game/levels/a/b.wav"), "a/b.wav");
-        assert_eq!(relative("/game/sounds/b.wav"), "../sounds/b.wav");
-        assert_eq!(relative("/other/b.wav"), "../../other/b.wav");
-    }
 }

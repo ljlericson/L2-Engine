@@ -5,14 +5,17 @@ use l2_engine::{
     math::{Quat, Vec2, Vec3, Vec4},
     render::{Canvas, CanvasVertex, Paint},
 };
+use serde::{Deserialize, Serialize};
 
-/// Someone who can be hurt but has no body to show it, which is the player.
-#[derive(Clone, Debug)]
+/// How well a player is. People who are not players only have the strength of their body.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Health {
     /// From 0 to 1.
     amount: f32,
     /// Seconds since the last hit.
     rest: f32,
+    #[serde(skip)]
     hits: Vec<Hit>,
 }
 impl Component for Health {}
@@ -47,6 +50,11 @@ impl Health {
             from: -direction,
             age: 0.0,
         });
+    }
+
+    /// Someone else knows better.
+    pub fn set_amount(&mut self, amount: f32) {
+        self.amount = amount.clamp(0.0, 1.0);
     }
 
     pub fn amount(&self) -> f32 {

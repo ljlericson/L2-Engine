@@ -1,6 +1,6 @@
 //! Doors, wheels, drawers and everything else that hangs on something.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use glam::{Quat, Vec3};
 use l2_ecs::{Component, Entity, World};
@@ -330,6 +330,16 @@ impl Place {
 }
 
 impl Joints {
+    /// The bodies that joints hold at the moment.
+    pub fn bodies(&self, simulation: &rapier::PhysicsWorld) -> HashSet<rapier::RigidBodyHandle> {
+        let holds = |link: &&Link| {
+            let handle = link.handle;
+            handle.is_some_and(|handle| simulation.impulse_joints.contains(handle))
+        };
+        let links = self.links.values().filter(holds);
+        links.flat_map(|link| link.bodies).collect()
+    }
+
     pub fn broken(&self) -> &[Entity] {
         &self.broken
     }

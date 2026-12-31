@@ -139,6 +139,13 @@ pub struct ViewModel;
 
 impl Component for ViewModel {}
 
+/// Keeps an entity and everything that belongs to it from being drawn. Everything else about it
+/// goes on. This is for the body of someone through whose eyes the player looks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hidden;
+
+impl Component for Hidden {}
+
 /// View models are drawn smaller and nearer by this factor. That looks exactly the same, but
 /// there is hardly ever a wall in between.
 const VIEW_MODEL_SCALE: f32 = 0.3;
@@ -149,6 +156,7 @@ pub(crate) struct Drawn<'a> {
     alpha: f32,
     bones: HashMap<Entity, Vec<Affine3A>>,
     view_models: bool,
+    any_hidden: bool,
     /// Where view models are. Until this is known, they are nowhere.
     camera: Option<Transform>,
 }
@@ -161,6 +169,7 @@ impl<'a> Drawn<'a> {
             alpha,
             bones: drawn_bones(world, alpha),
             view_models: world.query::<&ViewModel>().iter().next().is_some(),
+            any_hidden: world.query::<&Hidden>().iter().next().is_some(),
             camera: None,
         }
     }
@@ -177,6 +186,11 @@ impl<'a> Drawn<'a> {
     fn is_near(&self, entity: Entity) -> bool {
         let mut line = lineage(self.world, entity);
         self.view_models && line.any(|entity| self.world.get::<ViewModel>(entity).is_some())
+    }
+
+    fn is_hidden(&self, entity: Entity) -> bool {
+        let mut line = lineage(self.world, entity);
+        self.any_hidden && line.any(|entity| self.world.get::<Hidden>(entity).is_some())
     }
 
     /// `None` if the entity is not in the world, or not yet.
@@ -226,7 +240,10 @@ impl<'a> Drawn<'a> {
             self.place(entity)
         };
         // For what has a surface.
-        let find_visible = |place| {
+        let find_visible = |place: Place| {
+            if self.is_hidden(place.0) {
+                return None;
+            }
             let mut place = find(place)?;
             if let Some(camera) = self.camera {
                 let offset = place.translation - camera.translation;

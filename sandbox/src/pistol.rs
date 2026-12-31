@@ -10,6 +10,7 @@ use l2_engine::{
     controls::Controls,
     ecs::Entity,
     math::{EulerRot, Quat, Vec2, Vec3, Vec4},
+    multiplayer::To,
     physics::Velocity,
     render::{Camera, ParticleBurst, ParticleLook, PointLight},
     scene::SceneId,
@@ -17,7 +18,12 @@ use l2_engine::{
 };
 
 use crate::{
-    ASSETS, actions::PlayerAction, bullets::Bullets, is_playing, player::Player, random::Random,
+    actions::PlayerAction,
+    bullets::Bullets,
+    online::{Wish, tell_reload, tell_shot},
+    people::spawn_litter,
+    player::Player,
+    random::Random,
     systems::Lifetime,
 };
 
@@ -25,7 +31,7 @@ pub const MAGAZINE: u32 = 17;
 /// How far away a shot can be heard, in meters. In reality, it would be a lot farther.
 pub const SHOT_RANGE: f32 = 20.0;
 /// Seconds between two shots.
-const INTERVAL: f32 = 0.085;
+pub const INTERVAL: f32 = 0.085;
 
 /// Where the pistol is in front of the eyes, in meters.
 const HIP: Vec3 = Vec3::new(0.085, -0.095, -0.27);
@@ -89,7 +95,7 @@ const MOMENTS: [(f32, Moment); 4] = [
 
 impl Pistol {
     pub fn new(engine: &mut Engine) -> Result<Self, BoxError> {
-        let model: Model = engine.load_model(format!("{ASSETS}/glock.glb"))?;
+        let model: Model = engine.load_model(engine.files.asset("glock.glb"))?;
         let mut animator = Animator::default();
         animator.play_once("draw", 0.0);
         let view = engine.world.spawn((
@@ -98,7 +104,8 @@ impl Pistol {
             ModelRenderer(model),
             animator,
         ));
-        let mut sound = |name: &str| engine.load_sound(format!("{ASSETS}/sounds/{name}.wav"));
+        let mut sound =
+            |name: &str| engine.load_sound(engine.files.asset(format!("sounds/{name}.wav")));
         let sounds = Sounds {
             shot: sound("shot")?,
             dry: sound("dry")?,
@@ -122,11 +129,19 @@ impl Pistol {
         self.rounds
     }
 
+    /// Ends whatever the hands were doing.
+    pub fn set_rounds(&mut self, rounds: u32) {
+        self.rounds = rounds.min(MAGAZINE + 1);
+        self.action = Action::Ready;
+        self.wants_shot = false;
+    }
+
     pub fn is_reloading(&self) -> bool {
         matches!(self.action, Action::Reload { .. })
     }
 
-    /// Runs once per frame, after the player has moved.
+    /// Runs once per frame, after the player has moved. `active` is whether they use the hands,
+    /// rather than a menu.
     pub fn update(
         &mut self,
         engine: &mut Engine,
@@ -134,6 +149,7 @@ impl Pistol {
         player: &mut Player,
         controls: &Controls<PlayerAction>,
         bullets: &mut Bullets,
+        active: bool,
     ) {
         let dt = engine.time.delta().min(0.1);
         let before = self.time;
@@ -154,7 +170,7 @@ impl Pistol {
         }
 
         let input = &engine.input;
-        let usable = is_playing(engine) && player.has_hands();
+        let usable = active && player.has_hands();
         let clicked = usable && controls.just_pressed(input, PlayerAction::Fire);
         let reload = usable && controls.just_pressed(input, PlayerAction::Reload);
         let running = player.running > 0.6;
@@ -179,6 +195,7 @@ impl Pistol {
             self.play(engine, if empty { "reload_empty" } else { "reload" }, 0.06);
             self.action = Action::Reload { empty };
             self.time = 0.0;
+            tell_reload(engine, player.entity);
         } else if self.action == Action::Ready {
             let clip = if self.rounds == 0 {
                 "idle_empty"
@@ -235,6 +252,13 @@ impl Pistol {
         }
     }
 
+    /// Until the next [`update`](Self::update).
+    pub fn hide(&self, engine: &Engine) {
+        if let Some(mut place) = engine.world.get_mut::<Transform>(self.view) {
+            place.scale = Vec3::ZERO;
+        }
+    }
+
     /// Where a bone of the pistol appears to be in the world.
     fn bone(&self, engine: &Engine, camera: &Camera, name: &str) -> Transform {
         let camera = Transform {
@@ -285,13 +309,26 @@ impl Pistol {
         let away = spread * self.random.between(0.0, 1.0).sqrt();
         let direction = Vec3::new(away * turn.cos(), away * turn.sin(), -1.0);
         let direction = camera.rotation * direction.normalize();
-        bullets.fire(
-            engine,
-            player.entity,
-            camera.position,
-            direction,
-            &mut self.random,
-        );
+        if engine.multiplayer.is_guest() {
+            let wish = Wish::Fire {
+                from: camera.position,
+                direction,
+            };
+            engine.multiplayer.send(To::Host, &wish);
+        } else {
+            bullets.fire(
+                engine,
+                scene,
+                player.entity,
+                camera.position,
+                direction,
+                0.0,
+                &mut self.random,
+            );
+            if let Some(entity) = player.entity {
+                tell_shot(engine, entity);
+            }
+        }
 
         muzzle_effects(engine, muzzle.translation, camera.rotation * Vec3::NEG_Z);
         engine.noises.make(Noise {
@@ -344,7 +381,7 @@ impl Pistol {
                     self.random.between(-9.0, 9.0),
                 ),
         };
-        engine.spawn_prefab(scene, "casing", (transform, velocity));
+        spawn_litter(engine, scene, "casing", transform, velocity);
     }
 
     fn reload_moment(
@@ -375,7 +412,7 @@ impl Pistol {
                     linear: down * 1.6 + self.velocity(engine, player),
                     angular: camera.rotation * Vec3::new(2.0, 0.5, 1.0),
                 };
-                engine.spawn_prefab(scene, "empty magazine", (transform, velocity));
+                spawn_litter(engine, scene, "empty magazine", transform, velocity);
             }
             Moment::MagazineIn => {
                 play(engine, &self.sounds.magazine_in, 0.6, 1.0);

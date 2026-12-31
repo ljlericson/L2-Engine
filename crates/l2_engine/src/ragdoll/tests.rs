@@ -6,7 +6,7 @@ use l2_animation::{
 use super::*;
 use crate::{
     Model,
-    animation::{Animations, Animator, bone_transform},
+    animation::{Animations, Animator, FootPlacement, bone_transform},
     character::CharacterController,
     physics::{Collider, Physics, RigidBody, Shape, Velocity},
 };
@@ -83,6 +83,7 @@ fn in_parallel(count: usize, work: impl Fn(usize) + Sync) {
 struct Simulation {
     world: World,
     animations: Animations,
+    feet: Feet,
     physics: Physics,
     person: Entity,
 }
@@ -105,6 +106,7 @@ impl Simulation {
         let mut sim = Self {
             world,
             animations: Animations::default(),
+            feet: Feet::default(),
             physics: Physics::new(),
             person,
         };
@@ -114,6 +116,7 @@ impl Simulation {
 
     fn step(&mut self) {
         self.animations.step(&mut self.world, DT);
+        self.feet.step(&self.world, &self.physics, DT);
         self.physics.step(&mut self.world, DT);
     }
 
@@ -360,6 +363,54 @@ fn unconscious_people_lie_still_until_they_wake_up() {
     sim.settings(Ragdoll::wake_up);
     sim.run(6.0);
     assert_eq!(sim.state(), Animated);
+}
+
+#[test]
+fn people_still_lie_where_they_did_after_loading_a_saved_game() {
+    for (seconds, awake) in [(f32::INFINITY, false), (3.0, true)] {
+        let mut sim = Simulation::new();
+        sim.shove(Vec3::new(2.5, 0.0, 1.5));
+        sim.settings(|ragdoll| ragdoll.knock_out(seconds));
+        sim.run(2.5);
+        assert_eq!(sim.state(), RagdollState::Down);
+        let ragdoll = sim.world.get::<Ragdoll>(sim.person).unwrap().clone();
+        let text = crate::scene::format::to_text(&ragdoll).unwrap();
+        let restored: Ragdoll = crate::scene::format::parse_part(&text, &text).unwrap();
+        assert_eq!(restored.is_conscious(), ragdoll.is_conscious());
+
+        let mut later = Simulation {
+            world: World::new(),
+            animations: Animations::default(),
+            feet: Feet::default(),
+            physics: Physics::new(),
+            person: sim.person,
+        };
+        let floor = Collider::new(Shape::HalfSpace);
+        later.world.spawn((Transform::default(), floor));
+        later.person = later.world.spawn((
+            sim.place(),
+            ModelRenderer(Model::for_test(person())),
+            Animator::new("idle"),
+            restored,
+        ));
+        for i in 0..90 {
+            later.step();
+            assert_eq!(later.state(), RagdollState::Down);
+            for bone in ["Head", "Hips", "LeftFoot", "RightHand"] {
+                let moved = later.bone(bone).distance(sim.bone(bone));
+                assert!(moved < 0.06, "{bone} has moved {moved} m after {i} steps");
+            }
+            if awake && i == 20 {
+                break;
+            }
+        }
+        let expected = match awake {
+            true => RagdollState::Animated,
+            false => RagdollState::Down,
+        };
+        later.run(8.0);
+        assert_eq!(later.state(), expected);
+    }
 }
 
 #[test]
@@ -712,4 +763,208 @@ fn effects_see_every_part_of_a_body() {
         before = after;
     }
     assert!(fastest > 1.0, "{fastest}");
+}
+
+/// Someone who stands on something with a height of 0.2 m below the left foot.
+fn on_a_step(offset: f32) -> Simulation {
+    let mut sim = Simulation::new();
+    let place = Transform::from_translation(Vec3::new(0.35, 0.1 + offset, 0.0));
+    let step = Collider::cuboid(Vec3::new(0.6, 0.2, 1.0));
+    sim.world.spawn((place, step));
+    sim.settings(|ragdoll| ragdoll.strength = 1.0);
+    let person = sim.person;
+    let _ = sim.world.insert(person, FootPlacement::default());
+    sim
+}
+
+#[test]
+fn feet_stand_on_what_is_below_them() {
+    let mut flat = Simulation::new();
+    flat.run(0.5);
+    let (left, right) = (flat.bone("LeftFoot"), flat.bone("RightFoot"));
+    let hips = flat.bone("Hips");
+
+    let person = flat.person;
+    let _ = flat.world.insert(person, FootPlacement::default());
+    flat.run(1.0);
+    assert!(flat.bone("LeftFoot").distance(left) < 1e-4);
+
+    let mut sim = on_a_step(0.0);
+    sim.run(1.0);
+    assert_eq!(sim.state(), RagdollState::Animated);
+    let raised = left + Vec3::Y * 0.2;
+    assert!(sim.bone("LeftFoot").distance(raised) < 0.01);
+    assert!(sim.bone("RightFoot").distance(right) < 0.01);
+    assert!(sim.bone("Hips").distance(hips) < 0.01);
+    // The knee is in front.
+    assert!(sim.bone("LeftLeg").z > flat.bone("LeftLeg").z + 0.1);
+
+    // Someone on the step, with one foot beside it: the body goes down.
+    let mut sim = on_a_step(0.0);
+    let person = sim.person;
+    sim.world
+        .get_mut::<Transform>(person)
+        .unwrap()
+        .translation
+        .y = 0.2;
+    sim.run(1.0);
+    assert!(sim.bone("LeftFoot").distance(raised) < 0.01);
+    assert!(sim.bone("RightFoot").distance(right) < 0.01);
+    assert!(sim.bone("Hips").distance(hips) < 0.01);
+
+    // Too far away for a foot.
+    let mut sim = on_a_step(1.0);
+    sim.run(1.0);
+    assert!(sim.bone("LeftFoot").distance(left) < 0.01);
+}
+
+#[test]
+fn feet_are_tilted_on_slopes_and_move_smoothly() {
+    let mut sim = Simulation::new();
+    let turn = Quat::from_rotation_x(-0.3);
+    let slope = Transform {
+        translation: turn * Vec3::Y * -0.5,
+        rotation: turn,
+        ..Default::default()
+    };
+    sim.world
+        .spawn((slope, Collider::cuboid(Vec3::new(20.0, 1.0, 20.0))));
+    let person = sim.person;
+    let _ = sim.world.insert(person, FootPlacement::default());
+    let foot = |sim: &Simulation| {
+        let foot = bone_transform(&sim.world, sim.person, "LeftFoot").unwrap();
+        (foot.translation, foot.rotation * Vec3::Z)
+    };
+    sim.run(1.0);
+    let (_, forward) = foot(&sim);
+    let expected = turn * Vec3::Z;
+    assert!(forward.dot(expected) > 0.995, "{forward} is not {expected}");
+
+    // Up a stair with steps of 0.2 m, which the entity climbs at once.
+    let mut sim = Simulation::new();
+    for i in 1..6 {
+        let place = Vec3::new(0.0, 0.2 * i as f32 - 0.5, 0.3 * i as f32 + 5.0);
+        let step = Collider::cuboid(Vec3::new(4.0, 1.0, 10.0));
+        sim.world.spawn((Transform::from_translation(place), step));
+    }
+    let person = sim.person;
+    let _ = sim.world.insert(person, FootPlacement::default());
+    let mut last = sim.bone("Hips");
+    for i in 0..180 {
+        let z = i as f32 / 100.0;
+        let step = ((z + 0.1) / 0.3).floor().min(5.0);
+        let place = Vec3::new(0.0, 0.2 * step, z);
+        sim.world.get_mut::<Transform>(person).unwrap().translation = place;
+        sim.step();
+        let hips = sim.bone("Hips");
+        assert!((hips.y - last.y).abs() < 0.05, "a jump in step {i}");
+        last = hips;
+    }
+}
+
+#[test]
+fn steady_people_stand_until_they_are_unconscious() {
+    let mut sim = Simulation::new();
+    sim.settings(|ragdoll| ragdoll.steady = true);
+    sim.shove(Vec3::Z * 6.0);
+    assert_eq!(sim.run(1.0), [RagdollState::Animated]);
+    assert!(sim.place().translation.length() < 1e-3);
+    // They are solid anyway.
+    let hit = sim
+        .physics
+        .raycast(Vec3::new(0.0, 1.2, 3.0), Vec3::NEG_Z, 10.0);
+    assert_eq!(hit.unwrap().entity, sim.person);
+
+    sim.settings(|ragdoll| {
+        ragdoll.steady = false;
+        ragdoll.knock_out(f32::INFINITY);
+    });
+    sim.run(3.0);
+    assert_eq!(sim.state(), RagdollState::Down);
+    assert!(sim.bone("Head").y < 0.5);
+}
+
+#[test]
+fn late_shots_hit_people_where_they_were() {
+    let mut sim = Simulation::new();
+    sim.physics.remember_people(true);
+    let place = |sim: &Simulation| sim.place().translation;
+    for _ in 0..60 {
+        let mut transform = sim.world.get_mut::<Transform>(sim.person).unwrap();
+        transform.translation.x += 4.0 * DT;
+        drop(transform);
+        sim.step();
+    }
+    let shoot = |x: f32, delay: f32| {
+        let from = Vec3::new(x, 1.2, 5.0);
+        let physics = &sim.physics;
+        physics.raycast_delayed(from, Vec3::NEG_Z, 100.0, delay, |_| true)
+    };
+    let now = place(&sim).x;
+    let before = now - 4.0 * 0.2;
+    let hit = shoot(now, 0.0).unwrap();
+    assert!(hit.entity == sim.person && hit.body_part.is_some());
+    assert!(shoot(before, 0.0).is_none());
+
+    let late = shoot(before, 0.2).unwrap();
+    assert_eq!((late.entity, late.body_part), (sim.person, hit.body_part));
+    assert!(shoot(now, 0.2).is_none());
+    // The same spot of the body, where that is now.
+    assert!(late.point.distance(hit.point) < 0.02, "{}", late.point);
+    // Nobody can shoot at what was there long ago.
+    assert!(shoot(now - 4.0 * 0.8, 0.8).is_none());
+}
+
+#[test]
+fn doors_do_not_knock_over_whoever_opens_them() {
+    use crate::physics::{Goal, Joint, JointKind, Motor};
+    // In the middle, and so close to the hinge that an arm gets between the door and its stop.
+    for (speed, x) in [(1.4, 0.1), (2.5, 0.1), (4.0, 0.1), (1.4, 0.2), (2.5, 0.2)] {
+        let mut sim = Simulation::new();
+        let controller = CharacterController::default();
+        sim.world.insert(sim.person, controller).unwrap();
+        // It closes by itself, like the ones of the sandbox.
+        let hinge = JointKind::Hinge {
+            axis: Vec3::Y,
+            range: (-105.0, 105.0),
+        };
+        let door = Joint {
+            at: Vec3::X * -0.575,
+            motor: Some(Motor {
+                goal: Goal::Position(0.0),
+                force: 25.0,
+                time: 1.6,
+            }),
+            ..Joint::new(hinge)
+        };
+        let door = sim.world.spawn((
+            Transform::from_translation(Vec3::new(x, 1.1, 1.5)),
+            Collider {
+                density: 220.0,
+                ..Collider::cuboid(Vec3::new(1.15, 2.14, 0.05))
+            },
+            RigidBody::dynamic(),
+            door,
+        ));
+        sim.run(0.2);
+        let mut before = 0.0;
+        for _ in 0..(3.5 / speed / DT) as u32 {
+            let mut controller = sim.world.get_mut::<CharacterController>(sim.person);
+            controller.as_mut().unwrap().movement = Vec3::Z * speed;
+            drop(controller);
+            sim.step();
+            assert_eq!(sim.state(), RagdollState::Animated, "{speed} {x}");
+            // It does not shoot away.
+            let angle = sim.physics.joint_position(door).unwrap();
+            let turn = (angle - before) / DT / speed;
+            assert!(turn.abs() < 250.0, "{speed} {x}: {turn}");
+            before = angle;
+        }
+        assert!(
+            sim.place().translation.z > 2.0,
+            "{speed}: {:?}",
+            sim.place()
+        );
+        assert!(sim.physics.joint_position(door).unwrap().abs() > 20.0);
+    }
 }

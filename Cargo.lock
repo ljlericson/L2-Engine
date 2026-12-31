@@ -1554,6 +1554,7 @@ dependencies = [
  "l2_audio",
  "l2_ecs",
  "l2_navigation",
+ "l2_net",
  "l2_render",
  "l2_ui",
  "log",
@@ -1569,6 +1570,15 @@ name = "l2_navigation"
 version = "0.1.0"
 dependencies = [
  "glam 0.34.4",
+]
+
+[[package]]
+name = "l2_net"
+version = "0.1.0"
+dependencies = [
+ "log",
+ "serde",
+ "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -1593,6 +1603,7 @@ dependencies = [
  "l2_render",
  "log",
  "taffy",
+ "unicode-segmentation",
 ]
 
 [[package]]
@@ -2404,6 +2415,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "package"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2927,6 +2946,7 @@ version = "0.1.0"
 dependencies = [
  "env_logger",
  "l2_engine",
+ "log",
  "serde",
 ]
 

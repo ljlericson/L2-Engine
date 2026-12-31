@@ -8,12 +8,21 @@ use l2_engine::{
     ecs::{Commands, Component, Entity, World},
     hierarchy::{lineage, world_transform},
     math::{Quat, Vec2, Vec3},
+    multiplayer::Mirrored,
     physics::RigidBody,
     ragdoll::{Ragdoll, RagdollState},
     scene::{LoadContext, Name, SaveContext, SceneComponent},
     senses::Noise,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::{
+    bullets,
+    enemies::Enemy,
+    glass,
+    health::Health,
+    online::{self, News},
+};
 
 /// Makes these components available in scene files.
 pub fn register(engine: &mut Engine) {
@@ -23,6 +32,14 @@ pub fn register(engine: &mut Engine) {
     engine.register_component::<Lifetime>("lifetime");
     engine.register_component::<Stroll>("stroll");
     engine.register_component::<Flight>("flight");
+    engine.register_component::<Health>("health");
+    engine.register_component::<Enemy>("enemy");
+    engine.register_component::<bullets::Surface>("surface");
+    engine.register_component::<bullets::Mark>("mark");
+    engine.register_component::<bullets::Wound>("wound");
+    engine.register_component::<glass::Pane>("pane");
+    engine.register_component::<glass::Shard>("shard");
+    engine.register_component::<glass::Stuck>("stuck");
 }
 
 /// A lamp that the debug panel controls. This is how it shines with the panel's usual
@@ -101,7 +118,7 @@ impl Component for Lifetime {}
 pub struct Stroll {
     pub center: Vec3,
     pub radius: f32,
-    /// In m/s. Above 2, it becomes a run.
+    /// In m/s. The faster, the more it becomes a run.
     pub speed: f32,
     /// Whether there is a visitor who was waved at.
     #[serde(skip)]
@@ -157,13 +174,12 @@ pub fn fly(world: &World, dt: f32) {
     }
 }
 
-pub fn stroll(world: &World, visitor: Vec3, dt: f32) {
+pub fn stroll(world: &World, visitors: &[Vec3], dt: f32) {
     /// Distances in meters at which a visitor is noticed and forgotten.
     const NEAR: f32 = 2.5;
     const FAR: f32 = 3.5;
-    /// The speeds in m/s that the animations were made for.
-    const WALK: f32 = 1.1;
-    const RUN: f32 = 3.1;
+    /// The animations, and the speeds in m/s that they were made for.
+    const GAITS: [(&str, f32); 3] = [("idle", 0.0), ("walk", 1.1), ("run", 3.1)];
     /// How quickly they turn around.
     const TURN: f32 = 6.0;
 
@@ -181,16 +197,16 @@ pub fn stroll(world: &World, visitor: Vec3, dt: f32) {
         }
         if ragdoll.is_some_and(Ragdoll::in_control) {
             // Busy with something else.
-            animator.speed = 1.0;
             animator.play("idle", 0.2);
             continue;
         }
-        let to_visitor = flat(visitor - transform.translation);
+        let ways = visitors.iter().map(|v| flat(*v - transform.translation));
+        let nearest = ways.min_by(|a, b| a.length().total_cmp(&b.length()));
+        let to_visitor = nearest.unwrap_or(Vec3::X * 1000.0);
         let limit = if stroll.greeted { FAR } else { NEAR };
         let direction = if to_visitor.length() < limit {
             if !stroll.greeted {
                 stroll.greeted = true;
-                animator.speed = 1.0;
                 animator.play_once("wave", 0.3);
             } else if animator.finished() {
                 animator.play("idle", 0.4);
@@ -209,18 +225,54 @@ pub fn stroll(world: &World, visitor: Vec3, dt: f32) {
                 Some(character) => character.movement = direction * stroll.speed,
                 None => transform.translation += direction * stroll.speed * dt,
             }
-            let (clip, usual) = match stroll.speed > 2.0 {
-                true => ("run", RUN),
-                false => ("walk", WALK),
-            };
-            animator.speed = stroll.speed / usual;
-            animator.play(clip, 0.3);
+            animator.blend(&GAITS, stroll.speed, 0.3);
             direction
         };
         let facing = Quat::from_rotation_y(direction.x.atan2(direction.z));
         let amount = 1.0 - (-TURN * dt).exp();
         transform.rotation = transform.rotation.slerp(facing, amount).normalize();
     }
+}
+
+/// Plays the sound of everyone's footsteps. The scene file says when a foot touches the
+/// ground in each animation.
+///
+/// `player` hears their own steps in another way.
+pub fn play_footsteps(engine: &mut Engine, sounds: &[Sound], player: Option<Entity>) {
+    let mut query = engine.world.query::<(
+        Entity,
+        &Transform,
+        &Animator,
+        Option<&Ragdoll>,
+        Option<&CharacterController>,
+    )>();
+    let mut found = Vec::new();
+    for (entity, transform, animator, ragdoll, character) in query.iter() {
+        let steps = animator.events().filter(|event| *event == "step").count();
+        let is_busy = ragdoll.is_some_and(Ragdoll::in_control);
+        if steps == 0 || is_busy || Some(entity) == player {
+            continue;
+        }
+        let speed = character.map_or(1.0, |character| character.velocity().length());
+        found.push((transform.translation, speed));
+    }
+    drop(query);
+    for (place, speed) in found {
+        play_footstep(engine, sounds, place, speed);
+    }
+}
+
+pub fn play_footstep(engine: &mut Engine, sounds: &[Sound], place: Vec3, speed: f32) {
+    // They only seem random.
+    let variation = (place.element_sum() * 23.0).sin();
+    let index = (place.element_product().abs() * 97.0) as usize % sounds.len();
+    let playback = Playback {
+        volume: (0.12 + 0.13 * speed).min(0.6),
+        speed: 0.95 + 0.08 * variation,
+        place: Some(Place::new(place + Vec3::Y * 0.05)),
+        ..Default::default()
+    };
+    engine.audio.play_with(&sounds[index], playback);
 }
 
 /// Pushes everything near a point away from it.
@@ -238,6 +290,10 @@ pub fn blast(engine: &mut Engine, center: Vec3) {
         .iter()
         .filter(|(.., body, ragdoll)| body.is_some() || ragdoll.is_some());
     for (entity, _, _, ragdoll) in bodies {
+        if world.get::<Mirrored>(entity).is_some() {
+            // Someone else decides about it.
+            continue;
+        }
         let Some(mut place) = world_transform(world, entity).map(|place| place.translation) else {
             continue;
         };
@@ -267,50 +323,70 @@ pub fn blast(engine: &mut Engine, center: Vec3) {
 
 pub fn expire(world: &mut World, dt: f32) {
     let mut commands = Commands::new();
-    for (entity, lifetime) in world.query::<(Entity, &mut Lifetime)>().iter() {
+    let mut query = world.query::<(Entity, &mut Lifetime, Option<&Mirrored>)>();
+    // The host decides when its things disappear.
+    let own = query.iter().filter(|(.., mirrored)| mirrored.is_none());
+    for (entity, lifetime, _) in own {
         lifetime.0 -= dt;
         if lifetime.0 <= 0.0 {
             commands.despawn(entity);
         }
     }
+    drop(query);
     commands.apply(world);
 }
 
+/// In m/s. Slower impacts are silent and faster ones than the second as loud as possible.
+const SILENT: f32 = 0.5;
+const LOUDEST: f32 = 9.0;
+
 /// Plays the sounds of everything that was hit in the latest step.
 pub fn play_impacts(engine: &mut Engine) {
-    /// In m/s. Slower impacts are silent and faster ones as loud as possible.
-    const SPEEDS: std::ops::Range<f32> = 0.5..9.0;
     /// More at the same moment only add noise.
     const MOST: usize = 6;
 
     let impacts = engine.physics.collisions().iter().filter_map(|collision| {
         let impact = collision.impact?;
-        (impact.speed > SPEEDS.start).then_some((collision.entities, impact))
+        (impact.speed > SILENT).then_some((collision.entities, impact))
     });
     let mut impacts: Vec<_> = impacts.collect();
     impacts.sort_by(|(_, a), (_, b)| b.speed.total_cmp(&a.speed));
     for (entities, impact) in impacts.into_iter().take(MOST) {
         for entity in entities {
-            let mut whole = lineage(&engine.world, entity);
-            let Some(material) = whole.find_map(|e| engine.world.get::<ImpactSound>(e)) else {
+            let Some(volume) = play_impact(engine, entity, impact.position, impact.speed) else {
                 continue;
             };
-            // A little different each time, depending on where it was hit.
-            let variation = (impact.position.element_sum() * 17.0).sin() * 0.08;
-            let playback = Playback {
-                volume: material.volume * (impact.speed / SPEEDS.end).min(1.0),
-                speed: material.speed * (1.0 + variation),
-                place: Some(Place::new(impact.position)),
-                ..Default::default()
-            };
-            engine.audio.play_with(&material.sound, playback);
             engine.noises.make(Noise {
                 position: impact.position,
-                range: (2.5 * material.volume * impact.speed).min(15.0),
+                range: (2.5 * volume * impact.speed).min(15.0),
                 source: None,
             });
+            if let Some(thing) = engine.multiplayer.net_id(entity) {
+                let news = News::Impact {
+                    thing,
+                    position: impact.position,
+                    speed: impact.speed,
+                };
+                online::tell(engine, &news);
+            }
         }
     }
+}
+
+/// Something was hit at this speed. Returns the volume of its material, if it has a sound.
+pub fn play_impact(engine: &mut Engine, entity: Entity, position: Vec3, speed: f32) -> Option<f32> {
+    let mut whole = lineage(&engine.world, entity);
+    let material = whole.find_map(|e| engine.world.get::<ImpactSound>(e))?;
+    // A little different each time, depending on where it was hit.
+    let variation = (position.element_sum() * 17.0).sin() * 0.08;
+    let playback = Playback {
+        volume: material.volume * (speed / LOUDEST).min(1.0),
+        speed: material.speed * (1.0 + variation),
+        place: Some(Place::new(position)),
+        ..Default::default()
+    };
+    engine.audio.play_with(&material.sound, playback);
+    Some(material.volume)
 }
 
 #[cfg(test)]
@@ -331,17 +407,17 @@ mod tests {
         let clip = |world: &World| world.get::<Animator>(person).unwrap().clip().to_owned();
         let far = Vec3::Z * 100.0;
         for _ in 0..1200 {
-            super::stroll(world, far, 1.0 / 60.0);
+            super::stroll(world, &[far], 1.0 / 60.0);
         }
         let distance = place(world).distance(Vec3::X * 10.0);
         assert!((distance - 2.0).abs() < 0.05, "{distance}");
         assert_eq!(clip(world), "walk");
 
         let here = place(world);
-        super::stroll(world, here + Vec3::ONE, 1.0 / 60.0);
+        super::stroll(world, &[far, here + Vec3::ONE], 1.0 / 60.0);
         assert_eq!(place(world), here);
         assert_eq!(clip(world), "wave");
-        super::stroll(world, far, 1.0 / 60.0);
+        super::stroll(world, &[far], 1.0 / 60.0);
         assert_eq!(clip(world), "walk");
     }
 

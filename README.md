@@ -31,7 +31,7 @@ bottom shows the other buttons, or keys, for whatever you used last.
 
 The menu has a page where you can choose other keys and buttons. These and the other
 choices in the menu are kept in `sandbox/saves/settings.ron`; delete that file to start
-with the defaults again. The arrow keys, F1, F5, F9 and F11 always stay the same.
+with the defaults again. The arrow keys, F1, F2, F5, F9 and F11 always stay the same.
 
 E shoves what is in the center of the view, G lets it explode, T throws a crate, F a
 glowing ball, and H pours water. The left/right arrows change the time of day, up/down
@@ -41,7 +41,8 @@ shows how long frames take, and what the processor and the graphics card spend i
 The people in the sandbox react to all of this: they stagger, take steps to keep
 their balance, lean on walls, fall, and get up again. Shots push them where they hit,
 and the wounds bleed and weaken them. The settings window changes how
-strong they are.
+strong they are. Their feet stand on whatever is below them: look at the two on the steps
+and on the ramp, left of the start, and at the one who walks over slabs with a lantern.
 
 The yard in the east, to the right of where you start, has guards with red armbands who
 shoot at you. They notice you when they see you for long enough, sooner if you are close
@@ -67,7 +68,64 @@ window shows what the engine found out about the surroundings.
 
 The sandbox's world is in [main.scene.ron](sandbox/assets/main.scene.ron). Change that
 file, or a texture, model or sound next to it, while the sandbox is running, and it
-shows the new version. F5 saves the current state to `sandbox/saves` and F9 loads it.
+shows the new version. F5 saves the game to `sandbox/saves` and F9 loads it; the menu
+has a page with more of them, where you can give them names.
+
+## Playing with others
+
+Open "Play with others" in the menu. One player hosts their current game, up to seven others
+join it. Games in the same network appear in the list; everyone else enters the address of the
+host. To try it alone, start the sandbox twice and let the second one join the first.
+
+- Others start next to where the host was, and everyone sees the same guards, crates, broken
+  glass and bodies. Enter opens the chat.
+- Players can shoot each other, unless the host switches that off. Whoever dies can go on right
+  away, while the level stays the way it is.
+- Only the host can load another game or level, and everyone comes along. Nobody can save, fly
+  as a guest, or use the editor. After leaving, your own game goes on where it was.
+
+Over the internet, the host has to let UDP port 47620 through their router. There is no server
+that would do this for them. Nothing is encrypted, so only play with people you trust: do not
+write anything secret into the chat. Everyone needs the same version of the game.
+
+## Changing the level
+
+F2 pauses the game and opens the editor, which shows the level as it is in its file.
+
+- Hold the right mouse button to look around, and fly with WASD, Q and E. Shift is faster,
+  and the wheel changes the speed.
+- Click something to select it. Click again for the part that you hit, and again for what
+  is behind it. The list on the left has everything.
+- Drag the arrows to move it, or press E for rings that turn it and R for boxes that scale
+  it. W brings the arrows back. Hold Ctrl to do so in steps.
+- The window on the right has the components, with all of their values.
+- Add in the bar at the top has the prefabs of the level. Ctrl+D copies, Delete removes,
+  F flies there, Ctrl+Z undoes, and Ctrl+S saves.
+
+F2 leaves it. After changes, the level starts from the beginning; otherwise the game goes on
+where it was. The editor only touches the values that you change, so comments and the order
+of things in the file stay. Materials and prefabs can be changed in the file itself, even
+while the editor is open.
+
+## Giving it to others
+
+```sh
+cargo run -p package -- sandbox
+```
+
+This puts the program, its files and the licenses of all libraries into
+`dist/sandbox-0.1.0-linux-x86_64`, and into an archive next to it. It runs from any
+directory, without the source code and without the editor, and keeps saved games and settings
+where the system wants them, on Linux in `~/.local/share/l2-sandbox`. A package is for the
+kind of system that it was made on, so make one for Windows on Windows. On Linux, others
+need a C library that is at least as new as yours; the tool tells which one. To support
+older systems, run it on one of those.
+
+If the game crashes, it writes a report into `crashes` next to the saved games: what went
+wrong and where, the latest messages, the system and the graphics card. The game shows a
+message, and the next start offers to copy the report or to show the file. This also works if
+the system had to end the game. The report leaves out the player's home directory, and nothing
+is sent to anyone. "Crash on purpose" in the settings window (F1) tries it out.
 
 Set `WGPU_BACKEND=vulkan` or `gl` to force a graphics backend, and `RUST_LOG` to
 change log levels.
@@ -81,7 +139,9 @@ change log levels.
 | `crates/l2_audio` | Sound: a mixer with positional effects for headphones and stereo speakers, sound that takes time to arrive (Doppler effect), echoes and reverberation, and streamed music. Uses [cpal](https://github.com/RustAudio/cpal) for the device and [symphonia](https://github.com/pdeljanov/Symphonia) to decode WAV, Ogg Vorbis, FLAC and MP3. |
 | `crates/l2_ecs` | Entity component system: worlds, components, queries and commands. |
 | `crates/l2_navigation` | Finds ways for people through a world with several floors. Independent of physics. |
+| `crates/l2_net` | Connections between computers over UDP: messages that arrive for certain and in order, others that are only worth sending once, a compact format, a search for games in the local network, and a simulated bad network for tests. |
 | `crates/l2_render` | Physically based renderer: materials, glass that tints, bends and blurs what is behind it, sun and point lights with soft shadows, sky, volumetric clouds, ambient occlusion, bloom, tone mapping, smooth edges and a 2D canvas on top. On the GPU, it also moves the surfaces of characters, particles such as smoke, sparks and fire, and liquids that flow, form pools and leave stains. Leaves out what cannot be seen, shows simpler versions of distant meshes, has settings from low to high quality, and measures how long the GPU takes. Independent of windowing. |
-| `crates/l2_ui` | User interface for games: layout (using [taffy](https://github.com/DioxusLabs/taffy)), text (using [cosmic-text](https://github.com/pop-os/cosmic-text)), buttons, sliders and menus that work with a mouse, a keyboard or a gamepad. Includes the font Open Sans under the [Apache License](crates/l2_ui/fonts/LICENSE-OpenSans.txt). |
-| `crates/l2_engine` | Main loop, window, keyboard, mouse and gamepads (using [gilrs](https://gitlab.com/gilrs-project/gilrs)), controls that players can change, settings that are kept in a file, timing, parent and child entities, animated characters and their physical bodies (ragdolls that keep their balance), a character controller, characters that find their way, see and hear, acoustics that follow from the surroundings, emitters for particles and liquids, scene files (using [RON](https://github.com/ron-rs/ron)) and live reloading, a profiler, a resolution that adapts to the speed of the GPU, physics (using [rapier](https://rapier.rs)) with doors, wheels and other joints, motors, and ropes that can be cut, debug windows (using [egui](https://www.egui.rs)), the `Game` trait and built-in components. |
+| `crates/l2_ui` | User interface for games: layout (using [taffy](https://github.com/DioxusLabs/taffy)), text (using [cosmic-text](https://github.com/pop-os/cosmic-text)), buttons, sliders, text fields and menus that work with a mouse, a keyboard or a gamepad. Includes the font Open Sans under the [Apache License](crates/l2_ui/fonts/LICENSE-OpenSans.txt). |
+| `crates/l2_engine` | Main loop, window, keyboard, mouse and gamepads (using [gilrs](https://gitlab.com/gilrs-project/gilrs)), controls that players can change, settings that are kept in a file, timing, parent and child entities, animated characters whose movements blend and whose feet find the ground, their physical bodies (ragdolls that keep their balance), a character controller, characters that find their way, see and hear, acoustics that follow from the surroundings, emitters for particles and liquids, scene files (using [RON](https://github.com/ron-rs/ron)) with live reloading, saved games, an editor for them, loading in the background, playing with others, crash reports, a profiler, a resolution that adapts to the speed of the GPU, physics (using [rapier](https://rapier.rs)) with doors, wheels and other joints, motors, and ropes that can be cut, debug windows (using [egui](https://www.egui.rs)), the `Game` trait and built-in components. |
 | `sandbox` | Small scene for trying out engine features. |
+| `tools/package` | Packs a game with everything it needs, to give it to others. |

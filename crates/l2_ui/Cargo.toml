@@ -10,3 +10,4 @@ glam.workspace = true
 l2_render.workspace = true
 log.workspace = true
 taffy.workspace = true
+unicode-segmentation.workspace = true

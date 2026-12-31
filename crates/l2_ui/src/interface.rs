@@ -1,11 +1,17 @@
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
 use glam::{Vec2, Vec4};
 use l2_render::{Canvas, Rect, Renderer, TextureHandle};
 use taffy::{AvailableSpace, NodeId, TaffyTree, prelude as layout};
 
 use crate::{
-    Align, Axis, Edges, Font, Id, Justify, Length, Style, Theme, Ui,
+    Align, Axis, Edges, Edit, Font, Id, Justify, Length, Style, Theme, Ui,
+    edit::Event,
     text::{Text, TextKey},
-    ui::{Behavior, Content, Element, Interaction},
+    ui::{Behavior, Content, Element, Interaction, Line},
 };
 
 /// Ways to use a menu without a pointer.
@@ -26,7 +32,22 @@ struct Target {
     rect: Rect,
     /// `None` if it only keeps clicks from what is behind it.
     id: Option<Id>,
-    adjustable: bool,
+    behavior: Behavior,
+}
+
+/// Where the text of a text field is.
+struct ShownLine {
+    key: TextKey,
+    /// What can be seen of it.
+    rect: Rect,
+    scroll: f32,
+}
+
+/// The latest press of the pointer, to recognize double clicks.
+struct Press {
+    time: Instant,
+    position: Vec2,
+    count: u32,
 }
 
 /// Everything about the user interface that lasts longer than a frame.
@@ -41,6 +62,11 @@ pub struct Interface {
     tree: TaffyTree<usize>,
     /// Those that react to the pointer, from back to front.
     targets: Vec<Target>,
+    lines: HashMap<Id, ShownLine>,
+    last_press: Option<Press>,
+    /// When the cursor in a text field was used, after which it stays visible for a while.
+    last_edit: Instant,
+    cursor: Option<Rect>,
     modal: bool,
     interaction: Interaction,
     canvas: Canvas,
@@ -61,6 +87,10 @@ impl Interface {
             text: Text::new(),
             tree: TaffyTree::new(),
             targets: Vec::new(),
+            lines: HashMap::new(),
+            last_press: None,
+            last_edit: Instant::now(),
+            cursor: None,
             modal: false,
             interaction: Interaction::default(),
             canvas: Canvas::default(),
@@ -82,6 +112,14 @@ impl Interface {
         }
         self.interaction.pointer = Some(position);
         self.update_hovered();
+        // Selects text while dragging.
+        let editing = self.interaction.editing;
+        if editing.is_some()
+            && self.interaction.held == editing
+            && self.last_press.as_ref().is_some_and(|p| p.count == 1)
+        {
+            self.point(true);
+        }
     }
 
     /// The pointer left the window, or is used for something else.
@@ -98,9 +136,102 @@ impl Interface {
 
     /// The main button went down.
     pub fn pointer_pressed(&mut self) {
-        self.interaction.held = self.target().and_then(|target| target.id);
+        let target = self.target();
+        let editable = target.is_some_and(|target| target.behavior == Behavior::Editable);
+        self.interaction.held = target.and_then(|target| target.id);
         self.interaction.pressed.extend(self.interaction.held);
         self.update_hovered();
+        self.count_presses();
+        match self.interaction.held.filter(|_| editable) {
+            Some(id) => {
+                self.interaction.edit(id);
+                self.point(false);
+            }
+            None => self.stop_editing(),
+        }
+    }
+
+    fn count_presses(&mut self) {
+        const PAUSE: Duration = Duration::from_millis(400);
+        const DISTANCE: f32 = 6.0;
+        let Some(position) = self.interaction.pointer else {
+            return;
+        };
+        let time = Instant::now();
+        let last = self.last_press.as_ref().filter(|last| {
+            time - last.time < PAUSE && last.position.distance(position) < DISTANCE * self.scale
+        });
+        let count = last.map_or(1, |last| last.count + 1);
+        self.last_press = Some(Press {
+            time,
+            position,
+            count,
+        });
+    }
+
+    /// Moves the cursor in a text field to the pointer.
+    fn point(&mut self, select: bool) {
+        /// How far outside of the field the pointer has an effect, which scrolls the text.
+        const MARGIN: f32 = 12.0;
+        let interaction = &mut self.interaction;
+        let line = interaction.editing.and_then(|id| self.lines.get(&id));
+        let (Some(line), Some(pointer)) = (line, interaction.pointer) else {
+            return;
+        };
+        // What an input method shows is not a part of the text yet.
+        if interaction.editor().is_none_or(|e| !e.composed.is_empty()) {
+            return;
+        }
+        let margin = MARGIN * self.scale;
+        let (left, right) = (line.rect.min.x - margin, line.rect.max.x + margin);
+        let x = pointer.x.max(left).min(right) - line.rect.min.x;
+        let index = self.text.index_at(&line.key, x + line.scroll);
+        interaction.push(match self.last_press.as_ref().map_or(1, |p| p.count) {
+            2 if !select => Event::Word(index),
+            3.. if !select => Event::Edit(Edit::SelectAll),
+            _ => Event::Point(index, select),
+        });
+        self.last_edit = Instant::now();
+    }
+
+    /// Whether the player is writing into a text field, so that all keys are meant for it.
+    pub fn is_editing(&self) -> bool {
+        self.interaction.editing.is_some()
+    }
+
+    /// Changes the text that the player is writing. Does nothing without one.
+    pub fn edit(&mut self, edit: Edit) {
+        let ends = matches!(edit, Edit::Submit | Edit::Cancel);
+        self.interaction.push(Event::Edit(edit));
+        self.last_edit = Instant::now();
+        if ends {
+            // Lets the arrow keys go on from here.
+            if self.modal {
+                self.interaction.focused = self.interaction.editing;
+            }
+            self.stop_editing();
+        }
+    }
+
+    pub fn stop_editing(&mut self) {
+        self.interaction.stop_editing();
+    }
+
+    /// Text that belongs into the clipboard now.
+    pub fn take_copied(&mut self) -> Option<String> {
+        self.interaction.copied.take()
+    }
+
+    /// Where the cursor of the text field is, so that input methods can show their windows
+    /// next to it. `None` if there is no cursor.
+    pub fn text_cursor(&self) -> Option<Rect> {
+        self.cursor
+    }
+
+    /// Whether the pointer is above a text field.
+    pub fn points_at_text(&self) -> bool {
+        let hovered = self.interaction.hovered;
+        hovered.is_some_and(|id| self.lines.contains_key(&id))
     }
 
     pub fn pointer_released(&mut self) {
@@ -120,7 +251,8 @@ impl Interface {
             return false;
         }
         let selectable: Vec<_> = self.targets.iter().filter(|t| t.id.is_some()).collect();
-        let focused = self.interaction.focused;
+        let editing = self.interaction.editing;
+        let focused = self.interaction.focused.or(editing);
         let current = selectable.iter().position(|target| target.id == focused);
         let current = current.filter(|_| focused.is_some());
         let count = selectable.len();
@@ -129,11 +261,11 @@ impl Interface {
                 self.interaction.clicked.extend(focused);
                 current
             }
-            (Navigation::Left, Some(i)) if selectable[i].adjustable => {
+            (Navigation::Left, Some(i)) if selectable[i].behavior == Behavior::Adjustable => {
                 self.interaction.steps -= 1;
                 current
             }
-            (Navigation::Right, Some(i)) if selectable[i].adjustable => {
+            (Navigation::Right, Some(i)) if selectable[i].behavior == Behavior::Adjustable => {
                 self.interaction.steps += 1;
                 current
             }
@@ -147,7 +279,17 @@ impl Interface {
             (Navigation::Left, _) => neighbor(&selectable, current, Vec2::NEG_X),
             (Navigation::Right, _) => neighbor(&selectable, current, Vec2::X),
         };
-        self.interaction.focused = next.and_then(|i| selectable[i].id);
+        let chosen = next.map(|i| selectable[i]);
+        self.interaction.focused = chosen.and_then(|target| target.id);
+        let field = chosen.filter(|target| target.behavior == Behavior::Editable);
+        match field.and_then(|target| target.id) {
+            Some(id) if editing != Some(id) => {
+                self.interaction.edit(id);
+                self.edit(Edit::SelectAll);
+            }
+            Some(_) => {}
+            None => self.stop_editing(),
+        }
         true
     }
 
@@ -175,6 +317,13 @@ impl Interface {
 
     /// Arranges the elements and prepares drawing them.
     pub fn finish(&mut self, ui: Ui, renderer: &mut Renderer) {
+        // It has changed what the player is writing.
+        self.interaction.editing = ui.interaction.editing;
+        self.interaction.editors = ui.interaction.editors;
+        self.interaction.copied = ui.interaction.copied;
+        self.lines.clear();
+        self.cursor = None;
+
         self.text.start_frame(renderer);
         let rects = self.arrange(&ui.elements);
 
@@ -197,7 +346,7 @@ impl Interface {
                 self.targets.push(Target {
                     rect,
                     id: element.id,
-                    adjustable: element.behavior == Behavior::Adjustable,
+                    behavior: element.behavior,
                 });
             }
             if let Some(id) = element.id {
@@ -207,9 +356,15 @@ impl Interface {
 
         // Forget elements that disappeared.
         let interaction = &mut self.interaction;
-        for id in [&mut interaction.held, &mut interaction.focused] {
+        for id in [
+            &mut interaction.held,
+            &mut interaction.focused,
+            &mut interaction.editing,
+        ] {
             id.take_if(|id| !interaction.rects.contains_key(id));
         }
+        let editing = interaction.editing;
+        interaction.editors.retain(|e| Some(e.id) == editing);
         self.update_hovered();
     }
 
@@ -336,17 +491,97 @@ impl Interface {
             Content::Text(text, style) => self.text.draw(
                 &TextKey::new(text.clone(), style, self.scale),
                 rect.min,
-                rect.size().x,
+                Some(rect.size().x),
                 style.color,
                 style.align,
+                None,
                 &mut self.canvas,
                 renderer,
             ),
+            Content::Line(line) => self.line(line, rect, renderer),
         }
         if has_border {
             self.canvas
                 .rounded_border(rect, radius, border, style.border_color);
         }
+    }
+
+    /// Draws the inside of a text field.
+    fn line(&mut self, line: &Line, rect: Rect, renderer: &mut Renderer) {
+        const BLINK: Duration = Duration::from_millis(530);
+        let key = TextKey::new(line.text.clone(), &line.style, self.scale);
+        let thickness = (1.5 * self.scale).round().max(1.0);
+        let cursor = line.cursor.map(|index| self.text.offset(&key, index));
+
+        // Keeps the cursor visible without leaving space unused at the end.
+        let mut scroll = 0.0;
+        if let Some(editor) = self.interaction.editor()
+            && editor.id == line.id
+            && let Some(cursor) = cursor
+        {
+            let space = rect.size().x - thickness;
+            let end = self.text.offset(&key, line.text.len()).max(cursor);
+            scroll = editor
+                .scroll
+                .min((end - space).max(0.0))
+                .max(cursor - space)
+                .min(cursor)
+                .round();
+            editor.scroll = scroll;
+        }
+
+        // The cursor may be right at the edge.
+        let clip = Rect {
+            min: rect.min.floor(),
+            max: rect.max.ceil(),
+        };
+        let origin = rect.min - Vec2::new(scroll, 0.0);
+        let bar = |start: f32, width: f32, top: f32, bottom: f32| Rect {
+            min: Vec2::new((origin.x + start).max(clip.min.x), rect.min.y + top),
+            max: Vec2::new(
+                (origin.x + start + width).min(clip.max.x),
+                rect.min.y + bottom,
+            ),
+        };
+        let height = rect.size().y;
+        let marks = [
+            (&line.selection, line.selection_color, 0.0),
+            (&line.composed, line.style.color, height - thickness),
+        ];
+        for (range, color, top) in marks {
+            if !range.is_empty() {
+                for (start, width) in self.text.parts(&key, range.clone()) {
+                    let bar = bar(start, width, top, height);
+                    if bar.size().x > 0.0 {
+                        self.canvas.rect(bar, color);
+                    }
+                }
+            }
+        }
+        let (shown, style) = match &line.placeholder {
+            Some((text, style)) => (&TextKey::new(text.clone(), style, self.scale), style),
+            None => (&key, &line.style),
+        };
+        self.text.draw(
+            shown,
+            origin,
+            None,
+            style.color,
+            Align::Start,
+            Some(clip),
+            &mut self.canvas,
+            renderer,
+        );
+        if let Some(cursor) = cursor {
+            let rect = bar(cursor.round(), thickness, 0.0, height);
+            let blinks = self.last_edit.elapsed().as_millis() / BLINK.as_millis();
+            if blinks.is_multiple_of(2) {
+                self.canvas.rect(rect, line.style.color);
+            }
+            self.cursor = Some(rect);
+        }
+        let shown = ShownLine { key, rect, scroll };
+        self.lines.insert(line.id, shown);
     }
 
     fn image(&mut self, rect: Rect, texture: TextureHandle, tint: Vec4) {

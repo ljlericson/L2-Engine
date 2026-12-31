@@ -1,12 +1,13 @@
 //! Turns text into letters at the right places.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use cosmic_text::{
-    Align as LineAlign, Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Weight, Wrap, fontdb,
+    Align as LineAlign, Attrs, Buffer, Cursor, Family, FontSystem, Metrics, Shaping, Weight, Wrap,
+    fontdb,
 };
 use glam::{Vec2, Vec4};
-use l2_render::{Canvas, CanvasVertex, Paint, Renderer};
+use l2_render::{Canvas, CanvasVertex, Paint, Rect, Renderer};
 
 use crate::{Align, Font, TextStyle, atlas::Atlas};
 
@@ -123,15 +124,54 @@ impl Text {
         size
     }
 
-    /// Draws a text whose top left corner is at `position`.
+    /// The horizontal distance from the start of a line to a byte of its text.
+    pub fn offset(&mut self, key: &TextKey, index: usize) -> f32 {
+        let line = self.line(key);
+        let cursor = Cursor::new(0, index);
+        let run = line.layout_runs().next();
+        run.and_then(|run| run.cursor_position(&cursor))
+            .unwrap_or(0.0)
+    }
+
+    /// The byte of a line's text that is closest to a horizontal distance from its start.
+    pub fn index_at(&mut self, key: &TextKey, offset: f32) -> usize {
+        let cursor = self.line(key).hit(offset, 0.0);
+        cursor.map_or(0, |cursor| cursor.index)
+    }
+
+    /// Start and width of the parts of a line that belong to a range of its text. There are
+    /// several if the text has different directions.
+    pub fn parts(&mut self, key: &TextKey, range: Range<usize>) -> Vec<(f32, f32)> {
+        let line = self.line(key);
+        let (start, end) = (Cursor::new(0, range.start), Cursor::new(0, range.end));
+        let run = line.layout_runs().next();
+        run.map_or(Vec::new(), |run| run.highlight(start, end).collect())
+    }
+
+    /// A text without line breaks.
+    fn line(&mut self, key: &TextKey) -> &Buffer {
+        let paragraph = paragraph(
+            &mut self.paragraphs,
+            &mut self.fonts,
+            &self.families,
+            key,
+            self.frame,
+        );
+        arrange(&mut paragraph.buffer, &mut self.fonts, None);
+        &paragraph.buffer
+    }
+
+    /// Draws a text whose top left corner is at `position`. Without a width, its lines are
+    /// not broken. Only what is inside of `clip` is visible.
     #[expect(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         key: &TextKey,
         position: Vec2,
-        width: f32,
+        width: Option<f32>,
         color: Vec4,
         align: Align,
+        clip: Option<Rect>,
         canvas: &mut Canvas,
         renderer: &mut Renderer,
     ) {
@@ -143,12 +183,16 @@ impl Text {
             self.frame,
         );
         // Rounding must not break a line that just fits.
-        arrange(&mut paragraph.buffer, &mut self.fonts, Some(width + 1.0));
+        arrange(
+            &mut paragraph.buffer,
+            &mut self.fonts,
+            width.map(|width| width + 1.0),
+        );
         let tint = CanvasVertex::encode(color);
         // Keeps the colors of emojis, but not their opacity.
         let white = CanvasVertex::encode(Vec4::ONE.with_w(color.w));
         for line in paragraph.buffer.layout_runs() {
-            let space = width - line.line_w;
+            let space = width.map_or(0.0, |width| width - line.line_w);
             let indent = match align {
                 Align::Start | Align::Stretch => 0.0,
                 Align::Center => (space / 2.0).round(),
@@ -170,6 +214,7 @@ impl Text {
                 });
                 let paint = Paint {
                     texture: Some(image.texture),
+                    clip,
                     ..Default::default()
                 };
                 canvas.triangles(vertices, &[0, 1, 2, 0, 2, 3], paint);

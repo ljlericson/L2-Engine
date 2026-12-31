@@ -126,6 +126,173 @@ fn clips_blend_into_each_other() {
     assert!(animator.layers.len() <= Animator::MAX_LAYERS);
 }
 
+/// Someone with a `walk` that goes 1 m in one second, and a `run` that goes 2 m in half a
+/// second. The first bone shows how much of the cycle is over, and `idle` lifts the second
+/// one by its time.
+fn walker() -> Rig {
+    let clip = |name, bone, end: f32, height: f32| {
+        let heights = vec![Vec3::ZERO, Vec3::Y * height];
+        let motion = Keys::new(vec![0.0, end], heights, Interpolation::Linear);
+        let motion = Motion::Translation(motion.unwrap());
+        Clip::new(name, vec![Track { bone, motion }])
+    };
+    let mut rig = arm();
+    rig.clips = vec![
+        clip("idle", 1, 3.0, 3.0),
+        clip("walk", 0, 1.0, 1.0),
+        clip("run", 0, 0.5, 1.0),
+    ];
+    rig
+}
+
+const PACES: [(&str, f32); 3] = [("idle", 0.0), ("walk", 1.0), ("run", 4.0)];
+
+#[test]
+fn steps_fit_every_speed() {
+    let rig = walker();
+    for (speed, clip, cycle) in [
+        (0.4, "idle", 1.0),
+        (1.0, "walk", 1.0),
+        // One meter within one cycle, and two for the run.
+        (2.5, "run", 1.5 / 2.5),
+        (4.0, "run", 0.5),
+        (8.0, "run", 0.25),
+    ] {
+        let mut animator = Animator::default();
+        animator.blend(&PACES, speed, 0.2);
+        assert_eq!(animator.clip(), clip);
+        animator.advance(0.1, &rig);
+        assert_near(animator.time(), 0.1 / cycle);
+        // Both clips are at the same point.
+        if speed >= 1.0 {
+            assert_near(height(&animator, &rig), 0.1 / cycle);
+        }
+    }
+    // Backwards.
+    let mut animator = Animator::default();
+    animator.blend(&[("walk", -1.0), ("idle", 0.0), ("walk", 1.0)], -0.5, 0.2);
+    animator.advance(0.25, &rig);
+    assert_near(animator.time(), 0.75);
+    assert_near(height(&animator, &rig), 0.375);
+    assert_eq!(animator.layers.len(), 1);
+}
+
+#[test]
+fn a_change_of_speed_is_not_sudden_and_does_not_start_again() {
+    let rig = walker();
+    let mut animator = Animator::default();
+    let mut time = 0.0;
+    for i in 0..120 {
+        animator.blend(&PACES, if i < 30 { 0.0 } else { 4.0 }, 0.3);
+        let before = animator.pose(&rig);
+        animator.advance(1.0 / 60.0, &rig);
+        time = animator.time();
+        let hand = animator.pose(&rig).0[1].translation.y - before.0[1].translation.y;
+        assert!(hand.abs() < 0.08, "it jumped by {hand} in step {i}");
+    }
+    assert_eq!(animator.layers.len(), 1);
+    assert!(time > 0.0);
+    assert_eq!(animator.clip(), "run");
+    // Right away if there is nothing to wait for.
+    animator.blend(&PACES, 1.0, 0.0);
+    animator.advance(1.0 / 60.0, &rig);
+    assert_eq!(animator.clip(), "walk");
+}
+
+#[test]
+fn a_part_of_the_body_can_do_something_else() {
+    let rig = arm();
+    let mut animator = Animator::new("slide");
+    let hand = |animator: &Animator| {
+        let bones = rig.place(&animator.pose(&rig));
+        (bones[1].translation.y, bones[1].transform_vector3(Vec3::X))
+    };
+    animator.play_once_over("hand", "turn", 0.5);
+    animator.advance(0.0, &rig);
+    assert_eq!(hand(&animator), (0.0, Vec3::X));
+    animator.advance(0.5, &rig);
+    let (height, direction) = hand(&animator);
+    assert_near(height, 1.0);
+    assert!(direction.abs_diff_eq(Vec3::Y, 1e-4));
+    assert_eq!(animator.clip_over("hand"), Some("turn"));
+    // The way of the rest does not matter.
+    animator.turn_bone("arm", Quat::from_rotation_x(FRAC_PI_2));
+    assert!(hand(&animator).1.abs_diff_eq(Vec3::Z, 1e-4));
+    animator.turn_bone("arm", Quat::IDENTITY);
+
+    // It is over after a second, and goes away.
+    animator.advance(0.5, &rig);
+    assert_eq!(animator.clip_over("hand"), None);
+    animator.advance(0.6, &rig);
+    assert!(animator.overlays.is_empty());
+    assert_eq!(hand(&animator).1, Vec3::X);
+
+    for _ in 0..90 {
+        animator.play_over("hand", "turn", 0.1);
+        animator.advance(1.0 / 60.0, &rig);
+    }
+    assert_eq!(animator.overlays[0].layers.len(), 1);
+    assert_eq!(animator.clip_over("hand"), Some("turn"));
+    animator.stop_over("hand", 0.0);
+    animator.advance(0.1, &rig);
+    assert_eq!(hand(&animator).1, Vec3::X);
+}
+
+#[test]
+fn events_happen_once_in_every_cycle() {
+    let mut world = World::new();
+    let mut animations = Animations::default();
+    let model = crate::Model::for_test(walker());
+    let mut events = AnimationEvents::default();
+    let mut add = |clip: &str, moments: &[(f32, &str)]| {
+        let moments = moments.iter().map(|(time, name)| (*time, (*name).into()));
+        events.0.insert(clip.into(), moments.collect());
+    };
+    add("walk", &[(0.0, "left"), (0.5, "right")]);
+    add("run", &[(0.0, "left"), (0.25, "right")]);
+    add("idle", &[(3.0, "yawn")]);
+    let person = world.spawn((
+        Transform::default(),
+        ModelRenderer(model),
+        Animator::default(),
+        events,
+    ));
+    let mut count = |world: &mut World, act: &dyn Fn(&mut Animator), seconds: f32| {
+        let mut found = BTreeMap::new();
+        for _ in 0..(seconds * 60.0).round() as u32 {
+            act(&mut world.get_mut::<Animator>(person).unwrap());
+            animations.step(world, 1.0 / 60.0);
+            let animator = world.get::<Animator>(person).unwrap();
+            for event in animator.events() {
+                *found.entry(event.to_owned()).or_insert(0) += 1;
+            }
+        }
+        found.into_iter().collect::<Vec<_>>()
+    };
+    let steps = |left, right| vec![("left".to_owned(), left), ("right".to_owned(), right)];
+    let walk = |animator: &mut Animator| animator.play("walk", 0.0);
+    // The first one right at the start.
+    assert_eq!(count(&mut world, &walk, 2.75), steps(3, 3));
+    let back = |animator: &mut Animator| {
+        animator.speed = -1.0;
+        animator.play("walk", 0.0);
+    };
+    assert_eq!(count(&mut world, &back, 2.0), steps(2, 2));
+    let run = |animator: &mut Animator| {
+        animator.speed = 1.0;
+        animator.blend(&PACES, 4.0, 0.0);
+    };
+    let found = count(&mut world, &run, 3.2);
+    assert_eq!(found, steps(7, 6));
+    let once = |animator: &mut Animator| {
+        if animator.clip() != "idle" {
+            animator.play_once("idle", 0.0);
+        }
+    };
+    let found = count(&mut world, &once, 5.0);
+    assert_eq!(found, [("yawn".to_owned(), 1)]);
+}
+
 #[test]
 fn a_missing_clip_moves_nothing_and_ends_at_once() {
     let rig = arm();
@@ -134,6 +301,14 @@ fn a_missing_clip_moves_nothing_and_ends_at_once() {
     animator.advance(0.1, &rig);
     assert!(animator.finished());
     assert_eq!(animator.pose(&rig), rig.skeleton.rest_pose());
+    animator.blend(&[("dance", 0.0), ("sing", 2.0)], 1.0, 0.1);
+    animator.play_once_over("tail", "wag", 0.1);
+    animator.advance(0.1, &rig);
+    assert_eq!(animator.pose(&rig), rig.skeleton.rest_pose());
+    animator.blend(&[], 1.0, 0.1);
+    animator.advance(1.0, &rig);
+    assert_eq!(animator.pose(&rig), rig.skeleton.rest_pose());
+    assert_eq!(animator.clip(), "");
 }
 
 /// A character at x = 10 and its model.

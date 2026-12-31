@@ -1,4 +1,4 @@
-//! People who guard a place and shoot at the player.
+//! People who guard a place and shoot at the players.
 //!
 //! Each of them only knows what they have seen and heard themselves, or what others have
 //! called out to them. They notice someone gradually, look for the origin of noises, and
@@ -8,33 +8,30 @@
 use std::{f32::consts::TAU, mem, ops::ControlFlow};
 
 use l2_engine::{
-    BoxError, Engine, Transform,
+    Engine, Transform,
     animation::{Animator, bone_transform},
-    audio::{Place, Playback, Sound},
     character::CharacterController,
     ecs::{Component, Entity, World},
-    hierarchy::{Parent, attach_to_bone, children, detach, world_transform},
+    hierarchy::{Parent, attach_to_bone, detach, world_transform},
     math::{Quat, Vec3, Vec3Swizzles},
     navigation::{Navigation, Navigator, NavigatorState},
     physics::{Collider, Physics, RigidBody, Shape, Velocity},
     ragdoll::Ragdoll,
-    scene::{Name, SceneId},
+    scene::SceneId,
     senses::{Noise, Vision},
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ASSETS,
     bullets::Bullets,
-    pistol::{MAGAZINE, SHOT_RANGE, muzzle_effects},
+    online::tell_shot,
+    people::{
+        AIMED_WALK, MagazineMoment, RELOAD, RUN, STROLL, Stance, animate, gun_of, magazine_moment,
+        muzzle,
+    },
+    pistol::{MAGAZINE, SHOT_RANGE},
     random::Random,
 };
-
-// In m/s. These are the speeds that the animations were made for.
-const STROLL: f32 = 1.1;
-const RUN: f32 = 3.1;
-const AIMED_WALK: f32 = 1.375;
-const SIDESTEP: f32 = 1.1;
 
 /// What they see while nothing happens, and when they know that someone is there.
 const CALM_VISION: Vision = Vision {
@@ -53,13 +50,6 @@ const CALL_RANGE: f32 = 18.0;
 const FORGET: f32 = 7.0;
 /// No cover helps against someone who is closer than this, in meters.
 const TOO_CLOSE: f32 = 3.0;
-/// How long a reload takes, as in the animation.
-const RELOAD: f32 = 1.8;
-/// Seconds from its start at which the magazine is out, and the next one in.
-const MAGAZINE_OUT: f32 = 0.28;
-const MAGAZINE_IN: f32 = 1.2;
-/// Where the barrel ends, relative to the pistol.
-const MUZZLE: Vec3 = Vec3::new(0.0, 0.0, -0.19);
 
 /// Someone who attacks the player.
 ///
@@ -72,7 +62,8 @@ pub struct Enemy {
     /// Where they walk while nothing happens, again and again. If there is nothing, they
     /// stay where they are.
     pub patrol: Vec<Vec3>,
-    #[serde(skip)]
+    /// Only written if there is something to remember, for saved games.
+    #[serde(skip_serializing_if = "Mind::is_empty")]
     mind: Mind,
 }
 impl Component for Enemy {}
@@ -80,13 +71,15 @@ impl Component for Enemy {}
 /// Whom they attack.
 #[derive(Clone, Copy, Debug)]
 pub struct Target {
+    pub entity: Entity,
     pub feet: Vec3,
     pub eyes: Vec3,
     pub velocity: Vec3,
     pub crouched: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 struct Mind {
     mood: Mood,
     /// Where they were at first, and in which direction they looked.
@@ -121,7 +114,11 @@ struct Mind {
     /// In the last step, to notice wounds.
     strength: f32,
     /// The pistol, and its place in the hand.
+    #[serde(skip)]
     gun: Option<(Entity, Transform)>,
+    /// Whom they attack, if there are several.
+    #[serde(skip)]
+    target: Option<Entity>,
 }
 
 impl Default for Mind {
@@ -145,11 +142,12 @@ impl Default for Mind {
             blocked: 0.0,
             strength: 1.0,
             gun: None,
+            target: None,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 struct Sighting {
     feet: Vec3,
     eyes: Vec3,
@@ -157,7 +155,7 @@ struct Sighting {
     age: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 enum Mood {
     Calm,
     /// They look for someone, or for the origin of a noise.
@@ -171,7 +169,7 @@ enum Mood {
     Down,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 enum Plan {
     /// Shoot from right here until the pause is over.
     Stand,
@@ -186,7 +184,7 @@ enum Plan {
 }
 
 /// A place to hide from someone.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 struct Cover {
     place: Vec3,
     /// Where to shoot from. If this is missing, it is enough to stand up.
@@ -202,13 +200,6 @@ struct Wish {
     face: Option<Vec3>,
     stance: Stance,
     shoot: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Stance {
-    Relaxed,
-    Aiming,
-    Crouched,
 }
 
 impl Wish {
@@ -252,9 +243,6 @@ impl Body {
 /// All enemies together.
 pub struct Enemies {
     random: Random,
-    shot: Sound,
-    magazine_out: Sound,
-    magazine_in: Sound,
     /// Only one of them may look for cover in each step, because that takes a while.
     searched: bool,
 }
@@ -282,23 +270,19 @@ impl Situation<'_> {
 }
 
 impl Enemies {
-    pub fn new(engine: &mut Engine) -> Result<Self, BoxError> {
-        let mut sound = |name: &str| engine.load_sound(format!("{ASSETS}/sounds/{name}.wav"));
-        Ok(Self {
+    pub fn new() -> Self {
+        Self {
             random: Random::new(7),
-            shot: sound("shot")?,
-            magazine_out: sound("mag_out")?,
-            magazine_in: sound("mag_in")?,
             searched: false,
-        })
+        }
     }
 
-    /// Runs in every fixed update. Without a target, they calm down after a while.
+    /// Runs in every fixed update. Without targets, they calm down after a while.
     pub fn update(
         &mut self,
         engine: &mut Engine,
         scene: SceneId,
-        target: Option<Target>,
+        targets: &[Target],
         bullets: &mut Bullets,
     ) {
         let mut everyone: Vec<_> = {
@@ -316,7 +300,7 @@ impl Enemies {
                 continue;
             };
             let was_fighting = matches!(mind.mood, Mood::Fighting(_));
-            self.step(engine, scene, *entity, &mut mind, target, bullets);
+            self.step(engine, scene, *entity, &mut mind, targets, bullets);
             if !was_fighting && matches!(mind.mood, Mood::Fighting(_)) && mind.sees {
                 calls.extend(mind.sighting.map(|sighting| (*entity, sighting)));
             }
@@ -351,15 +335,13 @@ impl Enemies {
         scene: SceneId,
         entity: Entity,
         mind: &mut Mind,
-        target: Option<Target>,
+        targets: &[Target],
         bullets: &mut Bullets,
     ) {
         let dt = engine.time.fixed_delta();
         let ragdoll = engine.world.get_mut::<Ragdoll>(entity);
         let Some((conscious, busy, strength)) = ragdoll.map(|mut ragdoll| {
             if ragdoll.strength < DEADLY && ragdoll.is_conscious() {
-                // Files only contain the strength, so this also keeps the dead from coming
-                // back to life when a saved scene is loaded.
                 ragdoll.knock_out(f32::INFINITY);
             }
             (
@@ -395,6 +377,7 @@ impl Enemies {
         };
         mind.home.get_or_insert((body.place, body.forward()));
 
+        let target = mind.choose(&engine.physics, &body, targets);
         mind.sense(engine, &body, target, dt);
         if was_hurt && let Some(target) = target {
             // They notice where that came from.
@@ -416,12 +399,7 @@ impl Enemies {
                 *plan = Plan::Stand;
                 mind.pause = 0.3;
             }
-            if let Some(mut animator) = engine.world.get_mut::<Animator>(entity) {
-                animator.speed = 1.0;
-                animator.play("idle", 0.2);
-                animator.turn_bone("chest", Quat::IDENTITY);
-                animator.turn_bone("head", Quat::IDENTITY);
-            }
+            rest(&engine.world, entity);
             return;
         }
 
@@ -443,7 +421,7 @@ impl Enemies {
             };
             self.think(mind, &situation, &patrol)
         };
-        self.reload(engine, scene, mind, &body, dt);
+        reload(engine, scene, mind, &body, bullets, dt);
         mind.act(&engine.world, &body, &wish, dt);
         mind.cooldown -= dt;
         mind.recoil *= (-9.0 * dt).exp();
@@ -564,6 +542,9 @@ impl Enemies {
                 } else if way == NavigatorState::Blocked || age > 7.0 {
                     mind.pause = 1.5;
                     mind.mood = Mood::Fighting(Plan::Stand);
+                } else if mind.rounds == 0 {
+                    // Does not wait until they are there.
+                    mind.reload.get_or_insert(0.0);
                 }
                 let left = situation.body.place.distance(cover.place);
                 if left > 2.0 {
@@ -676,46 +657,6 @@ impl Enemies {
         }
     }
 
-    /// Continues to reload.
-    fn reload(
-        &mut self,
-        engine: &mut Engine,
-        scene: SceneId,
-        mind: &mut Mind,
-        body: &Body,
-        dt: f32,
-    ) {
-        let Some(before) = mind.reload else {
-            return;
-        };
-        let now = before + dt;
-        mind.reload = (now < RELOAD).then_some(now);
-        let happens = |moment: f32| before < moment && moment <= now;
-        if happens(MAGAZINE_OUT) {
-            self.play(engine, &self.magazine_out.clone(), 0.6, body.eyes);
-            mind.rounds = 0;
-            let gun = mind
-                .gun
-                .and_then(|(gun, _)| world_transform(&engine.world, gun));
-            if let Some(gun) = gun {
-                let down = gun.rotation * Vec3::new(0.0, -0.92, 0.39);
-                let place = Transform {
-                    translation: gun.translation + down * 0.2,
-                    ..gun
-                };
-                let velocity = Velocity {
-                    linear: down * 1.2,
-                    angular: Vec3::new(2.0, 0.5, 1.0),
-                };
-                engine.spawn_prefab(scene, "empty magazine", (place, velocity));
-            }
-        }
-        if happens(MAGAZINE_IN) {
-            self.play(engine, &self.magazine_in.clone(), 0.6, body.eyes);
-            mind.rounds = MAGAZINE;
-        }
-    }
-
     fn fire(
         &mut self,
         engine: &mut Engine,
@@ -731,7 +672,7 @@ impl Enemies {
         let Some(gun) = gun else {
             return;
         };
-        let muzzle = (gun * Transform::from_translation(MUZZLE)).translation;
+        let muzzle = muzzle(&gun);
         let chest = target.feet.lerp(target.eyes, 0.75);
         // Whatever can be seen of the target.
         let aim = match engine.physics.is_clear(muzzle, chest) {
@@ -769,9 +710,11 @@ impl Enemies {
         let direction = Quat::from_rotation_arc(Vec3::NEG_Z, forward) * error.normalize();
         bullets.fire(
             engine,
+            scene,
             Some(body.entity),
             muzzle,
             direction,
+            0.0,
             &mut self.random,
         );
 
@@ -790,40 +733,46 @@ impl Enemies {
         if mind.rounds == 0 {
             mind.pause = 0.0;
         }
-        self.play(engine, &self.shot.clone(), 1.0, muzzle);
-        muzzle_effects(engine, muzzle, barrel);
+        bullets.guns.show_shot(engine, scene, body.entity);
+        tell_shot(engine, body.entity);
         engine.noises.make(Noise {
             position: muzzle,
             range: SHOT_RANGE,
             source: Some(body.entity),
         });
-        let side = gun.rotation * Vec3::X;
-        let casing = Transform {
-            translation: gun.translation + barrel * 0.1 + side * 0.03,
-            ..gun
-        };
-        let velocity = Velocity {
-            linear: side * self.random.between(1.4, 2.2) + Vec3::Y * 1.6 + body.velocity,
-            angular: Vec3::new(3.0, self.random.between(12.0, 30.0), 4.0),
-        };
-        engine.spawn_prefab(scene, "casing", (casing, velocity));
-    }
-
-    fn play(&mut self, engine: &mut Engine, sound: &Sound, volume: f32, position: Vec3) {
-        let playback = Playback {
-            volume,
-            speed: self.random.between(0.95, 1.05),
-            place: Some(Place {
-                radius: 3.0,
-                ..Place::new(position)
-            }),
-            ..Default::default()
-        };
-        engine.audio.play_with(sound, playback);
     }
 }
 
 impl Mind {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Whom to care about: someone they can see, the nearest one if possible. They do not change
+    /// their mind for a small difference.
+    fn choose(&mut self, physics: &Physics, body: &Body, targets: &[Target]) -> Option<Target> {
+        /// In meters.
+        const SMALL: f32 = 3.0;
+        const FAR: f32 = 1000.0;
+        let cost = |target: &Target| {
+            let is_seen = ALERT_VISION.sees(physics, body.eyes, body.forward(), target.eyes);
+            let is_known = self.target == Some(target.entity);
+            let hidden = if is_seen { 0.0 } else { FAR };
+            target.feet.distance(body.place) + hidden - if is_known { SMALL } else { 0.0 }
+        };
+        let chosen = match targets {
+            // Alone, the player is the only one.
+            [] | [_] => targets.first(),
+            _ => {
+                let costs = targets.iter().map(|target| (target, cost(target)));
+                let best = costs.min_by(|(_, a), (_, b)| a.total_cmp(b));
+                best.map(|(target, _)| target)
+            }
+        };
+        self.target = chosen.filter(|_| targets.len() > 1).map(|t| t.entity);
+        chosen.copied()
+    }
+
     fn start_fight(&mut self, random: &mut Random) {
         self.mood = Mood::Fighting(Plan::Stand);
         self.awareness = 1.0;
@@ -978,32 +927,15 @@ impl Mind {
         let Some(mut animator) = world.get_mut::<Animator>(body.entity) else {
             return;
         };
-        let ahead = velocity.dot(body.forward());
-        let left = velocity.dot(body.rotation * Vec3::X);
-        let is_still = speed < 0.25;
-        let (clip, rate) = match wish.stance {
-            Stance::Crouched if self.reload.is_some() => ("crouch_reload", 1.0),
-            Stance::Crouched => ("crouch", 1.0),
-            _ if self.reload.is_some() && is_still => ("reload", 1.0),
-            Stance::Relaxed if is_still => ("idle", 1.0),
-            Stance::Relaxed if speed < 2.0 => ("walk", speed / STROLL),
-            Stance::Relaxed => ("run", speed / RUN),
-            Stance::Aiming if is_still => ("aim", 1.0),
-            Stance::Aiming if speed > 2.2 => ("run", speed / RUN),
-            Stance::Aiming if ahead.abs() >= left.abs() => ("aim_walk", ahead / AIMED_WALK),
-            Stance::Aiming => ("aim_strafe", left / SIDESTEP),
-        };
-        animator.speed = rate;
-        if clip.ends_with("reload") {
-            if animator.clip() != clip {
-                animator.play_once(clip, 0.15);
-                animator.set_time(self.reload.unwrap_or(0.0));
-            }
-        } else {
-            animator.play(clip, 0.22);
-        }
+        animate(
+            &mut animator,
+            body.rotation,
+            velocity,
+            wish.stance,
+            self.reload,
+        );
 
-        let aims = clip.starts_with("aim");
+        let aims = self.reload.is_none() && animator.clip().starts_with("aim");
         let pitch = to_target.filter(|_| aims).map_or(0.0, |way| {
             // From the shoulders rather than from the eyes.
             (way.y - 0.15).atan2(way.xz().length()).clamp(-0.7, 0.7)
@@ -1019,11 +951,7 @@ impl Mind {
         if self.gun.is_some_and(|(gun, _)| world.contains(gun)) {
             return;
         }
-        let is_gun = |child: &Entity| {
-            let name = world.get::<Name>(*child);
-            name.is_some_and(|name| name.0 == "pistol")
-        };
-        let gun = children(world, entity).into_iter().find(is_gun);
+        let gun = gun_of(world, entity);
         self.gun = gun.and_then(|gun| Some((gun, *world.get::<Transform>(gun)?)));
     }
 
@@ -1064,13 +992,41 @@ impl Mind {
     }
 }
 
+/// Continues to reload.
+fn reload(
+    engine: &mut Engine,
+    scene: SceneId,
+    mind: &mut Mind,
+    body: &Body,
+    bullets: &mut Bullets,
+    dt: f32,
+) {
+    let Some(before) = mind.reload else {
+        return;
+    };
+    mind.reload = Some(before + dt).filter(|now| *now < RELOAD);
+    if let Some(moment) = magazine_moment(before, dt) {
+        mind.rounds = match moment {
+            MagazineMoment::Out => 0,
+            MagazineMoment::In => MAGAZINE,
+        };
+        let guns = &mut bullets.guns;
+        guns.show_magazine(engine, scene, body.entity, moment, true);
+    }
+}
+
 fn stand_still(world: &World, entity: Entity) {
     if let Some(mut navigator) = world.get_mut::<Navigator>(entity) {
         navigator.stop();
     }
+    rest(world, entity);
+}
+
+/// Lets the body hang loose, for the physics to take over.
+fn rest(world: &World, entity: Entity) {
     if let Some(mut animator) = world.get_mut::<Animator>(entity) {
-        animator.speed = 1.0;
         animator.play("idle", 0.2);
+        animator.stop_over("chest", 0.2);
         animator.turn_bone("chest", Quat::IDENTITY);
         animator.turn_bone("head", Quat::IDENTITY);
     }
@@ -1291,5 +1247,44 @@ mod tests {
             world.get_mut::<Transform>(friend).unwrap().translation = Vec3::new(0.0, 0.0, z);
             assert!(!blocked(&world));
         }
+    }
+
+    #[test]
+    fn enemies_reload_while_they_walk() {
+        let mut world = World::new();
+        let entity = world.spawn((Transform::default(), Animator::default()));
+        let mut mind = Mind {
+            reload: Some(0.5),
+            ..Default::default()
+        };
+        let act = |mind: &mut Mind, speed: f32, stance: Stance| {
+            let body = Body {
+                entity,
+                place: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+                eyes: Vec3::Y,
+                velocity: Vec3::Z * speed,
+            };
+            let wish = Wish {
+                stance,
+                ..Wish::NOTHING
+            };
+            // Long enough to change from one gait to another.
+            mind.act(&world, &body, &wish, 0.5);
+            let animator = world.get::<Animator>(entity).unwrap();
+            let arms = animator.clip_over("chest").map(str::to_owned);
+            (animator.clip().to_owned(), arms)
+        };
+        let reload = Some("reload".to_owned());
+        let running = act(&mut mind, RUN, Stance::Relaxed);
+        assert_eq!(running, ("run".into(), reload.clone()));
+        let aiming = act(&mut mind, AIMED_WALK, Stance::Aiming);
+        assert_eq!(aiming, ("aim_walk".into(), reload));
+        // On their knees, the whole body does it.
+        let crouched = act(&mut mind, 0.0, Stance::Crouched);
+        assert_eq!(crouched, ("crouch_reload".into(), None));
+        mind.reload = None;
+        let still = act(&mut mind, 0.0, Stance::Aiming);
+        assert_eq!(still, ("aim".into(), None));
     }
 }

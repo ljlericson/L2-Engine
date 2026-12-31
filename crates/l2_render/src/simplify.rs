@@ -17,7 +17,21 @@ const FEWEST: usize = 200;
 const SHARE: f32 = 0.45;
 const VERSIONS: usize = 5;
 
+/// Versions of a mesh with fewer and fewer triangles, for when it is far away.
+///
+/// Making them takes much longer than uploading the mesh. This does not need the renderer,
+/// so another thread can do it while the game goes on.
+#[derive(Clone, Debug, Default)]
+pub struct MeshVersions(pub(crate) Vec<Simpler>);
+
+impl MeshVersions {
+    pub fn new(mesh: &MeshData) -> Self {
+        Self(simplify(mesh))
+    }
+}
+
 /// A simpler version of a mesh.
+#[derive(Clone, Debug)]
 pub(crate) struct Simpler {
     pub indices: Vec<u32>,
     /// About how far any part of it is from the original, at most, in the units of the mesh.
@@ -68,7 +82,7 @@ impl Planes {
 }
 
 /// Returns versions with fewer and fewer triangles.
-pub(crate) fn simplify(mesh: &MeshData) -> Vec<Simpler> {
+fn simplify(mesh: &MeshData) -> Vec<Simpler> {
     let count = mesh.indices.len() / 3;
     if count < FEWEST || mesh.vertices.iter().any(|v| !v.position.is_finite()) {
         return Vec::new();

@@ -1,6 +1,6 @@
 //! The simulated copy of a body: rigid parts, connected by joints with muscles.
 
-use std::array;
+use std::{array, collections::HashSet};
 
 use glam::{Quat, Vec3};
 use rapier3d::{parry::bounding_volume::BoundingVolume, prelude as rapier};
@@ -36,6 +36,7 @@ pub(super) struct Body {
 
 /// Something that moves so fast that it hurts whoever is in its way.
 pub(super) struct Threat {
+    collider: rapier::ColliderHandle,
     /// The space that it moves through in the next two steps.
     path: rapier::Aabb,
     /// The body that it is a part of.
@@ -43,9 +44,10 @@ pub(super) struct Threat {
 }
 
 impl Threat {
+    /// In m/s. Slower things are pushed aside.
+    const FAST: f32 = 0.8;
+
     pub fn find_all(dt: f32, simulation: &rapier::PhysicsWorld) -> Vec<Self> {
-        /// In m/s. Slower things are pushed aside.
-        const FAST: f32 = 0.8;
         /// In kg·m/s.
         const HARD: f32 = 5.0;
 
@@ -56,25 +58,47 @@ impl Threat {
             }
             let velocity = from_vector(body.linvel());
             let speed = velocity.length();
-            if speed < FAST || speed * body.mass() < HARD {
+            if speed < Self::FAST || speed * body.mass() < HARD {
                 continue;
             }
             // Two steps ahead, because the animations are one step ahead already.
             let ahead = vector(velocity * dt * 2.5);
-            for collider in body.colliders() {
-                let collider = &simulation.colliders[*collider];
+            for handle in body.colliders() {
+                let collider = &simulation.colliders[*handle];
                 if collider.is_sensor() {
                     continue;
                 }
                 let now = collider.compute_aabb();
                 let later = rapier::Aabb::new(now.mins + ahead, now.maxs + ahead);
                 threats.push(Self {
+                    collider: *handle,
                     path: now.merged(&later),
                     owner: owner(collider),
                 });
             }
         }
         threats
+    }
+
+    /// Whether it comes closer to a part of a body quickly, and not only because the part moves
+    /// towards it. A door that someone pushes open moves fast too, but away from them.
+    fn approaches(&self, part: &rapier::Collider, simulation: &rapier::PhysicsWorld) -> bool {
+        let collider = &simulation.colliders[self.collider];
+        let velocity = |collider: &rapier::Collider, point: rapier::Vector| {
+            let body = collider.parent().map(|body| &simulation.bodies[body]);
+            body.map_or(Vec3::ZERO, |body| {
+                from_vector(body.velocity_at_point(point))
+            })
+        };
+        let center = part.translation();
+        let shape = collider.shape();
+        let closest = shape.project_point(collider.position(), center, true).point;
+        let way = from_vector(center - closest).try_normalize();
+        // If it is inside already, there is no telling where it came from.
+        way.is_none_or(|way| {
+            let speed = velocity(collider, closest).dot(way);
+            speed.min(speed - velocity(part, center).dot(way)) > Self::FAST
+        })
     }
 }
 
@@ -438,10 +462,30 @@ impl Body {
             let pelvis = simulation.bodies[self.parts[PELVIS]].translation();
             let around = rapier::Aabb::from_half_extents(pelvis, rapier::Vector::splat(size));
             let touches = |part: &rapier::ColliderHandle| {
-                let part = simulation.colliders[*part].compute_aabb();
-                part.loosened(0.03).intersects(&threat.path)
+                let part = &simulation.colliders[*part];
+                let space = part.compute_aabb().loosened(0.03);
+                space.intersects(&threat.path) && threat.approaches(part, simulation)
             };
-            around.intersects(&threat.path) && self.colliders.iter().any(touches)
+            around.intersects(&threat.path)
+                && self.colliders.iter().any(touches)
+                && !self.is_touched_by(threat, simulation)
+        })
+    }
+
+    /// What touches a body already pushes it, but does not hit it anymore.
+    fn is_touched_by(&self, threat: &Threat, simulation: &rapier::PhysicsWorld) -> bool {
+        let parent = |collider: rapier::ColliderHandle| simulation.colliders[collider].parent();
+        let threat = parent(threat.collider);
+        self.colliders.iter().any(|part| {
+            let mut pairs = simulation.narrow_phase.contact_pairs_with(*part);
+            pairs.any(|pair| {
+                let other = match pair.collider1 == *part {
+                    true => pair.collider2,
+                    false => pair.collider1,
+                };
+                let touches = |(_, contact): (_, &rapier::Contact)| contact.dist < 0.01;
+                parent(other) == threat && pair.find_deepest_contact().is_some_and(touches)
+            })
         })
     }
 
@@ -555,6 +599,29 @@ pub(crate) fn lies_on_ground(collider: &rapier::Collider) -> bool {
 /// Decides which parts of a body can touch each other.
 pub(crate) struct Hooks<'a> {
     pub ties: &'a Ties,
+    /// The bodies that hang on [joints](crate::physics::Joint).
+    pub jointed: HashSet<rapier::RigidBodyHandle>,
+}
+
+impl Hooks<'_> {
+    /// Whether an arm or a leg that follows an animation touches a door or something like it.
+    /// Nothing can stop such a limb, so it would press the door against the frame until it
+    /// shoots away. The rest of the body still opens it.
+    fn is_limb_at_joint(
+        &self,
+        context: &rapier::PairFilterContext,
+        limb: rapier::ColliderHandle,
+        other: Option<rapier::RigidBodyHandle>,
+    ) -> bool {
+        let limb = &context.colliders[limb];
+        let is_animated = || {
+            let body = limb.parent().map(|body| &context.bodies[body]);
+            body.is_some_and(rapier::RigidBody::is_kinematic)
+        };
+        part(limb).is_some_and(|part| part >= UPPER_ARM)
+            && other.is_some_and(|other| self.jointed.contains(&other))
+            && is_animated()
+    }
 }
 
 impl rapier::PhysicsHooks for Hooks<'_> {
@@ -578,7 +645,16 @@ impl rapier::PhysicsHooks for Hooks<'_> {
             (None, Some(_)) => !(is_character(first) && lies_on_ground(second)),
             (None, None) => true,
         };
-        touch.then_some(rapier::SolverFlags::COMPUTE_RIGID_IMPULSES)
+        if !touch {
+            return None;
+        }
+        let passes = self.is_limb_at_joint(context, context.collider1, second.parent())
+            || self.is_limb_at_joint(context, context.collider2, first.parent());
+        // They touch without any effect then.
+        Some(match passes {
+            true => rapier::SolverFlags::empty(),
+            false => rapier::SolverFlags::COMPUTE_RIGID_IMPULSES,
+        })
     }
 
     /// Only runs for ropes.

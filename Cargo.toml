@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "sandbox"]
+members = ["crates/*", "sandbox", "tools/*"]
 default-members = ["sandbox"]
 
 [workspace.package]
@@ -15,6 +15,7 @@ l2_audio = { path = "crates/l2_audio" }
 l2_ecs = { path = "crates/l2_ecs" }
 l2_engine = { path = "crates/l2_engine" }
 l2_navigation = { path = "crates/l2_navigation" }
+l2_net = { path = "crates/l2_net" }
 l2_render = { path = "crates/l2_render" }
 l2_ui = { path = "crates/l2_ui" }
 
@@ -49,6 +50,7 @@ pollster = "1.0"
 rapier3d = "0.36"
 ron = "0.12"
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 symphonia = { version = "0.6", default-features = false, features = [
     "all-meta",
     "flac",
@@ -65,6 +67,7 @@ taffy = { version = "0.17", default-features = false, features = [
     "taffy_tree",
 ] }
 thiserror = "2.0"
+unicode-segmentation = "1.12"
 wgpu = "31.0"
 winit = { version = "0.30", features = ["serde"] }
 

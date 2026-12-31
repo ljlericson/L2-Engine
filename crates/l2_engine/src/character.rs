@@ -79,6 +79,47 @@ pub struct CharacterController {
 
     #[serde(skip)]
     state: State,
+    /// Whether [`jump`](Self::jump) was called since the last step.
+    #[serde(skip)]
+    wants_jump: bool,
+    #[serde(skip)]
+    pub(crate) control: Control,
+    /// How far it is drawn from where it really is, now and one step earlier.
+    #[serde(skip)]
+    offsets: [Vec3; 2],
+}
+
+/// Who decides where a character goes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum Control {
+    /// The game, once per step.
+    #[default]
+    Own,
+    /// Like `Own`. But first, it goes back to an earlier moment, and repeats what it has done
+    /// since then.
+    Corrected(Motion, Vec<Command>),
+    /// Someone else, who sends commands. Each is one step. Without any, only its entity can
+    /// be moved.
+    Remote(Vec<Command>),
+}
+
+/// What a character does in one step.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Command {
+    pub movement: Vec3,
+    pub jump: bool,
+    pub crouch: bool,
+}
+
+/// Everything that decides where a character is after the next step.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Motion {
+    pub feet: Vec3,
+    pub velocity: Vec3,
+    pub grounded: bool,
+    pub crouched: bool,
+    pub jump: f32,
+    pub airborne: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -118,6 +159,9 @@ impl Default for CharacterController {
             movement: Vec3::ZERO,
             crouch: false,
             state: State::default(),
+            wants_jump: false,
+            control: Control::Own,
+            offsets: [Vec3::ZERO; 2],
         }
     }
 }
@@ -129,6 +173,52 @@ impl CharacterController {
     /// Jumps in the next step, or a moment later if it is about to land.
     pub fn jump(&mut self) {
         self.state.jump = 0.12;
+        self.wants_jump = true;
+    }
+
+    /// What it was told to do in the next step.
+    pub(crate) fn command(&self) -> Command {
+        Command {
+            movement: self.movement,
+            jump: self.wants_jump,
+            crouch: self.crouch,
+        }
+    }
+
+    fn obey(&mut self, command: &Command) {
+        self.movement = command.movement;
+        self.crouch = command.crouch;
+        if command.jump {
+            self.jump();
+        }
+    }
+
+    pub(crate) fn motion(&self, feet: Vec3) -> Motion {
+        let state = &self.state;
+        Motion {
+            feet,
+            velocity: state.velocity,
+            grounded: state.grounded,
+            crouched: state.crouched,
+            jump: state.jump,
+            airborne: state.airborne,
+        }
+    }
+
+    pub(crate) fn resume(&mut self, motion: &Motion) {
+        let state = &mut self.state;
+        state.velocity = motion.velocity;
+        state.grounded = motion.grounded;
+        state.crouched = motion.crouched;
+        state.jump = motion.jump;
+        state.airborne = motion.airborne;
+    }
+
+    /// How far from its entity it should be drawn. In [multiplayer](crate::multiplayer), it can
+    /// turn out that a character is somewhere else, and this hides how it gets there. Add it to
+    /// the position of the camera. `alpha` is [`Time::alpha`](crate::Time::alpha).
+    pub fn offset(&self, alpha: f32) -> Vec3 {
+        self.offsets[1].lerp(self.offsets[0], alpha)
     }
 
     /// How it really moves, in m/s.
@@ -240,13 +330,13 @@ impl Characters {
             &'a mut CharacterController,
             &'a mut Transform,
             Option<&'a Ragdoll>,
-            Option<&'a PreviousTransform>,
+            Option<&'a mut PreviousTransform>,
         );
         let mut query = world.query_filtered::<Walking, Without<Parent>>();
         let mut characters: Vec<_> = query.iter().collect();
         // So that the same game gives the same result on every run.
         characters.sort_by_key(|(entity, ..)| *entity);
-        for (entity, controller, transform, ragdoll, previous) in characters {
+        for (entity, controller, transform, ragdoll, mut previous) in characters {
             if !controller.is_sensible() {
                 continue;
             }
@@ -275,8 +365,11 @@ impl Characters {
                 // The simulation has not seen its surroundings yet.
                 continue;
             }
+            let offset = controller.offsets[0];
+            controller.offsets = [offset * (-9.0 * dt).exp(), offset];
             if ragdoll.is_some_and(Ragdoll::in_control) {
                 controller.state = State::default();
+                controller.offsets = [Vec3::ZERO; 2];
                 known.ground = None;
                 known.place = transform.translation;
                 continue;
@@ -295,9 +388,33 @@ impl Characters {
                 simulation,
                 entities,
                 bumps: &mut bumps,
+                pushes: true,
                 dt,
             };
-            walk.advance(gravity);
+            match std::mem::take(&mut walk.controller.control) {
+                Control::Own => walk.advance(gravity),
+                Control::Corrected(motion, commands) => {
+                    let moved = walk.repeat(&motion, &commands, gravity);
+                    // Those who are far away jump there.
+                    if moved.length() < 2.0 {
+                        let [now, before] = &mut walk.controller.offsets;
+                        *now -= moved;
+                        *before -= moved;
+                    }
+                    if let Some(previous) = &mut previous {
+                        previous.0.translation += moved;
+                    }
+                    walk.advance(gravity);
+                }
+                Control::Remote(commands) => {
+                    for command in &commands {
+                        walk.controller.obey(command);
+                        walk.advance(gravity);
+                    }
+                    walk.controller.control = Control::Remote(Vec::new());
+                }
+            }
+            walk.controller.wants_jump = false;
             transform.translation = walk.feet;
             known.place = transform.translation;
             if let Some(capsule) = &mut known.capsule {
@@ -403,10 +520,35 @@ struct Walk<'a> {
     simulation: &'a mut rapier::PhysicsWorld,
     entities: &'a HashMap<rapier::ColliderHandle, Entity>,
     bumps: &'a mut Vec<Bump>,
+    /// Whether it moves what is in the way.
+    pushes: bool,
     dt: f32,
 }
 
 impl Walk<'_> {
+    /// Goes back to an earlier moment, and does something else since then. Returns how far that
+    /// is from where it was.
+    fn repeat(&mut self, motion: &Motion, commands: &[Command], gravity: f32) -> Vec3 {
+        let before = self.feet;
+        let now = self.controller.command();
+        let seen = self.controller.state;
+        self.feet = motion.feet;
+        self.controller.resume(motion);
+        self.pushes = false;
+        for command in commands {
+            self.controller.obey(command);
+            self.advance(gravity);
+        }
+        self.pushes = true;
+        // What only matters for the view goes on as it was.
+        let state = &mut self.controller.state;
+        state.height = seen.height;
+        state.lag = seen.lag;
+        state.previous_eyes = seen.previous_eyes;
+        self.controller.obey(&now);
+        self.feet - before
+    }
+
     fn advance(&mut self, gravity: f32) {
         let dt = self.dt;
         let eyes = self.controller.eyes();
@@ -458,7 +600,9 @@ impl Walk<'_> {
         let before = self.feet;
         let walks = was_grounded && !rises;
         let (mut moved, hits) = self.slide(&shape, velocity * dt, walks);
-        self.push(&hits, velocity);
+        if self.pushes {
+            self.push(&hits, velocity);
+        }
         if walks && let Some(climbed) = self.climb(&shape, flat(velocity) * dt, moved) {
             moved = climbed;
         }

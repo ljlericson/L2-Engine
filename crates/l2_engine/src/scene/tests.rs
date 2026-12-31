@@ -83,7 +83,9 @@ impl Test {
             renderer: &mut self.renderer,
         };
         let path = self.directory.path().join(name);
-        self.scenes.save(id, &path, &self.world, resources).unwrap();
+        self.scenes
+            .save(id, &path, None, &self.world, resources)
+            .unwrap();
         fs::read_to_string(path).unwrap()
     }
 
@@ -427,6 +429,139 @@ fn saved_scenes_can_be_loaded_again() {
 
     // Saving what was just loaded gives the same file.
     assert_eq!(test.save(id, "saves/two.ron"), text);
+}
+
+/// Something that the game makes a shape for.
+#[derive(Clone, Debug, PartialEq)]
+struct Shard(f32);
+impl Component for Shard {}
+
+impl SceneComponent for Shard {
+    type Data = f32;
+    const MAKES: &'static [&'static str] = &["mesh", "collider"];
+
+    fn load(size: f32, _: &mut LoadContext) -> Result<Self, crate::BoxError> {
+        Ok(Self(size))
+    }
+
+    fn save(&self, _: &SaveContext) -> Option<f32> {
+        Some(self.0)
+    }
+}
+
+#[test]
+fn saved_games_contain_what_the_game_has_added() {
+    let mut test = Test::new("save_game");
+    test.scenes.register::<Shard>("shard");
+    let id = test.load(LEVEL).unwrap();
+    assert_eq!(test.scenes.state::<Health>(id).unwrap(), None);
+
+    let mesh = test.get::<MeshRenderer>("box");
+    let shard = (
+        Name("shard".into()),
+        Transform::default(),
+        mesh,
+        Shard(0.25),
+    );
+    let shard = test.world.spawn(shard);
+    test.scenes.add(shard, id, &mut test.world);
+    let place = Transform::from_translation(Vec3::Y);
+    let mark = test.world.spawn((
+        Name("mark".into()),
+        place,
+        Parent(test.find("box").unwrap()),
+    ));
+    test.scenes.add(mark, id, &mut test.world);
+
+    let state = format::to_text(&Health(7)).unwrap();
+    let path = test.directory.path().join("saves/one.ron");
+    let resources = Resources {
+        library: &mut test.library,
+        renderer: &mut test.renderer,
+    };
+    let saved = test
+        .scenes
+        .save(id, &path, Some(state), &test.world, resources);
+    saved.unwrap();
+    test.scenes.unload(id, &mut test.world);
+    assert!(!test.world.contains(shard) && !test.world.contains(mark));
+
+    let id = test.load_file("saves/one.ron").unwrap();
+    assert_eq!(test.scenes.state(id).unwrap(), Some(Health(7)));
+    assert!(test.scenes.state::<String>(id).is_err());
+    assert_eq!(test.get::<Shard>("shard"), Shard(0.25));
+    let shard = test.find("shard").unwrap();
+    assert!(test.world.get::<MeshRenderer>(shard).is_none());
+    assert_eq!(test.get::<Parent>("mark").0, test.find("box").unwrap());
+    assert_eq!(test.get::<Transform>("mark"), place);
+
+    // Saving without a state keeps the old one.
+    let text = test.save(id, "saves/two.ron");
+    assert!(text.contains("state: 7,"), "{text}");
+}
+
+#[test]
+fn saved_games_find_the_assets_from_anywhere() {
+    let mut test = Test::new("save_assets");
+    fs::create_dir(test.directory.path().join("assets")).unwrap();
+    test.library.assets = test.directory.path().join("assets");
+    test.directory.write("assets/shape.gltf", MODEL);
+    test.directory.write("assets/shape.bin", tetrahedron(1.0));
+    let level = r#"(entities: [(name: "bell", model: "shape.gltf")])"#;
+    test.directory.write("assets/main.ron", level);
+    let id = test.load_file("assets/main.ron").unwrap();
+    let text = test.save(id, "assets/copy.ron");
+    assert!(text.contains("model: \"shape.gltf\""), "{text}");
+    let text = test.save(id, "saves/one.ron");
+    assert!(text.contains("model: \"assets:shape.gltf\""), "{text}");
+    let id = test.load_file("saves/one.ron").unwrap();
+    assert_eq!(test.save(id, "saves/two.ron"), text);
+}
+
+#[test]
+fn preloaded_files_do_not_have_to_be_read_again() {
+    let mut test = Test::new("preload");
+    let (shape, bytes) = ("shape.gltf", "shape.bin");
+    test.directory.write(shape, MODEL);
+    test.directory.write(bytes, tetrahedron(1.0));
+    test.directory.write("hum.wav", wav(4000));
+    test.directory.write("broken.wav", "noise");
+    let level = r#"(entities: [(
+        name: "bell",
+        model: "shape.gltf",
+        collider: (shape: ConvexHull("shape.gltf")),
+        sound_source: (sound: "hum.wav"),
+    ), (name: "broken.wav"), (name: "missing.wav")])"#;
+    let level = test.directory.write("main.ron", level);
+    let preload = test.library.preload(&[level]);
+    let start = std::time::Instant::now();
+    while !preload.is_finished() {
+        assert!(start.elapsed().as_secs() < 60, "it never finishes");
+        let before = preload.progress();
+        let time = std::time::Duration::from_micros(1);
+        test.library.receive(time, &mut test.renderer);
+        assert!(preload.progress() >= before);
+    }
+    assert_eq!(preload.progress(), 1.0);
+
+    // Whoever loads the scene does not notice that they are gone.
+    for file in [shape, bytes, "hum.wav"] {
+        fs::remove_file(test.directory.path().join(file)).unwrap();
+    }
+    test.load_file("main.ron").unwrap();
+    assert_eq!(test.get::<ModelRenderer>("bell").0.parts().len(), 1);
+    let bell = test.get::<Collider>("bell").shape;
+    assert!(matches!(bell, Shape::ConvexHull(_)));
+
+    // Nothing is left to do for files that are known.
+    drop(preload);
+    let level = test.directory.path().join("main.ron");
+    test.directory.write("broken.wav", wav(1));
+    let preload = test.library.preload(&[level]);
+    assert!(!preload.is_finished());
+    drop(preload);
+    test.library
+        .receive(std::time::Duration::ZERO, &mut test.renderer);
 }
 
 #[test]

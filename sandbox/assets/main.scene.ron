@@ -238,6 +238,10 @@
         "person": (
             model: "character.glb",
             animation: (clip: "idle"),
+            // When a foot touches the ground, in seconds. The game plays a sound then.
+            animation_events: {"walk": [(0, "step"), (0.5, "step")], "run": [(0, "step"), (0.33, "step")]},
+            // The feet stand on steps and slopes rather than in or above them.
+            foot_placement: (),
             ragdoll: (),
             // Walks around things rather than through them.
             character: (),
@@ -250,6 +254,7 @@
         "bystander": (
             model: "character.glb",
             animation: (clip: "idle"),
+            foot_placement: (),
             ragdoll: (),
             impact_sound: (sound: "sounds/hit_ball.wav", volume: 0.6, speed: 0.4),
         ),
@@ -257,10 +262,42 @@
         "enemy": (
             model: "enemy.glb",
             animation: (clip: "idle"),
+            animation_events: {
+                "walk": [(0, "step"), (0.5, "step")],
+                "run": [(0, "step"), (0.33, "step")],
+                "aim_walk": [(0, "step"), (0.4, "step")],
+                "aim_strafe": [(0, "step"), (0.3, "step")],
+            },
+            foot_placement: (),
             ragdoll: (),
             character: (),
             navigator: (),
             enemy: (),
+            impact_sound: (sound: "sounds/hit_ball.wav", volume: 0.6, speed: 0.4),
+            children: [
+                (
+                    name: "pistol",
+                    model: "pistol.glb",
+                    bone: "hand_r",
+                    transform: (translation: (-0.0386, -0.046, 0.075), rotation: (-50, 90, 90)),
+                    surface: Metal,
+                    impact_sound: (sound: "sounds/hit_metal.wav", volume: 0.4),
+                ),
+            ],
+        ),
+        // How others see a player. It always does what the player wants, until they die.
+        "player": (
+            model: "player.glb",
+            animation: (clip: "aim"),
+            foot_placement: (),
+            ragdoll: (steady: true),
+            character: (),
+            animation_events: {
+                "walk": [(0, "step"), (0.5, "step")],
+                "run": [(0, "step"), (0.33, "step")],
+                "aim_walk": [(0, "step"), (0.4, "step")],
+                "aim_strafe": [(0, "step"), (0.3, "step")],
+            },
             impact_sound: (sound: "sounds/hit_ball.wav", volume: 0.6, speed: 0.4),
             children: [
                 (
@@ -388,6 +425,13 @@
         (name: "bystander 3", prefab: "bystander", transform: (translation: (1.9, 0, 5.2), rotation: (0, 5, 0)), animation: (clip: "idle", time: 2.6)),
         // Has a wall to lean on.
         (name: "bystander 4", prefab: "bystander", transform: (translation: (-4.35, 0, 4.4), rotation: (0, 135, 0)), animation: (clip: "idle", time: 3.4)),
+
+        // Low slabs in the way of the one who walks, and people who stand on a step and on the
+        // ramp, to see what their feet do.
+        (prefab: "concrete", transform: (translation: (-1.1, 0.05, 8.2), rotation: (0, 10, 0), scale: (0.7, 0.1, 0.7))),
+        (prefab: "concrete", transform: (translation: (-2.2, 0.08, 6.7), rotation: (0, -15, 0), scale: (0.6, 0.16, 0.6))),
+        (name: "bystander 5", prefab: "bystander", transform: (translation: (-5.8, 0, 9.05), rotation: (0, 90, 0)), animation: (clip: "idle", time: 0.7)),
+        (name: "bystander 6", prefab: "bystander", transform: (translation: (-8.55, 0.603, 5.7), rotation: (0, 0, 0)), animation: (clip: "idle", time: 2)),
 
         (prefab: "table", transform: (translation: (4.2, 0, 5.8), rotation: (0, 20, 0))),
         (prefab: "crate", transform: (translation: (4.2, 0.95, 5.8), scale: 0.3)),

@@ -9,7 +9,7 @@ use l2_engine::{
     render::{Clouds, Quality},
 };
 
-use crate::{Level, Sandbox, bullets, enemies::thoughts, systems};
+use crate::{Level, Sandbox, bullets, enemies::thoughts, online::Thrown, systems};
 
 pub struct Settings {
     pub panel_open: bool,
@@ -166,46 +166,63 @@ impl Sandbox {
                 ui.checkbox(&mut lamps.shadows, "Shadows");
             });
         });
+        // The host decides about these.
+        let decides = !engine.multiplayer.is_guest();
         section(ui, "Physics", |ui| {
-            ui.add(Slider::new(&mut self.settings.gravity, -20.0..=5.0).text("Gravity (m/s²)"));
+            let gravity = Slider::new(&mut self.settings.gravity, -20.0..=5.0);
+            ui.add_enabled(decides, gravity.text("Gravity (m/s²)"));
             ui.horizontal(|ui| {
                 if ui.button("Throw crate").clicked() {
-                    self.throw_crate(engine);
+                    self.wish_throw(engine, Thrown::Crate);
                 }
                 if ui.button("Throw glowing ball").clicked() {
-                    self.throw_ball(engine);
+                    let ball = self.thrown();
+                    self.wish_throw(engine, ball);
                 }
             });
         });
         section(ui, "Enemies", |ui| {
-            ui.checkbox(&mut self.settings.enemies, "Attack you");
-            ui.checkbox(&mut self.settings.show_thoughts, "Show what they think");
+            ui.add_enabled_ui(decides, |ui| {
+                ui.checkbox(&mut self.settings.enemies, "Attack you");
+                ui.checkbox(&mut self.settings.show_thoughts, "Show what they think");
+            });
         });
         section(ui, "People", |ui| {
-            let people = &mut self.settings.people;
-            // At 0, they cannot even stand.
-            ui.add(Slider::new(&mut people.strength, 0.0..=2.0).text("Strength"));
-            ui.checkbox(&mut people.unconscious, "Unconscious");
-            if ui.button("Heal everyone").clicked() {
-                people.unconscious = false;
-                bullets::heal(&mut engine.world, people.strength);
-            }
+            ui.add_enabled_ui(decides, |ui| {
+                let people = &mut self.settings.people;
+                // At 0, they cannot even stand.
+                ui.add(Slider::new(&mut people.strength, 0.0..=2.0).text("Strength"));
+                ui.checkbox(&mut people.unconscious, "Unconscious");
+                if ui.button("Heal everyone").clicked() {
+                    people.unconscious = false;
+                    bullets::heal(&mut engine.world, people.strength);
+                }
+            });
         });
         show_exhibit_clips(engine, ui);
         section(ui, "Scene", |ui| {
             // Changes to this file show up right away.
-            ui.label(self.level.name());
+            ui.label(self.name_of(self.level));
             ui.horizontal(|ui| {
                 if ui.button("Save (F5)").clicked() {
-                    self.save(engine);
+                    self.save(engine, Level::QUICK);
                 }
                 if ui.button("Load (F9)").clicked() {
-                    self.open(engine, Level::Saved);
+                    self.open(engine, Level::QUICK);
                 }
                 if ui.button("Start over").clicked() {
                     self.open(engine, Level::Main);
                 }
             });
+        });
+        section(ui, "Crash reports", |ui| {
+            let crash = ui.button("Crash on purpose");
+            if crash
+                .on_hover_text("Ends the game to try what happens")
+                .clicked()
+            {
+                panic!("someone wanted to see a crash");
+            }
         });
         ui.separator();
         ui.horizontal(|ui| {

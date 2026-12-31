@@ -39,6 +39,7 @@
 #[cfg(test)]
 mod hanging_tests;
 mod joint;
+mod past;
 mod rope;
 mod shape;
 #[cfg(test)]
@@ -62,6 +63,7 @@ pub(crate) use rope::{Tie, Ties, bones as rope_bones, is_rope, tube as rope_tube
 pub use shape::{Geometry, Shape};
 
 use joint::Joints;
+use past::Past;
 use rope::Ropes;
 
 use crate::{
@@ -254,6 +256,8 @@ pub struct Physics {
     impulses: Vec<Impulse>,
     collisions: Vec<Collision>,
     steps: u64,
+    /// Where people were.
+    past: Past,
 }
 
 type Bodies = BTreeMap<Entity, Body>;
@@ -335,6 +339,7 @@ impl Physics {
             impulses: Vec::new(),
             collisions: Vec::new(),
             steps: 0,
+            past: Past::default(),
         }
     }
 
@@ -630,6 +635,7 @@ impl Physics {
         self.ragdolls.act(world, &mut self.simulation, dt);
         let hooks = Hooks {
             ties: self.ropes.ties(),
+            jointed: self.joints.bodies(&self.simulation),
         };
         self.simulation.step_with_events(&hooks, &events);
 
@@ -638,6 +644,26 @@ impl Physics {
         self.joints.write(world, &mut self.simulation, dt);
         self.ropes.write(&mut self.simulation, dt);
         self.ragdolls.write(world, &self.simulation);
+        self.past.store(&self.ragdolls, &self.simulation, dt);
+    }
+
+    /// Forgets everything that was moving, and starts again with what is in the world, without
+    /// any time passing.
+    pub(crate) fn restart(&mut self, world: &mut World) {
+        *self = Self {
+            gravity: self.gravity,
+            past: mem::take(&mut self.past).emptied(),
+            ..Self::new()
+        };
+        self.ragdolls
+            .read(world, &mut self.simulation, &mut self.entities);
+        self.read_components(world);
+        self.finish_bodies();
+        let simulation = &mut self.simulation;
+        self.joints
+            .read(world, &self.bodies, simulation, self.ground);
+        self.ropes
+            .read(world, &self.bodies, simulation, self.ground, self.gravity);
     }
 
     /// Brings the simulation up to date with changes made by the game.

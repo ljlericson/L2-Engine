@@ -3,9 +3,9 @@ use std::sync::Arc;
 use glam::{Affine3A, Mat4, Vec3};
 use l2_animation::Rig;
 use l2_assets::ModelData;
-use l2_render::{MaterialHandle, MeshHandle, Renderer, TextureHandle};
+use l2_render::{MaterialHandle, MeshHandle, MeshVersions, Renderer, TextureHandle};
 
-use crate::shared::Shared;
+use crate::{loading::ModelFile, shared::Shared};
 
 /// A model that has been uploaded to the GPU. Clones refer to the same model.
 #[derive(Clone, Debug)]
@@ -42,7 +42,13 @@ pub(crate) struct Uploaded {
 impl Model {
     pub fn upload(data: &ModelData, renderer: &mut Renderer) -> Self {
         let mut uploaded = Uploaded::default();
-        uploaded.upload(data, renderer);
+        uploaded.upload(data, &simplify(data), renderer);
+        Self(Shared::new(uploaded))
+    }
+
+    pub(crate) fn upload_file(file: &ModelFile, renderer: &mut Renderer) -> Self {
+        let mut uploaded = Uploaded::default();
+        uploaded.upload(&file.data, &file.versions, renderer);
         Self(Shared::new(uploaded))
     }
 
@@ -86,8 +92,16 @@ impl Model {
     /// Changes the look of everything that uses this model or a clone of it. This
     /// reuses the memory of the old one.
     pub fn replace(&self, data: &ModelData, renderer: &mut Renderer) {
+        self.replace_with(data, &simplify(data), renderer);
+    }
+
+    pub(crate) fn replace_file(&self, file: &ModelFile, renderer: &mut Renderer) {
+        self.replace_with(&file.data, &file.versions, renderer);
+    }
+
+    fn replace_with(&self, data: &ModelData, versions: &[MeshVersions], renderer: &mut Renderer) {
         let mut uploaded = Uploaded::clone(&self.0.get());
-        uploaded.upload(data, renderer);
+        uploaded.upload(data, versions, renderer);
         self.0.set(Arc::new(uploaded));
     }
 
@@ -96,12 +110,17 @@ impl Model {
     }
 }
 
+fn simplify(data: &ModelData) -> Vec<MeshVersions> {
+    data.meshes.iter().map(MeshVersions::new).collect()
+}
+
 impl Uploaded {
-    fn upload(&mut self, data: &ModelData, renderer: &mut Renderer) {
-        for (i, mesh) in data.meshes.iter().enumerate() {
+    /// Needs the simpler versions of each mesh.
+    fn upload(&mut self, data: &ModelData, versions: &[MeshVersions], renderer: &mut Renderer) {
+        for (i, (mesh, versions)) in data.meshes.iter().zip(versions).enumerate() {
             match self.meshes.get(i) {
-                Some(handle) => renderer.replace_mesh(*handle, mesh),
-                None => self.meshes.push(renderer.add_mesh(mesh)),
+                Some(handle) => renderer.replace_mesh_versions(*handle, mesh, versions),
+                None => self.meshes.push(renderer.add_mesh_versions(mesh, versions)),
             }
         }
         for (i, texture) in data.textures.iter().enumerate() {

@@ -2,8 +2,11 @@
 //! [`settings`] that last, [`physics`], [parents and
 //! children](hierarchy), [characters that walk](character), are [animated](animation) and
 //! can [fall](ragdoll), their [way through the world](navigation) and their [senses],
-//! how the surroundings change [what the player hears](Acoustics), [smoke, sparks and liquids](effects), [scene files](scene), a
-//! [`profiler`], the [`Game`] trait, and the components the engine itself understands.
+//! how the surroundings change [what the player hears](Acoustics), [smoke, sparks and
+//! liquids](effects), [scene files](scene) with an [`editor`] and saved games, [where a
+//! game's files are](files), [loading in the background](Engine::preload), [playing with
+//! others](multiplayer), [reports about crashes](crash), a [`profiler`], the [`Game`] trait,
+//! and the components the engine itself understands.
 
 mod acoustics;
 pub mod animation;
@@ -12,13 +15,18 @@ mod binding;
 pub mod character;
 mod components;
 pub mod controls;
+pub mod crash;
+pub mod editor;
 pub mod effects;
+pub mod files;
 mod gamepad;
 mod gui;
 pub mod hierarchy;
 mod input;
 mod library;
+mod loading;
 mod model;
+pub mod multiplayer;
 pub mod navigation;
 pub mod physics;
 pub mod profiler;
@@ -41,7 +49,9 @@ pub use app::{BoxError, Engine, EngineError, Game, WindowConfig, run};
 pub use binding::{
     Binding, Direction, GamepadButton, GamepadStyle, InputDevice, Stick, UnknownBinding,
 };
-pub use components::{Light, MeshRenderer, ModelRenderer, PreviousTransform, Transform, ViewModel};
+pub use components::{
+    Hidden, Light, MeshRenderer, ModelRenderer, PreviousTransform, Transform, ViewModel,
+};
 pub use egui;
 pub use gamepad::Gamepads;
 pub use glam as math;
@@ -51,6 +61,7 @@ pub use l2_audio as audio;
 pub use l2_ecs as ecs;
 pub use l2_render as render;
 pub use l2_ui as ui;
+pub use loading::Preload;
 pub use model::{Model, ModelPart};
 pub use resolution::AutoResolution;
 pub use sound::SoundSource;

@@ -1,20 +1,30 @@
 //! Keeps track of which file everything was loaded from.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
-use l2_assets::{LoadError, LoadErrorKind, ModelData, load_model, load_texture};
+use l2_assets::{LoadError, LoadErrorKind, ModelData, load_texture};
 use l2_audio::Sound;
 use l2_render::{ColorSpace, MeshHandle, Renderer, Sampling, TextureData, TextureHandle};
 
-use crate::{Model, physics::Geometry, scene::MeshShape, watcher::FileWatcher};
+use crate::{
+    Model,
+    loading::{self, Loaded, Loading, ModelFile, Preload},
+    physics::Geometry,
+    scene::MeshShape,
+    watcher::FileWatcher,
+};
 
 /// Everything that was loaded so far. Loading something again returns the same.
 #[derive(Default)]
 pub(crate) struct Library {
     pub watcher: FileWatcher,
+    /// The directory with the game's files. Must be absolute.
+    pub assets: PathBuf,
+    loading: Loading,
     textures: HashMap<(PathBuf, ColorSpace, Sampling), TextureHandle>,
     models: HashMap<PathBuf, FromModel<Model>>,
     /// Separate from `models`, because few of them are needed.
@@ -57,6 +67,51 @@ pub(crate) fn read_file<T, E: ToString>(
 }
 
 impl Library {
+    /// Starts to load files on other threads, which speeds up everything below.
+    pub fn preload(&mut self, paths: &[PathBuf]) -> Preload {
+        let mut files = BTreeSet::new();
+        for path in paths {
+            loading::find_files(path, &self.assets, &mut files);
+        }
+        let known = |path: &Path| {
+            self.models.contains_key(path)
+                || self.sounds.contains_key(path)
+                || self.loading.has_image(path)
+                || self.textures.keys().any(|(known, ..)| known == path)
+        };
+        files.retain(|path| !known(path));
+        for file in &files {
+            self.watcher.watch(file);
+        }
+        self.loading.start(files)
+    }
+
+    /// Takes over what was loaded by [`preload`](Self::preload), but not for much longer
+    /// than `time`.
+    pub fn receive(&mut self, time: Duration, renderer: &mut Renderer) {
+        let mut loading = std::mem::take(&mut self.loading);
+        loading.receive(time, |loading, path, loaded| match loaded {
+            Loaded::Model(model, geometry) => {
+                for file in &model.files {
+                    self.watcher.watch(file);
+                }
+                // If it is too large, the real loading explains it.
+                if !self.models.contains_key(&path) && check_sizes(&model, &path, renderer).is_ok()
+                {
+                    loading.add_geometry(path.clone(), geometry, model.files.clone());
+                    let value = Model::upload_file(&model, renderer);
+                    let files = model.files;
+                    self.models.insert(path, FromModel { value, files });
+                }
+            }
+            Loaded::Image(image) => loading.add_image(path, image),
+            Loaded::Sound(sound) => {
+                self.sounds.entry(path).or_insert(sound);
+            }
+        });
+        self.loading = loading;
+    }
+
     pub fn texture(
         &mut self,
         path: &Path,
@@ -69,7 +124,15 @@ impl Library {
             return Ok(*texture);
         }
         self.watcher.watch(&key.0);
-        let data = read_texture(path, color_space, sampling, renderer)?;
+        let data = match self.loading.take_image(&key.0) {
+            Some(mut image) => {
+                image.color_space = color_space;
+                image.sampling = sampling;
+                check_size(&image, path, renderer)?;
+                image
+            }
+            None => read_texture(path, color_space, sampling, renderer)?,
+        };
         let texture = renderer.add_texture(&data);
         self.textures.insert(key, texture);
         Ok(texture)
@@ -80,8 +143,9 @@ impl Library {
         if let Some(model) = self.models.get(&key) {
             return Ok(model.value.clone());
         }
-        let (data, files) = self.read_model(path, renderer)?;
-        let value = Model::upload(&data, renderer);
+        let model = self.read_model(path, renderer)?;
+        let value = Model::upload_file(&model, renderer);
+        let files = model.files;
         let model = FromModel { value, files };
         Ok(self.models.entry(key).or_insert(model).value.clone())
     }
@@ -91,8 +155,13 @@ impl Library {
         if let Some(geometry) = self.geometries.get(&key) {
             return Ok(geometry.value.clone());
         }
-        let (data, files) = self.read_model(path, renderer)?;
-        let value = Geometry::from_model(&data);
+        let (value, files) = match self.loading.take_geometry(&key) {
+            Some(ready) => ready,
+            None => {
+                let model = self.read_model(path, renderer)?;
+                (Geometry::from_model(&model.data), model.files)
+            }
+        };
         let geometry = FromModel { value, files };
         Ok(self.geometries.entry(key).or_insert(geometry).value.clone())
     }
@@ -148,6 +217,7 @@ impl Library {
     /// Loads a file again and replaces everything that came from it. If that fails,
     /// the old version stays. Returns whether there was anything to replace.
     pub fn reload(&mut self, file: &Path, renderer: &mut Renderer) -> Result<bool, LoadError> {
+        self.loading.forget(file);
         let mut found = false;
         for ((path, color_space, sampling), texture) in &self.textures {
             if path == file {
@@ -166,11 +236,12 @@ impl Library {
         paths.sort();
         paths.dedup();
         for path in paths {
-            let (data, files) = self.read_model(&path, renderer)?;
+            let file = self.read_model(&path, renderer)?;
             if let Some(model) = self.models.get_mut(&path) {
-                model.value.replace(&data, renderer);
-                model.files.clone_from(&files);
+                model.value.replace_file(&file, renderer);
+                model.files.clone_from(&file.files);
             }
+            let ModelFile { data, files, .. } = file;
             if let Some(geometry) = self.geometries.get_mut(&path) {
                 geometry.value.replace(&Geometry::from_model(&data));
                 geometry.files = files;
@@ -185,22 +256,22 @@ impl Library {
         Ok(found)
     }
 
-    fn read_model(
-        &self,
-        path: &Path,
-        renderer: &Renderer,
-    ) -> Result<(ModelData, Vec<PathBuf>), LoadError> {
+    fn read_model(&self, path: &Path, renderer: &Renderer) -> Result<ModelFile, LoadError> {
         self.watcher.watch(&absolute(path));
-        let data = load_model(path)?;
-        for texture in &data.textures {
-            check_size(texture, path, renderer)?;
-        }
-        let files: Vec<_> = data.files.iter().map(|file| absolute(file)).collect();
-        for file in &files {
+        let model = ModelFile::read(path)?;
+        check_sizes(&model, path, renderer)?;
+        for file in &model.files {
             self.watcher.watch(file);
         }
-        Ok((data, files))
+        Ok(model)
     }
+}
+
+fn check_sizes(model: &ModelFile, path: &Path, renderer: &Renderer) -> Result<(), LoadError> {
+    let ModelData { textures, .. } = &model.data;
+    textures
+        .iter()
+        .try_for_each(|texture| check_size(texture, path, renderer))
 }
 
 fn read_texture(

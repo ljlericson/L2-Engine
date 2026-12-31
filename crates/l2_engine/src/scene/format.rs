@@ -24,6 +24,13 @@ pub struct SceneFile<'a> {
     pub prefabs: Named<Fields<'a>>,
     #[serde(borrow)]
     pub entities: Vec<Fields<'a>>,
+    /// Belongs to the game.
+    #[serde(borrow, deserialize_with = "part")]
+    pub state: Option<&'a str>,
+}
+
+fn part<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<&'de str>, D::Error> {
+    Ok(Some(<&RawValue>::deserialize(deserializer)?.get_ron()))
 }
 
 impl Default for SceneFile<'_> {
@@ -32,6 +39,7 @@ impl Default for SceneFile<'_> {
             materials: Named(Vec::new()),
             prefabs: Named(Vec::new()),
             entities: Vec::new(),
+            state: None,
         }
     }
 }
@@ -206,6 +214,7 @@ pub struct SceneText {
     pub materials: Vec<(String, String)>,
     pub prefabs: Vec<(String, EntityText)>,
     pub entities: Vec<EntityText>,
+    pub state: Option<String>,
 }
 
 #[derive(Default)]
@@ -234,7 +243,16 @@ impl fmt::Display for SceneText {
             entity.write(f, 2)?;
         }
         writeln!(f, "    ],")?;
+        if let Some(state) = &self.state {
+            writeln!(f, "    state: {state},")?;
+        }
         writeln!(f, ")")
+    }
+}
+
+impl fmt::Display for EntityText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.write(f, 0)
     }
 }
 

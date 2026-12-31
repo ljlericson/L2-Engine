@@ -185,3 +185,24 @@ fn a_border_hides_the_edge_of_the_background() {
     });
     assert_eq!(bounds(&pixels), [10, 10, 89, 89]);
 }
+
+#[test]
+fn text_in_a_field_does_not_leave_it() {
+    let mut harness = Harness::new();
+    let mut draw = |text: &str| {
+        let mut text = text.to_owned();
+        harness.draw(1.0, |ui| {
+            let row = Style {
+                width: Length::Fraction(1.0),
+                padding: Edges::all(20.0),
+                ..Default::default()
+            };
+            ui.container(row, |ui| ui.text_field("field", &mut text));
+        })
+    };
+    let (empty, short, long) = (draw(""), draw("H"), draw(&"H".repeat(50)));
+    assert_eq!(bounds(&long), bounds(&empty));
+    let bright = |pixels: &[u8]| pixels.iter().filter(|&&pixel| pixel > 200).count();
+    assert_eq!(bright(&empty), 0);
+    assert!(bright(&short) > 0 && bright(&long) > 4 * bright(&short));
+}

@@ -41,6 +41,7 @@
 
 mod anatomy;
 mod body;
+mod feet;
 mod figure;
 mod mind;
 mod rise;
@@ -63,6 +64,8 @@ pub use anatomy::BodyPart;
 use anatomy::{Anatomy, CHEST, PARTS, PELVIS};
 use body::{Body, Motion, Threat};
 pub(crate) use body::{Hooks, is_body_part, lies_on_ground};
+pub(crate) use feet::Feet;
+pub use feet::FootPlacement;
 use figure::{Figure, flat, heading, rotation_vector, smooth};
 use mind::{Decision, Mind, Phase, Situation};
 use rise::Rise;
@@ -85,17 +88,39 @@ pub struct Ragdoll {
     /// The names of the model's bones for some parts of the body. The others are guessed.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub bones: BTreeMap<BodyPart, String>,
+    /// Never loses the balance, whatever happens: the body only follows the animation. It is
+    /// still solid, and can be hit. This suits characters that are controlled by a player.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub steady: bool,
     #[serde(skip)]
     state: RagdollState,
     /// Seconds.
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "is_conscious")]
     unconscious: f32,
+    /// How the body lies there, so that it still does after loading a saved game.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    posture: Option<Posture>,
+    /// What the body does on another computer, which this one only shows.
+    #[serde(skip)]
+    puppet: Option<RagdollState>,
+}
+
+fn is_conscious(unconscious: &f32) -> bool {
+    *unconscious <= 0.0
+}
+
+/// A body that the physics are in control of. In the world.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct Posture {
+    state: RagdollState,
+    root: Vec3,
+    turns: [Quat; PARTS],
 }
 
 impl Component for Ragdoll {}
 
 /// What the body of a [`Ragdoll`] does.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RagdollState {
     /// It follows the animation.
     #[default]
@@ -116,8 +141,11 @@ impl Default for Ragdoll {
             strength: 1.0,
             mass: 75.0,
             bones: BTreeMap::new(),
+            steady: false,
             state: RagdollState::Animated,
             unconscious: 0.0,
+            posture: None,
+            puppet: None,
         }
     }
 }
@@ -144,6 +172,17 @@ impl Ragdoll {
 
     pub fn is_conscious(&self) -> bool {
         self.unconscious <= 0.0
+    }
+
+    /// Only shows what a body does on another computer.
+    pub(crate) fn imitate(&mut self, state: RagdollState) {
+        self.puppet = Some(state);
+        self.posture = None;
+        self.state = state;
+    }
+
+    fn only_follows(&self) -> bool {
+        self.steady || self.puppet.is_some()
     }
 }
 
@@ -226,6 +265,12 @@ impl Ragdolls {
     #[cfg(test)]
     pub fn doll(&self, entity: Entity) -> &Doll {
         &self.dolls[&entity]
+    }
+
+    /// The bodies of everyone, each with the colliders of its parts.
+    pub fn colliders(&self) -> impl Iterator<Item = (Entity, [rapier::ColliderHandle; PARTS])> {
+        let dolls = self.dolls.iter();
+        dolls.map(|(entity, doll)| (*entity, doll.body.colliders()))
     }
 
     pub fn contains(&self, entity: Entity) -> bool {
@@ -372,7 +417,15 @@ impl Ragdolls {
                 return;
             }
         };
-        let figure = Figure::from_bones(&anatomy, pose.bones(), &place);
+        let animated = Figure::from_bones(&anatomy, pose.bones(), &place);
+        let figure = match settings.posture {
+            Some(Posture { root, turns, .. }) => Figure {
+                root,
+                turns,
+                anchors: animated.anchors,
+            },
+            None => animated,
+        };
         self.created += 1;
         let Origin { scale, mass, .. } = source;
         let body = Body::new(self.created, &anatomy, &figure, scale, mass, simulation);
@@ -384,22 +437,24 @@ impl Ragdolls {
         }
         let animated_pose = pose.current().clone();
         self.unusable.remove(&entity);
-        self.dolls.insert(
-            entity,
-            Doll {
-                origin: source,
-                anatomy,
-                body,
-                state: State::Animated,
-                place,
-                animated: figure,
-                figure,
-                previous: figure,
-                held: animated_pose.clone(),
-                shown: animated_pose.clone(),
-                animated_pose,
-            },
-        );
+        let mut doll = Doll {
+            origin: source,
+            anatomy,
+            body,
+            state: State::Animated,
+            place,
+            animated,
+            figure,
+            previous: figure,
+            held: animated_pose.clone(),
+            shown: animated_pose.clone(),
+            animated_pose,
+        };
+        if let Some(posture) = settings.posture {
+            doll.resume(posture.state, simulation);
+            pose.replace(doll.shown.clone(), doll.shown.clone());
+        }
+        self.dolls.insert(entity, doll);
     }
 
     fn report(&mut self, message: String) {
@@ -422,12 +477,13 @@ impl Ragdolls {
             };
             settings.unconscious = (settings.unconscious - dt).max(0.0);
             let pushes = pushes.iter().filter(|(pushed, ..)| pushed == entity);
-            for (_, impulse, point) in pushes {
+            let steady = settings.only_follows() && matches!(doll.state, State::Animated);
+            for (_, impulse, point) in pushes.filter(|_| !steady) {
                 doll.push(*impulse, *point, dt, simulation);
             }
             doll.act(&settings, &threats, simulation, dt);
             let lying = matches!(
-                doll.state.describe(),
+                settings.puppet.unwrap_or(doll.state.describe()),
                 RagdollState::Down | RagdollState::GettingUp
             );
             doll.body.set_lying(lying, simulation);
@@ -459,7 +515,8 @@ impl Ragdolls {
             doll.settle(simulation);
             let state = doll.state.describe();
             if let Some(mut ragdoll) = world.get_mut::<Ragdoll>(*entity) {
-                ragdoll.state = state;
+                ragdoll.state = ragdoll.puppet.unwrap_or(state);
+                ragdoll.posture = doll.posture();
             }
             if state == RagdollState::Animated {
                 continue;
@@ -530,6 +587,38 @@ impl Doll {
         }
         // Until the end of the step, everyone should see the body as it is.
         pose.replace(self.shown.clone(), self.shown.clone());
+    }
+
+    /// What is needed to [`resume`](Self::resume) this later.
+    fn posture(&self) -> Option<Posture> {
+        let state = match self.state.describe() {
+            // As good as standing.
+            RagdollState::Animated | RagdollState::Returning => return None,
+            RagdollState::GettingUp => RagdollState::Down,
+            state => state,
+        };
+        Some(Posture {
+            state,
+            root: self.figure.root,
+            turns: self.figure.turns,
+        })
+    }
+
+    /// Continues with a body that is already where it should be.
+    fn resume(&mut self, state: RagdollState, simulation: &mut rapier::PhysicsWorld) {
+        // It does not matter how long a step is if nothing moves.
+        self.let_go(self.figure, 1.0, simulation);
+        if let State::Physical(mind) = &mut self.state {
+            match state {
+                RagdollState::Down => mind.enter(Phase::Down),
+                RagdollState::Falling => mind.enter(Phase::Falling),
+                _ => {}
+            }
+        }
+        let rig = &self.origin.rig;
+        self.shown = self
+            .figure
+            .to_pose(&self.anatomy, rig, &self.held, &self.place);
     }
 
     /// Lets the physics take over. `goal` is where the body would have been after the step.
@@ -605,7 +694,8 @@ impl Doll {
         let conscious = settings.is_conscious();
         if let Some(next) = next {
             let falls = !conscious || settings.strength < 0.05;
-            if !falls && !self.body.is_threatened(threats, simulation) {
+            let falls = falls || self.body.is_threatened(threats, simulation);
+            if !falls || settings.only_follows() {
                 self.body.follow(&next, simulation);
                 self.figure = next;
                 return;

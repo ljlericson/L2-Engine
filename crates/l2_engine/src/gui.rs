@@ -83,6 +83,20 @@ impl Gui {
         let mut output = self.context.run_ui(input, |root| ui(engine, root));
         if engine.cursor_captured {
             output.platform_output.cursor_icon = egui::CursorIcon::None;
+        } else if engine.interface.points_at_text() {
+            output.platform_output.cursor_icon = egui::CursorIcon::Text;
+        }
+        // The other interface lets input methods work through this as well.
+        if output.platform_output.ime.is_none()
+            && let Some(cursor) = engine.interface.text_cursor()
+        {
+            let rect = to_points(cursor, output.pixels_per_point);
+            output.platform_output.ime = Some(egui::output::IMEOutput {
+                rect,
+                cursor_rect: rect,
+                should_interrupt_composition: false,
+                purpose: egui::IMEPurpose::Normal,
+            });
         }
         let platform_output = mem::take(&mut output.platform_output);
         self.state
@@ -91,9 +105,22 @@ impl Gui {
             .update(&self.context, output, &mut engine.renderer);
     }
 
+    pub fn clipboard_text(&mut self) -> Option<String> {
+        self.state.clipboard_text()
+    }
+
+    pub fn set_clipboard_text(&mut self, text: String) {
+        self.state.set_clipboard_text(text);
+    }
+
     pub fn paint(&self, canvas: &mut Canvas) {
         self.painter.paint(canvas);
     }
+}
+
+fn to_points(rect: Rect, pixels_per_point: f32) -> egui::Rect {
+    let point = |v: Vec2| egui::Pos2::from((v / pixels_per_point).to_array());
+    egui::Rect::from_min_max(point(rect.min), point(rect.max))
 }
 
 /// Keeps the latest output of egui, so that it can be drawn.

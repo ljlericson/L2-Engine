@@ -13,7 +13,7 @@ use l2_engine::{
     senses::Noise,
 };
 
-use crate::{actions::PlayerAction, preferences::ViewPreferences};
+use crate::{actions::PlayerAction, online::body_turn, preferences::ViewPreferences};
 
 /// Radians per unit of mouse motion.
 const LOOK_SPEED: f32 = 0.0022;
@@ -33,6 +33,9 @@ pub struct Player {
     /// The entity in the scene, if there is one.
     pub entity: Option<Entity>,
     pub flying: bool,
+    /// How the entity is turned if the player looks along -Z, in radians. Bodies face the
+    /// other way.
+    turn: f32,
     yaw: f32,
     pitch: f32,
     /// Where the camera is, without the movements of the head.
@@ -73,6 +76,7 @@ impl Player {
         Self {
             entity: None,
             flying: false,
+            turn: 0.0,
             yaw: 0.0,
             pitch: 0.0,
             eyes: Vec3::Y * 1.7,
@@ -107,11 +111,32 @@ impl Player {
         self.flying = entity.is_none();
         self.dead = false;
         self.fallen = 0.0;
+        self.turn = entity.map_or(0.0, |entity| body_turn(engine, entity));
         if let Some(transform) = entity.and_then(|e| engine.world.get::<Transform>(e)) {
-            let forward = transform.rotation * Vec3::NEG_Z;
+            let transform = transform.rotation * Quat::from_rotation_y(-self.turn);
+            let forward = transform * Vec3::NEG_Z;
             self.yaw = (-forward.x).atan2(-forward.z);
             self.pitch = 0.0;
         }
+    }
+
+    /// Continues in the same place as another entity.
+    pub fn change_body(&mut self, engine: &Engine, entity: Entity) {
+        self.entity = Some(entity);
+        self.turn = body_turn(engine, entity);
+    }
+
+    /// Continues a saved game, after [`enter`](Self::enter). `flying` is where the eyes are,
+    /// if they left the body.
+    pub fn restore(&mut self, pitch: f32, crouching: bool, flying: Option<Vec3>) {
+        self.pitch = pitch;
+        self.crouching = crouching;
+        if let Some(eyes) = flying {
+            self.flying = true;
+            self.eyes = eyes;
+        }
+        self.kick = Kick::default();
+        self.dip = Vec2::ZERO;
     }
 
     /// Runs in every fixed update.
@@ -164,29 +189,43 @@ impl Player {
         }
     }
 
-    /// Reads the input and moves the camera. Runs once per frame.
+    /// What feet sound like on the ground.
+    pub fn steps(&self) -> &[Sound] {
+        &self.steps
+    }
+
+    /// Reads the input and moves the camera. Runs once per frame. If the player is not
+    /// `active`, but writes something for example, they stand still.
     pub fn update(
         &mut self,
         engine: &mut Engine,
         controls: &Controls<PlayerAction>,
         view: &ViewPreferences,
         aiming: bool,
+        active: bool,
     ) {
         let dt = engine.time.delta().min(0.1);
-        self.look = look(engine, controls, view, dt);
+        self.look = match active {
+            true => look(engine, controls, view, dt),
+            false => Vec2::ZERO,
+        };
         self.look *= self.camera.fov_y / FIELD_OF_VIEW;
         self.yaw = (self.yaw - self.look.x).rem_euclid(TAU);
         // Stop just short of straight up and down.
         let limit = FRAC_PI_2 - 0.01;
         self.pitch = (self.pitch - self.look.y).clamp(-limit, limit);
 
-        if controls.just_pressed(&engine.input, PlayerAction::Fly) && !self.dead {
+        let flies = active && controls.just_pressed(&engine.input, PlayerAction::Fly);
+        // The body of a guest belongs to the host.
+        if flies && !self.dead && !engine.multiplayer.is_guest() {
             self.toggle_flying(engine);
         }
         if self.flying {
-            self.fly(engine, controls, dt);
+            if active {
+                self.fly(engine, controls, dt);
+            }
         } else {
-            self.walk(engine, controls, aiming);
+            self.walk(engine, controls, aiming, active);
         }
 
         if self.dead {
@@ -227,7 +266,13 @@ impl Player {
         }
     }
 
-    fn walk(&mut self, engine: &mut Engine, controls: &Controls<PlayerAction>, aiming: bool) {
+    fn walk(
+        &mut self,
+        engine: &mut Engine,
+        controls: &Controls<PlayerAction>,
+        aiming: bool,
+        active: bool,
+    ) {
         let Some(entity) = self.entity else {
             return;
         };
@@ -249,19 +294,21 @@ impl Player {
         let Some(mut character) = engine.world.get_mut::<CharacterController>(entity) else {
             return;
         };
-        let way = match self.dead {
-            true => Vec3::ZERO,
-            false => direction(input, controls),
+        let active = active && !self.dead;
+        let way = match active {
+            true => direction(input, controls),
+            false => Vec3::ZERO,
         };
         let forward = -way.z > 0.9 * way.x.abs();
-        let runs = controls.just_pressed(input, PlayerAction::Run);
-        let jumps = controls.just_pressed(input, PlayerAction::Jump) && !self.dead;
-        let crouches = controls.just_pressed(input, PlayerAction::Crouch);
+        let pressed = |action| active && controls.just_pressed(input, action);
+        let runs = pressed(PlayerAction::Run);
+        let jumps = pressed(PlayerAction::Jump);
+        let crouches = pressed(PlayerAction::Crouch);
         if input.device() == InputDevice::Gamepad {
             self.crouching = (self.crouching ^ crouches) && !runs && !jumps;
             self.keeps_running = (self.keeps_running || runs) && !crouches;
             self.keeps_running &= forward && way.length() > 0.5;
-        } else {
+        } else if active {
             self.crouching = controls.down(input, PlayerAction::Crouch);
             self.keeps_running = controls.down(input, PlayerAction::Run);
         }
@@ -277,11 +324,16 @@ impl Player {
         if jumps {
             character.jump();
         }
-        self.eyes = place.translation + Vec3::Y * character.eye_height(alpha);
+        // A body that falls down takes nobody with it, because the view does that itself.
+        let has_fallen = self.dead && self.turn != 0.0;
+        if !has_fallen {
+            let eyes = place.translation + Vec3::Y * character.eye_height(alpha);
+            self.eyes = eyes + character.offset(alpha);
+        }
         drop(character);
         // This is where it will look after the scene was saved.
-        if let Some(mut transform) = engine.world.get_mut::<Transform>(entity) {
-            transform.rotation = Quat::from_rotation_y(self.yaw);
+        if !has_fallen && let Some(mut transform) = engine.world.get_mut::<Transform>(entity) {
+            transform.rotation = Quat::from_rotation_y(self.yaw + self.turn);
         }
     }
 
@@ -346,6 +398,14 @@ impl Player {
 
     pub fn yaw(&self) -> f32 {
         self.yaw
+    }
+
+    pub fn pitch(&self) -> f32 {
+        self.pitch
+    }
+
+    pub fn is_crouching(&self) -> bool {
+        self.crouching
     }
 
     fn rotation(&self) -> Quat {

@@ -14,6 +14,7 @@ l2_assets.workspace = true
 l2_audio.workspace = true
 l2_ecs.workspace = true
 l2_navigation.workspace = true
+l2_net.workspace = true
 l2_render.workspace = true
 l2_ui.workspace = true
 log.workspace = true

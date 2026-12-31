@@ -1,43 +1,51 @@
 //! A small scene for trying out engine features.
 
+// Without this, Windows would also open a terminal.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod actions;
 mod bullets;
 mod controls_menu;
+mod crash_menu;
 mod debug_panel;
+mod editing;
 mod enemies;
 mod game_ui;
 mod glass;
 mod health;
+mod online;
+mod online_menu;
+mod people;
 mod pistol;
 mod player;
 mod preferences;
 mod random;
+mod saves;
 mod systems;
 
-use std::{
-    f32::consts::PI,
-    path::{Path, PathBuf},
-    process::ExitCode,
-    time::Duration,
-};
+use std::{collections::BTreeMap, f32::consts::PI, path::Path, process::ExitCode, time::Duration};
 
 use actions::PlayerAction;
 use bullets::Bullets;
 use debug_panel::{LampSettings, PeopleSettings, Settings};
-use enemies::{Enemies, Enemy, Target};
+use enemies::{Enemies, Enemy};
 use game_ui::MenuPage;
 use health::Health;
 use l2_engine::{
     Binding, BoxError, Engine, Game, GamepadButton, InputDevice, KeyCode, Light, MeshRenderer,
-    Model, ModelRenderer, MouseButton, SoundSource, Transform, WindowConfig,
+    Model, ModelRenderer, MouseButton, Preload, SoundSource, Transform, WindowConfig,
     animation::Animator,
     assets::{LoadError, ModelData, load_model},
     audio::{Place, Playback, Sound},
-    character::CharacterController,
     controls::{Action, Controls},
+    crash,
     ecs::{Commands, Entity},
+    editor::Editor,
     egui,
+    files::GameFiles,
+    game_files,
     math::{Mat4, Vec2, Vec2Swizzles, Vec3, Vec4},
+    multiplayer::To,
     physics::{Collider, Geometry, Shape, Velocity},
     profiler,
     ragdoll::Ragdoll,
@@ -48,9 +56,12 @@ use l2_engine::{
     scene::SceneId,
     ui::Ui,
 };
+use online::{DEFEAT_PAUSE, News, Online, Thrown, Wish, tell};
+use people::Avatar;
 use pistol::Pistol;
 use player::Player;
 use preferences::{Preferences, ViewPreferences};
+use saves::{Level, Opening, Slot};
 use systems::Lamp;
 
 /// Meters per second.
@@ -59,31 +70,11 @@ const SHOVE_SPEED: f32 = 4.0;
 /// People are pushed as hard as another person can.
 const SHOVE_PERSON_SPEED: f32 = 1.7;
 
-const ASSETS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/assets");
+/// Seconds until the loading screen has faded away.
+const COVER_FADE: f32 = 0.5;
 
 /// Hours per second while an arrow key is held.
 const TIME_SPEED: f32 = 2.0;
-
-/// The files that the sandbox can show.
-#[derive(Clone, Copy, PartialEq)]
-enum Level {
-    Main,
-    Saved,
-}
-
-impl Level {
-    fn path(self) -> PathBuf {
-        let directory = Path::new(env!("CARGO_MANIFEST_DIR"));
-        directory.join(self.name())
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Main => "assets/main.scene.ron",
-            Self::Saved => "saves/saved.scene.ron",
-        }
-    }
-}
 
 /// The balls to throw, in turn: their prefabs, and roughly what they look like.
 const BALLS: [(&str, Vec3); 4] = [
@@ -93,9 +84,27 @@ const BALLS: [(&str, Vec3); 4] = [
     ("violet ball", Vec3::new(0.9, 0.18, 1.0)),
 ];
 
+/// The sandbox, or what is shown until its files are loaded.
+enum App {
+    Loading(Preload),
+    Playing(Box<Sandbox>),
+}
+
 struct Sandbox {
     level: Level,
     scene: SceneId,
+    /// What replaces the scene when it is loaded.
+    opening: Option<Opening>,
+    /// Replaces the game while the level is being changed.
+    editor: Option<Editor>,
+    /// How opaque the loading screen is.
+    cover: f32,
+    /// What the menu says about saved games.
+    slots: Vec<Slot>,
+    /// What the player calls them.
+    save_names: BTreeMap<u8, String>,
+    /// Seconds that were spent in this game.
+    played: f64,
     /// The model named on the command line, instead of what the scene shows.
     exhibit: Option<Exhibit>,
     throw_sound: Sound,
@@ -105,6 +114,7 @@ struct Sandbox {
     pistol: Pistol,
     bullets: Bullets,
     enemies: Enemies,
+    online: Online,
     /// Seconds since the player has died.
     defeat: Option<f32>,
     /// An index into [`BALLS`].
@@ -120,6 +130,8 @@ struct Sandbox {
     save_in: f32,
     /// The game stands still while the menu is open.
     menu: Option<MenuPage>,
+    /// What the player should know about the last time.
+    crash: Option<crash::Report>,
     notice: Option<Notice>,
 }
 
@@ -132,36 +144,83 @@ struct Notice {
     remaining: f32,
 }
 
-impl Game for Sandbox {
+impl Game for App {
     fn new(engine: &mut Engine) -> Result<Self, BoxError> {
         systems::register(engine);
         engine.renderer.prepare_liquids();
-        engine.register_component::<bullets::Surface>("surface");
-        engine.register_component::<Enemy>("enemy");
-        engine.register_component::<glass::Pane>("pane");
+        let files = saves::first_files(&engine.files);
+        Ok(Self::Loading(engine.preload(files)))
+    }
+
+    fn fixed_update(&mut self, engine: &mut Engine) {
+        if let Self::Playing(sandbox) = self {
+            sandbox.fixed_update(engine);
+        }
+    }
+
+    fn update(&mut self, engine: &mut Engine) {
+        match self {
+            Self::Playing(sandbox) => sandbox.update(engine),
+            Self::Loading(preload) if preload.is_finished() => match Sandbox::new(engine) {
+                Ok(sandbox) => *self = Self::Playing(sandbox.into()),
+                Err(error) => engine.fail(error),
+            },
+            Self::Loading(_) => {}
+        }
+    }
+
+    fn ui(&mut self, engine: &mut Engine, ui: &mut Ui) {
+        match self {
+            Self::Playing(sandbox) => sandbox.ui(engine, ui),
+            Self::Loading(preload) => saves::show_cover(ui, 1.0, Some(preload.progress())),
+        }
+    }
+
+    fn debug_ui(&mut self, engine: &mut Engine, ui: &mut egui::Ui) {
+        if let Self::Playing(sandbox) = self {
+            sandbox.debug_ui(engine, ui);
+        }
+    }
+
+    fn render(&self, engine: &Engine, scene: &mut Scene) {
+        if let Self::Playing(sandbox) = self {
+            sandbox.render(engine, scene);
+        }
+    }
+}
+
+impl Sandbox {
+    fn new(engine: &mut Engine) -> Result<Self, BoxError> {
         let exhibit = match std::env::args_os().nth(1) {
             Some(path) => Some(load_exhibit(engine, path.as_ref())?),
             None => None,
         };
         let level = Level::Main;
-        let scene = engine.load_scene(level.path())?;
+        let scene = engine.load_scene(level.path(&engine.files))?;
 
-        let music = engine.load_music(format!("{ASSETS}/sounds/music.ogg"))?;
+        let music = engine.load_music(engine.files.asset("music.ogg"))?;
         engine.audio.play_music(&music, 3.0);
 
-        let mut step = |i| engine.load_sound(format!("{ASSETS}/sounds/step_{i}.wav"));
+        let mut step = |i| engine.load_sound(engine.files.asset(format!("sounds/step_{i}.wav")));
         let steps = [step(1)?, step(2)?, step(3)?];
         let mut sandbox = Self {
             level,
             scene,
+            opening: None,
+            editor: None,
+            cover: 1.0,
+            slots: Vec::new(),
+            save_names: BTreeMap::new(),
+            played: 0.0,
             exhibit,
-            throw_sound: engine.load_sound(format!("{ASSETS}/sounds/throw.wav"))?,
-            click_sound: engine.load_sound(format!("{ASSETS}/sounds/click.wav"))?,
-            splash_sound: engine.load_sound(format!("{ASSETS}/sounds/splash.wav"))?,
+            throw_sound: engine.load_sound(engine.files.asset("sounds/throw.wav"))?,
+            click_sound: engine.load_sound(engine.files.asset("sounds/click.wav"))?,
+            splash_sound: engine.load_sound(engine.files.asset("sounds/splash.wav"))?,
             player: Player::new(steps),
             pistol: Pistol::new(engine)?,
             bullets: Bullets::new(engine)?,
-            enemies: Enemies::new(engine)?,
+            enemies: Enemies::new(),
+            online: Online::default(),
             defeat: None,
             next_ball: 0,
             settings: Settings::default(),
@@ -171,33 +230,52 @@ impl Game for Sandbox {
             saved: Preferences::default(),
             save_in: 0.0,
             menu: None,
+            crash: None,
             notice: None,
         };
         sandbox.load_preferences(engine);
         sandbox.prepare_scene(engine);
+        engine.set_cursor_captured(false);
+        sandbox.look_for_crashes(engine);
         Ok(sandbox)
     }
 
     fn fixed_update(&mut self, engine: &mut Engine) {
         let dt = engine.time.fixed_delta();
-        systems::spin(&engine.world, dt);
-        systems::fly(&engine.world, dt);
-        systems::stroll(&engine.world, self.player.position(), dt);
+        // Guests only do what does not matter for others.
+        let decides = !engine.multiplayer.is_guest();
+        if decides {
+            systems::spin(&engine.world, dt);
+            systems::fly(&engine.world, dt);
+            let mut visitors = vec![self.player.position()];
+            visitors.extend(self.targets(engine).iter().map(|target| target.eyes));
+            systems::stroll(&engine.world, &visitors, dt);
+        }
         bullets::bleed(&engine.world, dt);
         {
             let _scope = profiler::scope("player");
             self.player.fixed_update(engine);
         }
-        {
+        if engine.multiplayer.is_host() {
+            self.update_bodies(engine, dt);
+        }
+        if decides {
             let _scope = profiler::scope("enemies");
-            let target = self.target(engine).filter(|_| self.settings.enemies);
+            let mut targets = self.targets(engine);
+            targets.retain(|_| self.settings.enemies);
             self.enemies
-                .update(engine, self.scene, target, &mut self.bullets);
+                .update(engine, self.scene, &targets, &mut self.bullets);
         }
         self.update_health(engine, dt);
-        self.bullets.glass.update(engine);
+        self.bullets.glass.update(engine, self.scene);
         systems::expire(&mut engine.world, dt);
         systems::play_impacts(engine);
+        if decides {
+            let own = self.player.entity;
+            systems::play_footsteps(engine, self.player.steps(), own);
+        } else {
+            self.play_guessed_footsteps(engine);
+        }
     }
 
     fn update(&mut self, engine: &mut Engine) {
@@ -205,8 +283,24 @@ impl Game for Sandbox {
             engine.set_fullscreen(!engine.fullscreen());
         }
         self.update_preferences(engine);
+        self.update_online(engine);
+        if self.update_opening(engine) {
+            return;
+        }
+        if self.update_editor(engine) {
+            self.update_notice(engine);
+            return;
+        }
+        self.cover -= engine.time.delta().min(0.05) / COVER_FADE;
+        if self.menu.is_none() {
+            self.played += f64::from(engine.time.delta());
+        }
         if self.update_menu(engine) {
             // What was pressed for this does nothing else.
+            return;
+        }
+        if engine.input.key_just_pressed(KeyCode::F2) && !engine.files.is_installed() {
+            self.open_editor(engine);
             return;
         }
         if engine.input.key_just_pressed(KeyCode::F1) {
@@ -218,27 +312,35 @@ impl Game for Sandbox {
         engine.profiler.enabled = self.settings.panel_open;
         self.update_notice(engine);
         if engine.input.key_just_pressed(KeyCode::F5) {
-            self.save(engine);
+            self.save(engine, Level::QUICK);
         }
         if engine.input.key_just_pressed(KeyCode::F9) {
-            self.open(engine, Level::Saved);
+            self.open(engine, Level::QUICK);
+            return;
         }
-        if self.menu.is_some() {
+        // Others do not wait until the menu is closed.
+        let is_online = engine.multiplayer.is_online() && !engine.multiplayer.is_joining();
+        if self.menu.is_some() && !is_online {
             return;
         }
 
-        let playing = is_playing(engine);
+        let active = self.menu.is_none() && !self.online.is_writing();
+        let playing = is_playing(engine) && active;
         let aiming = self.controls.down(&engine.input, PlayerAction::Aim);
         let aiming = aiming && playing && !self.pistol.is_reloading();
         self.player
-            .update(engine, &self.controls, &self.view, aiming);
+            .update(engine, &self.controls, &self.view, aiming, active);
         self.pistol.update(
             engine,
             self.scene,
             &mut self.player,
             &self.controls,
             &mut self.bullets,
+            playing,
         );
+        if !active {
+            return;
+        }
         self.update_defeat(engine);
         if self.player.dead {
             return;
@@ -251,10 +353,16 @@ impl Game for Sandbox {
         let started = started.filter(|action| self.controls.just_pressed(&engine.input, *action));
         for action in started.collect::<Vec<_>>() {
             match action {
-                PlayerAction::ThrowCrate => self.throw_crate(engine),
-                PlayerAction::ThrowBall => self.throw_ball(engine),
-                PlayerAction::Shove => self.shove(engine),
-                PlayerAction::Blast => self.blast(engine),
+                PlayerAction::ThrowCrate => self.wish_throw(engine, Thrown::Crate),
+                PlayerAction::ThrowBall => {
+                    let ball = self.thrown();
+                    self.wish_throw(engine, ball);
+                }
+                PlayerAction::Shove => self.wish_shove(engine),
+                PlayerAction::Blast => self.wish_blast(engine),
+                PlayerAction::Fly if engine.multiplayer.is_guest() => {
+                    self.notify("Only the host can fly".into());
+                }
                 _ => {}
             }
         }
@@ -269,17 +377,38 @@ impl Game for Sandbox {
     }
 
     fn ui(&mut self, engine: &mut Engine, ui: &mut Ui) {
+        if self.editor.is_some() {
+            self.show_messages(engine, ui);
+            return;
+        }
         match self.menu {
             Some(MenuPage::Main) => self.show_menu(engine, ui),
             Some(MenuPage::Controls { .. }) => self.show_controls(engine, ui),
-            None => self.show_hud(engine, ui),
+            Some(MenuPage::Saves) => self.show_saves(engine, ui),
+            Some(MenuPage::Online) => self.show_online(engine, ui),
+            Some(MenuPage::Crash) => self.show_crash(engine, ui),
+            None => {
+                let is_online = engine.multiplayer.is_online();
+                if is_online {
+                    self.show_names(engine, ui);
+                }
+                self.show_hud(engine, ui);
+                if is_online {
+                    self.show_chat(engine, ui);
+                }
+            }
         }
+        self.show_cover(ui);
         self.show_messages(engine, ui);
     }
 
     fn debug_ui(&mut self, engine: &mut Engine, ui: &mut egui::Ui) {
+        if let Some(editor) = &mut self.editor {
+            editor.ui(engine, ui);
+            return;
+        }
         let Settings { lamps, people, .. } = self.settings;
-        if self.settings.show_thoughts {
+        if self.settings.show_thoughts && !engine.multiplayer.is_guest() {
             self.show_thoughts(engine, ui.ctx());
         }
         if self.settings.panel_open {
@@ -288,14 +417,15 @@ impl Game for Sandbox {
         if self.settings.lamps != lamps {
             update_lamps(engine, &self.settings.lamps);
         }
-        if self.settings.people != people {
+        if self.settings.people != people && !engine.multiplayer.is_guest() {
             update_people(engine, &self.settings.people);
         }
     }
 
     fn render(&self, engine: &Engine, scene: &mut Scene) {
         let settings = &self.settings;
-        scene.camera = self.player.camera();
+        let camera = self.editor.as_ref().map(Editor::camera);
+        scene.camera = camera.unwrap_or_else(|| self.player.camera());
         // The sun rises in the east (+X) and passes through the south (+Z).
         let (height, east) = ((settings.time_of_day - 6.0) / 12.0 * PI).sin_cos();
         scene.sun.direction = -Vec3::new(east, height * 0.8, height * 0.6);
@@ -306,6 +436,9 @@ impl Game for Sandbox {
         scene.clouds = settings.show_clouds.then_some(settings.clouds);
         scene.exposure = settings.exposure;
         scene.bloom = settings.bloom;
+        if self.editor.is_some() {
+            return;
+        }
         let health = self.player.entity;
         let health = health.and_then(|entity| engine.world.get::<Health>(entity));
         if let Some(health) = health.filter(|_| !self.player.flying) {
@@ -409,7 +542,10 @@ fn update_lamps(engine: &mut Engine, settings: &LampSettings) {
 
 /// Makes everyone as strong as the settings say.
 fn update_people(engine: &mut Engine, settings: &PeopleSettings) {
-    for ragdoll in engine.world.query::<&mut Ragdoll>().iter() {
+    let mut people = engine.world.query::<(&mut Ragdoll, Option<&Avatar>)>();
+    // Players have their health instead.
+    let people = people.iter().filter(|(_, avatar)| avatar.is_none());
+    for (ragdoll, _) in people {
         ragdoll.strength = settings.strength;
         if settings.unconscious {
             ragdoll.knock_out(f32::INFINITY);
@@ -436,36 +572,34 @@ impl Sandbox {
                 let _ = engine.world.insert(entity, exhibit.clone());
             }
         }
-        let player = systems::find(&engine.world, "player");
-        self.player.enter(engine, player);
-        if let Some(player) = player
-            && engine.world.get::<Health>(player).is_none()
-        {
-            let _ = engine.world.insert(player, Health::default());
+        // In a game with others, the host gives everyone a body.
+        let has_body = self.player.entity.is_some_and(|entity| {
+            engine.multiplayer.is_host() && engine.world.get::<Avatar>(entity).is_some()
+        });
+        if !engine.multiplayer.is_guest() {
+            let player = systems::find(&engine.world, "player");
+            if let Some(player) = player.filter(|_| has_body) {
+                let _ = engine.world.despawn(player);
+            } else {
+                self.player.enter(engine, player);
+                self.defeat = None;
+            }
+            if let Some(player) = player
+                && engine.world.get::<Health>(player).is_none()
+            {
+                let _ = engine.world.insert(player, Health::default());
+            }
         }
-        self.defeat = None;
-        self.bullets.glass.clear(engine);
+        self.bullets.restore(engine);
         for (_, place) in engine.world.query::<(&Enemy, &Transform)>().iter() {
             // They should not have to wait for it later.
             engine.navigation.prepare(place.translation, 16.0);
         }
         update_lamps(engine, &self.settings.lamps);
-        if self.settings.people != Settings::default().people {
+        let is_usual = self.settings.people == Settings::default().people;
+        if !is_usual && !engine.multiplayer.is_guest() {
             update_people(engine, &self.settings.people);
         }
-    }
-
-    /// What the enemies attack.
-    fn target(&self, engine: &Engine) -> Option<Target> {
-        let entity = self.player.entity.filter(|_| self.player.has_hands())?;
-        let feet = engine.world.get::<Transform>(entity)?.translation;
-        let character = engine.world.get::<CharacterController>(entity)?;
-        Some(Target {
-            feet,
-            eyes: feet + Vec3::Y * character.eye_height(1.0),
-            velocity: character.velocity(),
-            crouched: character.is_crouched(),
-        })
     }
 
     /// Opens and closes the menu. Returns whether that was so.
@@ -481,8 +615,10 @@ impl Sandbox {
             }
             None if start || escape => Some(MenuPage::Main),
             Some(_) if start => None,
-            Some(MenuPage::Main) if back => None,
-            Some(MenuPage::Controls { .. }) if back => Some(MenuPage::Main),
+            Some(MenuPage::Main | MenuPage::Crash) if back => None,
+            Some(MenuPage::Controls { .. } | MenuPage::Saves | MenuPage::Online) if back => {
+                Some(MenuPage::Main)
+            }
             _ => return false,
         };
         self.set_menu(engine, page);
@@ -516,30 +652,14 @@ impl Sandbox {
         let wants = wants.map(|action| self.controls.just_pressed(input, action));
         let wants = wants.contains(&true) || input.key_just_pressed(KeyCode::Enter);
         // Not with the last shot.
-        if *seconds > 1.0 && wants {
+        if *seconds < DEFEAT_PAUSE || !wants {
+            return;
+        }
+        if engine.multiplayer.is_online() {
+            self.wish_return(engine);
+        } else {
             self.open(engine, self.level);
             self.notice = None;
-        }
-    }
-
-    /// Replaces the scene.
-    fn open(&mut self, engine: &mut Engine, level: Level) {
-        match engine.load_scene(level.path()) {
-            Ok(scene) => {
-                engine.unload_scene(self.scene);
-                self.scene = scene;
-                self.level = level;
-                self.prepare_scene(engine);
-                self.notify(format!("Loaded {}", level.name()));
-            }
-            Err(error) => self.notify(error.to_string()),
-        }
-    }
-
-    fn save(&mut self, engine: &mut Engine) {
-        match engine.save_scene(self.scene, Level::Saved.path()) {
-            Ok(()) => self.notify(format!("Saved {}", Level::Saved.name())),
-            Err(error) => self.notify(error.to_string()),
         }
     }
 
@@ -564,105 +684,156 @@ impl Sandbox {
         }
     }
 
-    fn throw_crate(&self, engine: &mut Engine) {
-        let forward = self.player.forward();
-        let transform = Transform {
-            translation: self.player.position() + forward,
-            scale: Vec3::splat(0.4),
-            ..Default::default()
-        };
-        let velocity = Velocity {
-            linear: forward * THROW_SPEED,
-            angular: Vec3::new(3.0, 5.0, 0.0),
-        };
-        engine.spawn_prefab(self.scene, "thrown crate", (transform, velocity));
-        self.play_throw(engine);
+    /// Throws something, or lets the host do it.
+    fn wish_throw(&mut self, engine: &mut Engine, what: Thrown) {
+        let (from, direction) = (self.player.position(), self.player.forward());
+        if engine.multiplayer.is_guest() {
+            let wish = Wish::Throw {
+                what,
+                from,
+                direction,
+            };
+            engine.multiplayer.send(To::Host, &wish);
+        } else {
+            self.throw(engine, what, from, direction);
+            tell(engine, &News::Threw(from));
+        }
+        self.play_throw(engine, None);
     }
 
-    fn throw_ball(&mut self, engine: &mut Engine) {
-        let (prefab, _) = BALLS[self.next_ball];
-        self.next_ball = (self.next_ball + 1) % BALLS.len();
-        let forward = self.player.forward();
-        let transform = Transform::from_translation(self.player.position() + forward);
-        let velocity = Velocity {
-            linear: forward * THROW_SPEED,
+    fn throw(&self, engine: &mut Engine, what: Thrown, from: Vec3, direction: Vec3) {
+        let (prefab, scale, angular) = match what {
+            Thrown::Crate => ("thrown crate", 0.4, Vec3::new(3.0, 5.0, 0.0)),
+            Thrown::Ball(i) => (BALLS[usize::from(i) % BALLS.len()].0, 1.0, Vec3::ZERO),
+        };
+        let transform = Transform {
+            translation: from + direction,
+            scale: Vec3::splat(scale),
             ..Default::default()
+        };
+        let velocity = Velocity {
+            linear: direction * THROW_SPEED,
+            angular,
         };
         engine.spawn_prefab(self.scene, prefab, (transform, velocity));
-        self.play_throw(engine);
     }
 
-    fn play_throw(&self, engine: &mut Engine) {
+    /// Without a place, it is the player on this computer who throws.
+    fn play_throw(&self, engine: &mut Engine, place: Option<Vec3>) {
         let playback = Playback {
             volume: 0.4,
+            place: place.map(Place::new),
             ..Default::default()
         };
         engine.audio.play_with(&self.throw_sound, playback);
     }
 
     /// Empties a bucket of water for as long as the key is held.
-    fn splash(&self, engine: &mut Engine) {
-        /// In liters per second.
-        const FLOW: f32 = 2.5;
+    fn splash(&mut self, engine: &mut Engine) {
         if !self.controls.down(&engine.input, PlayerAction::Water) {
             return;
         }
         let Camera {
             position, rotation, ..
         } = self.player.camera();
+        let position = position + rotation * Vec3::new(-0.15, -0.2, -0.55);
+        let velocity = rotation * Vec3::new(0.12, 0.7, -4.6);
+        let time = engine.time.delta().min(0.05);
+        self.pour(engine, position, velocity, time);
+        let first = self
+            .controls
+            .just_pressed(&engine.input, PlayerAction::Water);
+        if first {
+            self.play_splash(engine, None);
+        }
+        self.tell_pour(engine, position, velocity, first);
+    }
+
+    /// The water of some seconds.
+    fn pour(&self, engine: &mut Engine, position: Vec3, velocity: Vec3, time: f32) {
+        /// In liters per second.
+        const FLOW: f32 = 2.5;
         engine.effects.liquid(LiquidBurst {
             liquid: Liquid::water(),
-            amount: FLOW * engine.time.delta().min(0.05),
-            position: position + rotation * Vec3::new(-0.15, -0.2, -0.55),
+            amount: FLOW * time,
+            position,
             radius: 0.014,
-            velocity: rotation * Vec3::new(0.12, 0.7, -4.6),
+            velocity,
             spread: 0.08,
         });
-        if self
-            .controls
-            .just_pressed(&engine.input, PlayerAction::Water)
-        {
-            let playback = Playback {
-                volume: 0.5,
-                ..Default::default()
-            };
-            engine.audio.play_with(&self.splash_sound, playback);
+    }
+
+    fn play_splash(&self, engine: &mut Engine, place: Option<Vec3>) {
+        let playback = Playback {
+            volume: 0.5,
+            place: place.map(Place::new),
+            ..Default::default()
+        };
+        engine.audio.play_with(&self.splash_sound, playback);
+    }
+
+    fn wish_shove(&self, engine: &mut Engine) {
+        let (from, direction) = (self.player.position(), self.player.forward());
+        if engine.multiplayer.is_guest() {
+            let wish = Wish::Shove { from, direction };
+            engine.multiplayer.send(To::Host, &wish);
+        } else {
+            self.shove(engine, self.player.entity, from, direction, 0.0);
         }
     }
 
-    /// Pushes whatever is in the center of the view.
-    fn shove(&self, engine: &mut Engine) {
-        let forward = self.player.forward();
+    /// Pushes whatever is in the center of someone's view.
+    fn shove(
+        &self,
+        engine: &mut Engine,
+        player: Option<Entity>,
+        from: Vec3,
+        direction: Vec3,
+        delay: f32,
+    ) {
         let physics = &mut engine.physics;
-        let player = self.player.entity;
         let others = |entity| Some(entity) != player;
-        if let Some(hit) = physics.raycast_where(self.player.position(), forward, 50.0, others)
+        if let Some(hit) = physics.raycast_delayed(from, direction, 50.0, delay, others)
             && let Some(mass) = physics.mass(hit.entity)
         {
             let speed = match engine.world.get::<Ragdoll>(hit.entity) {
                 Some(_) => SHOVE_PERSON_SPEED,
                 None => SHOVE_SPEED,
             };
-            physics.apply_impulse_at(hit.entity, forward * mass * speed, hit.point);
+            physics.apply_impulse_at(hit.entity, direction * mass * speed, hit.point);
         }
     }
 
-    /// Lets something invisible explode in the center of the view.
-    fn blast(&mut self, engine: &mut Engine) {
-        let (from, forward) = (self.player.position(), self.player.forward());
-        let player = self.player.entity;
+    fn wish_blast(&mut self, engine: &mut Engine) {
+        let (from, direction) = (self.player.position(), self.player.forward());
+        if engine.multiplayer.is_guest() {
+            let wish = Wish::Blast { from, direction };
+            engine.multiplayer.send(To::Host, &wish);
+        } else {
+            self.blast(engine, self.player.entity, from, direction);
+        }
+    }
+
+    /// Lets something invisible explode in the center of someone's view.
+    fn blast(&mut self, engine: &mut Engine, player: Option<Entity>, from: Vec3, direction: Vec3) {
         let others = |entity| Some(entity) != player;
-        let hit = engine.physics.raycast_where(from, forward, 50.0, others);
+        let hit = engine.physics.raycast_where(from, direction, 50.0, others);
         let Some(hit) = hit else {
             return;
         };
-        systems::blast(engine, hit.point);
-        self.bullets.glass.blast(engine, hit.point);
+        tell(engine, &News::Blast(hit.point));
+        self.show_blast(engine, hit.point);
+        self.bullets.glass.blast(engine, self.scene, hit.point);
+    }
+
+    /// Everything about an explosion that is not decided by the host alone.
+    fn show_blast(&self, engine: &mut Engine, center: Vec3) {
+        systems::blast(engine, center);
         let playback = Playback {
             speed: 0.35,
             place: Some(Place {
                 radius: 3.0,
-                ..Place::new(hit.point)
+                ..Place::new(center)
             }),
             ..Default::default()
         };
@@ -670,17 +841,37 @@ impl Sandbox {
     }
 }
 
-fn main() -> ExitCode {
+/// Players do not see a terminal, so there is a file for them instead.
+fn start_log(files: &GameFiles) {
     let filter = env_logger::Env::default().default_filter_or("warn,l2_engine=info,l2_render=info");
-    env_logger::Builder::from_env(filter).init();
+    let mut log = env_logger::Builder::from_env(filter);
+    if files.is_installed() {
+        let path = files.user("log.txt");
+        let _ = path.parent().map(std::fs::create_dir_all);
+        if let Ok(file) = std::fs::File::create(path) {
+            log.target(env_logger::Target::Pipe(Box::new(file)));
+        }
+    }
+    let log = log.build();
+    let level = log.filter();
+    // Crash reports contain the latest messages.
+    let _ = crash::record(log, level);
+}
 
+fn main() -> ExitCode {
+    let files = game_files!("l2-sandbox");
+    start_log(&files);
     let config = WindowConfig {
         title: "L2-Engine sandbox".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
+        fullscreen: preferences::starts_in_fullscreen(&files),
+        files,
         ..Default::default()
     };
-    match l2_engine::run::<Sandbox>(config) {
+    match l2_engine::run::<App>(config) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            log::error!("{error}");
             eprintln!("error: {error}");
             ExitCode::FAILURE
         }

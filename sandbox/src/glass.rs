@@ -8,15 +8,17 @@ use l2_engine::{
     ecs::{Component, Entity},
     hierarchy::world_transform,
     math::{Mat3, Quat, Vec2, Vec3, Vec4},
+    multiplayer::{Mirrored, NetId},
     physics::{Collider, Geometry, RigidBody, Shape, Velocity},
-    render::{MeshData, MeshHandle, ParticleBurst, ParticleLook, Vertex},
+    render::{MaterialHandle, MeshData, MeshHandle, ParticleBurst, ParticleLook, Vertex},
+    scene::{LoadContext, Local, SaveContext, SceneComponent, SceneId},
     senses::Noise,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ASSETS,
     bullets::Surface,
+    online::{self, News},
     random::Random,
     systems::{ImpactSound, Lifetime},
 };
@@ -44,8 +46,54 @@ impl Default for Pane {
 }
 
 /// A piece that is still held by the frame.
-struct Stuck;
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Stuck;
 impl Component for Stuck {}
+
+/// A piece of a pane. Its mesh and collider are made from this.
+#[derive(Clone)]
+pub struct Shard {
+    /// The corners around its center.
+    outline: Vec<Vec2>,
+    thickness: f32,
+    material: MaterialHandle,
+}
+impl Component for Shard {}
+
+/// How a [`Shard`] is written in scene files.
+#[derive(Serialize, Deserialize)]
+#[serde(rename = "Shard", deny_unknown_fields)]
+pub struct ShardData {
+    outline: Vec<Vec2>,
+    thickness: f32,
+    /// One of the scene's materials.
+    material: String,
+}
+
+impl SceneComponent for Shard {
+    type Data = ShardData;
+
+    const MAKES: &'static [&'static str] = &["mesh", "collider"];
+
+    fn load(data: ShardData, context: &mut LoadContext) -> Result<Self, BoxError> {
+        if data.outline.len() < 3 {
+            return Err("a piece needs at least three corners".into());
+        }
+        Ok(Self {
+            outline: data.outline,
+            thickness: data.thickness,
+            material: context.material(&data.material)?,
+        })
+    }
+
+    fn save(&self, context: &SaveContext) -> Option<ShardData> {
+        Some(ShardData {
+            outline: self.outline.clone(),
+            thickness: self.thickness,
+            material: context.material_name(self.material)?,
+        })
+    }
+}
 
 pub struct Glass {
     breaking: Sound,
@@ -55,27 +103,36 @@ pub struct Glass {
     unused: Vec<MeshHandle>,
     /// How fast things were before the latest step.
     velocities: HashMap<Entity, Vec3>,
+    /// The panes of the host. When a guest gets to know that one has broken, it is gone
+    /// already.
+    panes: HashMap<NetId, (Transform, MaterialHandle)>,
     random: Random,
 }
 
 impl Glass {
     pub fn new(engine: &mut Engine) -> Result<Self, BoxError> {
-        let mut sound = |name| engine.load_sound(format!("{ASSETS}/sounds/{name}.wav"));
+        let mut sound = |name| engine.load_sound(engine.files.asset(format!("sounds/{name}.wav")));
         Ok(Self {
             breaking: sound("glass_break")?,
             landing: sound("hit_glass")?,
             shards: VecDeque::new(),
             unused: Vec::new(),
             velocities: HashMap::new(),
+            panes: HashMap::new(),
             random: Random::new(77),
         })
     }
 
     /// Breaks what was hit in the latest step.
-    pub fn update(&mut self, engine: &mut Engine) {
+    pub fn update(&mut self, engine: &mut Engine, scene: SceneId) {
         /// How much of its speed something keeps that breaks a pane.
         const KEPT: f32 = 0.75;
 
+        // Guests only take care of their own pieces.
+        let is_guest = engine.multiplayer.is_guest();
+        if is_guest {
+            self.remember_panes(engine);
+        }
         let mut hits = Vec::new();
         for collision in engine.physics.collisions() {
             let Some(impact) = collision.impact else {
@@ -85,7 +142,8 @@ impl Glass {
             for (entity, other) in [(a, b), (b, a)] {
                 let world = &engine.world;
                 let momentum = engine.physics.mass(other).unwrap_or(0.0) * impact.speed;
-                let pane = world.get::<Pane>(entity).map(|pane| pane.strength);
+                let pane = world.get::<Pane>(entity).filter(|_| !is_guest);
+                let pane = pane.map(|pane| pane.strength);
                 let stuck = world.get::<Stuck>(entity).map(|_| 0.5);
                 if pane.or(stuck).is_some_and(|strength| momentum > strength) {
                     hits.push((entity, other, impact.position));
@@ -99,7 +157,7 @@ impl Glass {
             }
             let velocity = self.velocities.get(&other).copied().unwrap_or_default();
             // It already bounced off, as if the pane had been a wall.
-            if self.shatter(engine, entity, point, velocity * 0.6)
+            if self.shatter(engine, scene, entity, point, velocity * 0.6)
                 && let Some(mut current) = engine.world.get_mut::<Velocity>(other)
                 && velocity != Vec3::ZERO
             {
@@ -118,7 +176,7 @@ impl Glass {
     }
 
     /// Breaks everything near an explosion.
-    pub fn blast(&mut self, engine: &mut Engine, center: Vec3) {
+    pub fn blast(&mut self, engine: &mut Engine, scene: SceneId, center: Vec3) {
         const RADIUS: f32 = 4.0;
         let mut panes = Vec::new();
         for (entity, _) in engine.world.query::<(Entity, &Pane)>().iter() {
@@ -135,7 +193,13 @@ impl Glass {
         for (entity, point) in panes {
             let away = point - center;
             let speed = 7.0 * (1.0 - away.length() / RADIUS);
-            self.shatter(engine, entity, point, away.normalize_or(Vec3::Y) * speed);
+            self.shatter(
+                engine,
+                scene,
+                entity,
+                point,
+                away.normalize_or(Vec3::Y) * speed,
+            );
         }
     }
 
@@ -144,6 +208,7 @@ impl Glass {
     pub fn shatter(
         &mut self,
         engine: &mut Engine,
+        scene: SceneId,
         entity: Entity,
         point: Vec3,
         push: Vec3,
@@ -159,8 +224,71 @@ impl Glass {
             return false;
         };
         let _ = world.despawn(entity);
+        let seed = self.random.between(0.0, 1e6) as u32;
+        if let Some(pane) = engine.multiplayer.net_id(entity) {
+            let news = News::Shatter {
+                pane,
+                point,
+                push,
+                seed,
+            };
+            online::tell(engine, &news);
+        }
+        self.break_up(engine, scene, &place, material, point, push, seed);
+        true
+    }
 
-        let sheet = Sheet::new(&place);
+    /// Breaks a pane that has just broken for the host.
+    pub fn shatter_known(
+        &mut self,
+        engine: &mut Engine,
+        scene: SceneId,
+        pane: NetId,
+        point: Vec3,
+        push: Vec3,
+        seed: u32,
+    ) {
+        if let Some((place, material)) = self.panes.remove(&pane) {
+            self.break_up(engine, scene, &place, material, point, push, seed);
+        }
+    }
+
+    fn remember_panes(&mut self, engine: &Engine) {
+        let world = &engine.world;
+        let mut query = world.query::<(Entity, &Mirrored, &Pane, &MeshRenderer)>();
+        for (entity, Mirrored(id), _, mesh) in query.iter() {
+            if let Some(place) = world_transform(world, entity) {
+                self.panes.insert(*id, (place, mesh.material));
+            }
+        }
+    }
+
+    /// Lets the own pieces fall that a bullet of someone has hit.
+    pub fn loosen_along(&mut self, engine: &mut Engine, from: Vec3, direction: Vec3, reach: f32) {
+        for _ in 0..4 {
+            let is_stuck = |entity| engine.world.get::<Stuck>(entity).is_some();
+            let physics = &engine.physics;
+            let Some(hit) = physics.raycast_where(from, direction, reach, is_stuck) else {
+                return;
+            };
+            self.loosen(engine, hit.entity);
+        }
+    }
+
+    /// Replaces a pane with its pieces.
+    #[expect(clippy::too_many_arguments)]
+    fn break_up(
+        &mut self,
+        engine: &mut Engine,
+        scene: SceneId,
+        place: &Transform,
+        material: MaterialHandle,
+        point: Vec3,
+        push: Vec3,
+        seed: u32,
+    ) {
+        self.random = Random::new(u64::from(seed) + 1);
+        let sheet = Sheet::new(place);
         let hit = sheet.flat(point);
         let pieces = crack(sheet.size, hit, &mut self.random);
         for piece in pieces {
@@ -180,32 +308,29 @@ impl Glass {
                 && distance > 0.3 * sheet.size.max_element()
                 && self.random.between(0.0, 1.0) < 0.5;
 
-            let outline: Vec<_> = piece.iter().map(|corner| *corner - center).collect();
-            let mesh = prism(&outline, sheet.thickness);
-            let corners = mesh.vertices.iter().map(|vertex| vertex.position).collect();
-            let shape = Shape::ConvexHull(Geometry::new(corners, Vec::new()));
-            let mesh = self.mesh(engine, &mesh);
+            let form = Shard {
+                outline: piece.iter().map(|corner| *corner - center).collect(),
+                thickness: sheet.thickness,
+                material,
+            };
             let transform = Transform {
                 translation: position,
                 rotation: sheet.rotation,
                 ..Default::default()
-            };
-            let collider = Collider {
-                density: 2500.0,
-                friction: 0.4,
-                bounciness: 0.1,
-                see_through: true,
-                ..Collider::new(shape)
             };
             let sound = ImpactSound {
                 sound: self.landing.clone(),
                 volume: 0.35,
                 speed: self.random.between(0.8, 1.3),
             };
-            let look = MeshRenderer { mesh, material };
-            let shard = (transform, look, collider, Surface::Glass, sound);
+            let shard = (transform, form.clone(), Surface::Glass, sound);
             let shard = engine.world.spawn(shard);
-            self.shards.push_back((mesh, shard));
+            engine.add_to_scene(shard, scene);
+            if engine.multiplayer.is_online() {
+                // Everyone has their own.
+                let _ = engine.world.insert(shard, Local);
+            }
+            self.build(engine, shard, &form);
             if holds {
                 let _ = engine.world.insert(shard, Stuck);
                 continue;
@@ -235,12 +360,15 @@ impl Glass {
             range: NOISE_RANGE,
             source: None,
         });
-        true
     }
 
     /// Lets a piece fall that was stuck.
     fn loosen(&mut self, engine: &mut Engine, shard: Entity) {
         let _ = engine.world.remove::<Stuck>(shard);
+        if engine.world.get::<Mirrored>(shard).is_some() {
+            // It is one from before, which the host moves.
+            return;
+        }
         let expires = Lifetime(self.random.between(25.0, 40.0));
         let velocity = Velocity {
             linear: self.vector() * 0.3,
@@ -249,11 +377,39 @@ impl Glass {
         let _ = engine.world.insert(shard, (loose(), velocity, expires));
     }
 
-    /// Removes all pieces.
-    pub fn clear(&mut self, engine: &mut Engine) {
-        for (mesh, shard) in self.shards.drain(..) {
-            let _ = engine.world.despawn(shard);
-            self.unused.push(mesh);
+    /// Gives a piece its look and its shape.
+    fn build(&mut self, engine: &mut Engine, shard: Entity, form: &Shard) {
+        let mesh = prism(&form.outline, form.thickness);
+        let corners = mesh.vertices.iter().map(|vertex| vertex.position).collect();
+        let shape = Shape::ConvexHull(Geometry::new(corners, Vec::new()));
+        let collider = Collider {
+            density: 2500.0,
+            friction: 0.4,
+            bounciness: 0.1,
+            see_through: true,
+            ..Collider::new(shape)
+        };
+        let look = MeshRenderer {
+            mesh: self.mesh(engine, &mesh),
+            material: form.material,
+        };
+        self.shards.push_back((look.mesh, shard));
+        let _ = engine.world.insert(shard, (look, collider));
+    }
+
+    /// Builds the pieces of a scene that was just loaded.
+    pub fn restore(&mut self, engine: &mut Engine) {
+        self.panes.clear();
+        let mut found: Vec<(Entity, Shard)> = {
+            let mut query = engine
+                .world
+                .query::<(Entity, &Shard, Option<&MeshRenderer>)>();
+            let shards = query.iter().filter(|(.., mesh)| mesh.is_none());
+            shards.map(|(e, shard, _)| (e, shard.clone())).collect()
+        };
+        found.sort_by_key(|(entity, _)| *entity);
+        for (entity, form) in found {
+            self.build(engine, entity, &form);
         }
     }
 

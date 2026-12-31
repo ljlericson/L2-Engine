@@ -7,4 +7,5 @@ publish.workspace = true
 [dependencies]
 env_logger.workspace = true
 l2_engine.workspace = true
+log.workspace = true
 serde.workspace = true

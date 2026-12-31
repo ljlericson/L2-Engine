@@ -17,6 +17,7 @@ use l2_render::{
     WindowSurface, wgpu,
 };
 use l2_ui::{Font, Interface, Theme, Ui};
+use serde::{Serialize, de::DeserializeOwned};
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
@@ -26,21 +27,26 @@ use winit::{
 };
 
 use crate::{
-    Acoustics, AutoResolution, Gamepads, Input, InputDevice, KeyCode, Model, Time,
+    Acoustics, AutoResolution, Gamepads, Input, InputDevice, Model, Time,
     animation::Animations,
     components::{self, Drawn},
+    crash,
     effects::Effects,
+    files::GameFiles,
     gui::Gui,
     hierarchy,
-    library::{Library, read_file},
+    library::{Library, absolute, read_file},
+    loading::Preload,
+    multiplayer::{Multiplayer, Parts},
     navigation::Navigation,
     physics::{Geometry, Physics},
     profiler::{self, Profiler, scope},
+    ragdoll::Feet,
     rope_meshes::RopeMeshes,
-    scene::{Resources, SaveError, SceneComponent, SceneId, Scenes},
+    scene::{Resources, SaveError, SceneComponent, SceneId, Scenes, format},
     senses::Noises,
     sound::SoundSources,
-    ui_input::{self, GamepadNavigation},
+    ui_input::{self, GamepadNavigation, Keyboard},
 };
 
 /// Any error, for games to report why they could not start.
@@ -54,7 +60,7 @@ pub enum EngineError {
     CreateWindow(#[from] winit::error::OsError),
     #[error(transparent)]
     Gpu(#[from] GpuError),
-    /// Returned by [`Game::new`].
+    /// Returned by [`Game::new`], or passed to [`Engine::fail`].
     #[error(transparent)]
     Game(BoxError),
 }
@@ -62,18 +68,24 @@ pub enum EngineError {
 #[derive(Clone, Debug)]
 pub struct WindowConfig {
     pub title: String,
+    /// The version of the game, for [crash reports](crate::crash). Usually
+    /// `env!("CARGO_PKG_VERSION")`.
+    pub version: String,
     /// Initial size in logical (DPI-independent) pixels.
     pub size: (u32, u32),
     /// Whether it covers the whole screen at first. See [`Engine::set_fullscreen`].
     pub fullscreen: bool,
+    pub files: GameFiles,
 }
 
 impl Default for WindowConfig {
     fn default() -> Self {
         Self {
             title: "L2-Engine".into(),
+            version: String::new(),
             size: (1280, 720),
             fullscreen: false,
+            files: GameFiles::default(),
         }
     }
 }
@@ -95,7 +107,8 @@ pub trait Game: Sized {
     /// Describes the menus and information on top of the scene; see
     /// [`l2_ui`](crate::ui). This runs once per frame, after `update`.
     ///
-    /// Clicks on them do not show up in [`Engine::input`].
+    /// Clicks on them do not show up in [`Engine::input`], and no keys do while the player
+    /// writes into a [text field](Ui::text_field).
     fn ui(&mut self, _engine: &mut Engine, _ui: &mut Ui) {}
 
     /// Shows windows and widgets for development on top of the game, using
@@ -120,6 +133,8 @@ pub trait Game: Sized {
 
 /// The engine services available to a game.
 pub struct Engine {
+    /// Where the game's files are.
+    pub files: GameFiles,
     pub world: World,
     pub physics: Physics,
     pub navigation: Navigation,
@@ -134,26 +149,36 @@ pub struct Engine {
     pub acoustics: Acoustics,
     pub effects: Effects,
     pub profiler: Profiler,
+    pub multiplayer: Multiplayer,
     /// Makes the user interface larger, in addition to the
     /// [`scale_factor`](Self::scale_factor).
     pub ui_scale: f32,
-    library: Library,
-    scenes: Scenes,
+    pub(crate) library: Library,
+    pub(crate) scenes: Scenes,
     reloaded: Vec<PathBuf>,
     /// By file.
     reload_errors: BTreeMap<PathBuf, String>,
-    interface: Interface,
+    pub(crate) interface: Interface,
+    /// Text for the clipboard.
+    copied: Option<String>,
     pub(crate) window: Arc<Window>,
     /// What was asked for, until the window has done it.
     wants_fullscreen: Option<bool>,
     pub(crate) cursor_captured: bool,
     exit: bool,
+    failure: Option<BoxError>,
 }
 
 impl Engine {
     /// Closes the game at the end of this frame.
     pub fn exit(&mut self) {
         self.exit = true;
+    }
+
+    /// Closes the game at the end of this frame because of an error that [`run`] will
+    /// return.
+    pub fn fail(&mut self, error: impl Into<BoxError>) {
+        self.failure = Some(error.into());
     }
 
     /// Whether the window covers the whole screen, or is about to. Players can also change
@@ -173,11 +198,35 @@ impl Engine {
         }
     }
 
+    /// Starts to load files on other threads, while the game goes on, for example with a
+    /// loading screen. Loading them in the usual way is quick after that.
+    ///
+    /// `paths` can be models, images, sounds, directories that contain such files, and
+    /// [scenes](crate::scene), whose own files are loaded.
+    ///
+    /// ```no_run
+    /// # fn example(engine: &mut l2_engine::Engine) -> Result<(), l2_engine::BoxError> {
+    /// let level = engine.files.asset("level.ron");
+    /// let preload = engine.preload([&level]);
+    /// // In every frame, until it is finished:
+    /// if preload.is_finished() {
+    ///     engine.load_scene(level)?;
+    /// } else {
+    ///     println!("{:.0} %", preload.progress() * 100.0);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn preload(&mut self, paths: impl IntoIterator<Item = impl AsRef<Path>>) -> Preload {
+        let paths: Vec<_> = paths.into_iter().map(|p| p.as_ref().to_owned()).collect();
+        self.library.preload(&paths)
+    }
+
     /// Loads a glTF model (`.gltf` or `.glb`) and uploads it. Loading the same file
     /// again returns the same model; this is true for textures and sounds as well.
     ///
     /// Relative paths start at the current directory. The game is blocked while
-    /// loading.
+    /// loading; see [`preload`](Self::preload).
     pub fn load_model(&mut self, path: impl AsRef<Path>) -> Result<Model, LoadError> {
         self.library.model(path.as_ref(), &mut self.renderer)
     }
@@ -249,7 +298,7 @@ impl Engine {
     /// directories are created.
     ///
     /// The file contains the entities that came from the scene, including those
-    /// spawned from its prefabs, but not what the game spawned in other ways. Of their
+    /// spawned from its prefabs, and what was [added](Self::add_to_scene) to it. Of their
     /// components, it has those that are [registered](Self::register_component).
     pub fn save_scene(&mut self, scene: SceneId, path: impl AsRef<Path>) -> Result<(), SaveError> {
         let resources = Resources {
@@ -257,7 +306,41 @@ impl Engine {
             renderer: &mut self.renderer,
         };
         self.scenes
-            .save(scene, path.as_ref(), &self.world, resources)
+            .save(scene, path.as_ref(), None, &self.world, resources)
+    }
+
+    /// Like [`save_scene`](Self::save_scene), together with whatever else the game has to
+    /// remember, such as where the player looks. Get it back with
+    /// [`scene_state`](Self::scene_state) after loading the file like any other scene.
+    pub fn save_game<T: Serialize>(
+        &mut self,
+        scene: SceneId,
+        path: impl AsRef<Path>,
+        state: &T,
+    ) -> Result<(), SaveError> {
+        let path = path.as_ref();
+        let state = format::to_text(state).map_err(|error| SaveError {
+            path: path.to_owned(),
+            error: std::io::Error::other(error),
+        })?;
+        let resources = Resources {
+            library: &mut self.library,
+            renderer: &mut self.renderer,
+        };
+        self.scenes
+            .save(scene, path, Some(state), &self.world, resources)
+    }
+
+    /// What was given to [`save_game`](Self::save_game). `None` if the scene's file is not a
+    /// saved game.
+    pub fn scene_state<T: DeserializeOwned>(&self, scene: SceneId) -> Result<Option<T>, LoadError> {
+        self.scenes.state(scene)
+    }
+
+    /// Makes an entity that the game has spawned a part of a scene. It will be saved with
+    /// it, and disappear when the scene is unloaded.
+    pub fn add_to_scene(&mut self, entity: Entity, scene: SceneId) {
+        self.scenes.add(entity, scene, &mut self.world);
     }
 
     /// Spawns an entity with the components of a scene's prefab and those in `bundle`,
@@ -344,6 +427,11 @@ impl Engine {
         self.profiler.show(ui, self.renderer.stats());
     }
 
+    /// Puts a text into the clipboard.
+    pub fn copy_text(&mut self, text: impl Into<String>) {
+        self.copied = Some(text.into());
+    }
+
     /// Changes the look of the user interface's widgets.
     pub fn set_ui_theme(&mut self, theme: Theme) {
         self.interface.theme = theme;
@@ -393,6 +481,20 @@ impl Engine {
             .set_cursor_visible(mouse && !self.cursor_captured);
     }
 
+    /// Multiplayer, and what it changes.
+    fn multiplayer(&mut self) -> (&mut Multiplayer, Parts<'_>) {
+        let parts = Parts {
+            world: &mut self.world,
+            physics: &mut self.physics,
+            scenes: &mut self.scenes,
+            resources: Resources {
+                library: &mut self.library,
+                renderer: &mut self.renderer,
+            },
+        };
+        (&mut self.multiplayer, parts)
+    }
+
     fn update_gamepads(&mut self, navigation: &mut GamepadNavigation, delta: Duration) {
         let Self {
             gamepads,
@@ -412,7 +514,19 @@ impl Engine {
 }
 
 /// Opens a window and runs the game until it exits.
+///
+/// Writes a [report](crate::crash) if the game crashes or returns an error.
 pub fn run<G: Game>(config: WindowConfig) -> Result<(), EngineError> {
+    crash::watch(&config.files, &config.title, &config.version);
+    let result = run_watched::<G>(config);
+    if let Err(error) = &result {
+        crash::report_error(error);
+    }
+    crash::finish();
+    result
+}
+
+fn run_watched<G: Game>(config: WindowConfig) -> Result<(), EngineError> {
     let event_loop = EventLoop::new()?;
     let mut app = App::<G> {
         config,
@@ -435,10 +549,12 @@ struct Running<G> {
     game: G,
     engine: Engine,
     gui: Gui,
+    keyboard: Keyboard,
     gamepad_navigation: GamepadNavigation,
     /// For which the cursor was shown or hidden.
     device: InputDevice,
     animations: Animations,
+    feet: Feet,
     sound_sources: SoundSources,
     ropes: RopeMeshes,
     scene: Scene,
@@ -476,12 +592,15 @@ impl<G: Game> ApplicationHandler for App<G> {
         let consumed = running
             .gui
             .window_event(&engine.window, &event, engine.cursor_captured);
-        let shift = [KeyCode::ShiftLeft, KeyCode::ShiftRight];
-        let shift = shift.iter().any(|key| engine.input.key_down(*key));
-        let free = !engine.cursor_captured;
-        let interface = &mut engine.interface;
         let consumed = listening
-            || ui_input::window_event(interface, &event, shift, free, consumed)
+            || ui_input::window_event(
+                &mut engine.interface,
+                &event,
+                &mut running.keyboard,
+                !engine.cursor_captured,
+                consumed,
+                || running.gui.clipboard_text(),
+            )
             || consumed;
         engine.input.window_event(&event, consumed && !listening);
         match event {
@@ -495,6 +614,8 @@ impl<G: Game> ApplicationHandler for App<G> {
             WindowEvent::RedrawRequested => {
                 if let Err(error) = running.frame() {
                     self.fail(event_loop, error);
+                } else if let Some(error) = running.engine.failure.take() {
+                    self.fail(event_loop, EngineError::Game(error));
                 } else if running.engine.exit {
                     event_loop.exit();
                 }
@@ -538,10 +659,16 @@ impl<G: Game> Running<G> {
         ));
         let (gpu, surface) =
             GpuContext::for_window(instance, window.clone(), window.inner_size().into())?;
+        let info = gpu.adapter.get_info();
+        let about = [&info.name, &info.driver, &info.driver_info].map(|s| s.trim());
+        crash::note("GPU", format!("{}, {:?}", about.join(", "), info.backend));
 
         let mut renderer = Renderer::new(&gpu, surface.format());
         renderer.set_quality(Quality::for_gpu(&gpu));
+        let mut library = Library::default();
+        library.assets = absolute(&config.files.asset(""));
         let mut engine = Engine {
+            files: config.files.clone(),
             world: World::new(),
             physics: Physics::new(),
             navigation: Navigation::default(),
@@ -555,16 +682,19 @@ impl<G: Game> Running<G> {
             acoustics: Acoustics::default(),
             effects: Effects::default(),
             profiler: Profiler::default(),
+            multiplayer: Multiplayer::new(format!("{} {}", config.title, config.version)),
             ui_scale: 1.0,
-            library: Library::default(),
+            library,
             scenes: Scenes::default(),
             reloaded: Vec::new(),
             reload_errors: BTreeMap::new(),
             interface: Interface::new(),
+            copied: None,
             window,
             wants_fullscreen: None,
             cursor_captured: false,
             exit: false,
+            failure: None,
         };
         engine.set_live_reload(cfg!(debug_assertions));
         let gui = Gui::new(&engine.window, &engine.renderer);
@@ -575,9 +705,11 @@ impl<G: Game> Running<G> {
             game,
             engine,
             gui,
+            keyboard: Keyboard::default(),
             gamepad_navigation: GamepadNavigation::default(),
             device: InputDevice::default(),
             animations: Animations::default(),
+            feet: Feet::default(),
             sound_sources: SoundSources::default(),
             ropes: RopeMeshes::default(),
             scene: Scene::default(),
@@ -623,11 +755,23 @@ impl<G: Game> Running<G> {
     }
 
     fn run_frame(&mut self, steps: u32) -> Result<(), EngineError> {
+        /// Long enough to make progress, and short enough to keep a frame rate.
+        const LOADING_TIME: Duration = Duration::from_millis(5);
+        let Engine {
+            library, renderer, ..
+        } = &mut self.engine;
+        library.receive(LOADING_TIME, renderer);
         self.engine.reload_changed();
+        {
+            let _scope = scope("multiplayer");
+            let (multiplayer, mut parts) = self.engine.multiplayer();
+            multiplayer.update(&mut parts);
+        }
         for _ in 0..steps {
             let _scope = scope("fixed updates");
             self.fixed_update();
         }
+        self.engine.multiplayer.flush();
         {
             let _scope = scope("update");
             self.game.update(&mut self.engine);
@@ -663,9 +807,15 @@ impl<G: Game> Running<G> {
         components::store_previous_transforms(&self.engine.world);
         self.engine.noises.step();
         {
+            let _scope = scope("multiplayer");
+            let (multiplayer, mut parts) = self.engine.multiplayer();
+            multiplayer.before_game(&mut parts);
+        }
+        {
             let _scope = scope("game");
             self.game.fixed_update(&mut self.engine);
         }
+        self.engine.multiplayer.after_game(&self.engine.world);
         hierarchy::despawn_orphans(&mut self.engine.world);
         let dt = self.engine.time.fixed_delta();
         {
@@ -680,10 +830,17 @@ impl<G: Game> Running<G> {
         }
         {
             let _scope = scope("animation");
-            self.animations.step(&mut self.engine.world, dt);
+            let Engine { world, physics, .. } = &mut self.engine;
+            self.animations.step(world, dt);
+            self.feet.step(world, physics, dt);
         }
-        let _scope = scope("physics");
-        self.engine.physics.step(&mut self.engine.world, dt);
+        {
+            let _scope = scope("physics");
+            self.engine.physics.step(&mut self.engine.world, dt);
+        }
+        let _scope = scope("multiplayer");
+        let (multiplayer, mut parts) = self.engine.multiplayer();
+        multiplayer.after_physics(&mut parts);
     }
 
     /// Starts what was played in this frame, for the listener of the last one.
@@ -719,6 +876,9 @@ impl<G: Game> Running<G> {
         let mut ui = engine.interface.start(engine.window_size(), scale);
         self.game.ui(engine, &mut ui);
         engine.interface.finish(ui, &mut engine.renderer);
+        if let Some(text) = engine.interface.take_copied().or(engine.copied.take()) {
+            self.gui.set_clipboard_text(text);
+        }
     }
 
     fn draw(&mut self) -> Result<(), EngineError> {

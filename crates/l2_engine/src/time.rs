@@ -2,6 +2,8 @@ use std::time::Duration;
 
 /// Simulation steps per second.
 const FIXED_RATE: u32 = 60;
+/// How long a fixed update is, in seconds.
+pub(crate) const FIXED_DELTA: f32 = 1.0 / FIXED_RATE as f32;
 
 /// Longest frame the simulation tries to catch up on. After a longer stall
 /// (a breakpoint, a hidden window) the game resumes rather than fast-forwarding,

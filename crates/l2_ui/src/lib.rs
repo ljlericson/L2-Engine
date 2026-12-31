@@ -21,16 +21,23 @@
 //! [`Interface`] remembers what has to last longer, such as which button is held.
 //! It lays out the elements, draws them on a canvas and handles input.
 //!
+//! Players can write into a [text field](Ui::text_field). The text itself belongs to the
+//! game; the interface only knows where the cursor is. Until the player is finished, the
+//! whole keyboard is for the field.
+//!
 //! Lengths are in points, which are one pixel large on ordinary screens and more
 //! on dense ones. Colors are linear, like everywhere else; see [`srgb`].
 
 mod atlas;
+mod edit;
 mod interface;
 mod style;
 mod text;
 mod ui;
 mod widgets;
 
+pub use edit::{Edit, Motion};
 pub use interface::{Interface, Navigation};
 pub use style::{Align, Anchor, Axis, Edges, Font, Justify, Length, Style, TextStyle, Theme, srgb};
 pub use ui::{Id, Response, Ui};
+pub use widgets::{FieldResponse, TextField};

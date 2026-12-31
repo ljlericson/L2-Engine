@@ -6,10 +6,12 @@ use glam::{DQuat, DVec3, EulerRot, Quat, Vec2, Vec3, Vec4};
 use l2_render::{ColorSpace, Decal, MeshData};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-use super::{LoadContext, Name, SaveContext, SceneComponent, component::ComponentType};
+use super::{
+    LoadContext, Name, SaveContext, SceneComponent, component::ComponentType, format::parse_part,
+};
 use crate::{
     BoxError, Light, MeshRenderer, ModelRenderer, SoundSource, Transform, ViewModel,
-    animation::{Animator, BoneAttachment},
+    animation::{AnimationEvents, Animator, BoneAttachment, FootPlacement},
     character::CharacterController,
     effects::{DecalRenderer, LiquidEmitter, ParticleEmitter},
     navigation::Navigator,
@@ -26,6 +28,8 @@ pub(super) fn component_types() -> Vec<ComponentType> {
         ComponentType::new::<MeshRenderer>("mesh"),
         ComponentType::new::<ModelRenderer>("model"),
         ComponentType::new::<Animator>("animation"),
+        ComponentType::new::<AnimationEvents>("animation_events"),
+        ComponentType::new::<FootPlacement>("foot_placement"),
         ComponentType::new::<Ragdoll>("ragdoll"),
         ComponentType::new::<CharacterController>("character"),
         ComponentType::new::<Navigator>("navigator"),
@@ -99,11 +103,7 @@ impl SceneComponent for Transform {
     type Data = TransformData;
 
     fn load(data: TransformData, _: &mut LoadContext) -> Result<Self, BoxError> {
-        Ok(Self {
-            translation: data.translation,
-            rotation: from_degrees(data.rotation),
-            scale: data.scale,
-        })
+        Ok(data.into())
     }
 
     fn save(&self, _: &SaveContext) -> Option<TransformData> {
@@ -111,7 +111,33 @@ impl SceneComponent for Transform {
     }
 }
 
+impl From<TransformData> for Transform {
+    fn from(data: TransformData) -> Self {
+        Self {
+            translation: data.translation,
+            rotation: from_degrees(data.rotation),
+            scale: data.scale,
+        }
+    }
+}
+
+impl From<Transform> for TransformData {
+    fn from(transform: Transform) -> Self {
+        Self::new(&transform)
+    }
+}
+
 impl TransformData {
+    pub(crate) fn read(text: &str) -> Option<Self> {
+        parse_part(text, text).ok()
+    }
+
+    /// All of it as text, even what is as usual.
+    pub(crate) fn complete(&self) -> String {
+        let [t, r, s] = [self.translation, self.rotation, self.scale].map(vector_text);
+        format!("(translation: {t}, rotation: {r}, scale: {s})")
+    }
+
     pub(super) fn new(transform: &Transform) -> Self {
         Self {
             translation: transform.translation,
@@ -121,6 +147,17 @@ impl TransformData {
     }
 }
 
+/// As short as possible, and exact to a tenth of a millimeter.
+pub(crate) fn number_text(value: f32) -> String {
+    let rounded = (f64::from(value) * 1e4).round() / 1e4 + 0.0;
+    format!("{rounded}")
+}
+
+pub(crate) fn vector_text(v: Vec3) -> String {
+    let [x, y, z] = v.to_array().map(number_text);
+    format!("({x}, {y}, {z})")
+}
+
 // Single precision is too coarse for things that are tilted by about 90 degrees.
 
 fn from_degrees(degrees: Vec3) -> Quat {
@@ -128,7 +165,7 @@ fn from_degrees(degrees: Vec3) -> Quat {
     DQuat::from_euler(EulerRot::YXZ, y, x, z).as_quat()
 }
 
-fn to_degrees(rotation: Quat) -> Vec3 {
+pub(crate) fn to_degrees(rotation: Quat) -> Vec3 {
     let (y, x, z) = rotation.as_dquat().normalize().to_euler(EulerRot::YXZ);
     // Far finer than anyone can see, and shows 30 rather than 30.000002. Adding zero
     // turns -0 into 0.
@@ -308,7 +345,8 @@ impl SceneComponent for Animator {
             clip: self.clip().to_owned(),
             speed: self.speed,
             looping: self.looping(),
-            time: self.time(),
+            // A mixture of clips begins again when the game asks for it.
+            time: if self.is_blend() { 0.0 } else { self.time() },
         })
     }
 }

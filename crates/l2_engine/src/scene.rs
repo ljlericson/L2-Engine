@@ -36,11 +36,13 @@
 //! ```
 //!
 //! The engine's components are called `name`, `transform`, `bone`, `mesh`, `model`,
-//! `animation`, `light`, `collider`, `rigid_body`, `velocity`, `joint`, `rope` and
-//! `sound_source`. They have the same fields as in Rust, and fields that are left out have
+//! `animation`, `animation_events`, `foot_placement`, `ragdoll`, `character`, `navigator`,
+//! `view_model`, `light`, `decal`, `particles`, `liquid`, `collider`, `rigid_body`,
+//! `velocity`, `joint`, `rope` and `sound_source`. They have the same fields as in Rust, and fields that are left out have
 //! their usual value. There are a few differences: rotations are in degrees around X, Y and
 //! Z, a scale can be a single number, and models and sounds are paths that start at the
-//! directory of the scene file. Games add their own with
+//! directory of the scene file, or at the game's [assets](crate::files) if they begin with
+//! `assets:`. Games add their own with
 //! [`Engine::register_component`](crate::Engine::register_component).
 //!
 //! # Doors and ropes
@@ -83,6 +85,14 @@
 //! add more. A child with the same `name` as one of the prefab's children is not a new
 //! one, but changes that child: `(prefab: "car", children: [(name: "door", transform: (…))])`.
 //!
+//! # Saved games
+//!
+//! [`Engine::save_game`](crate::Engine::save_game) writes a scene the way it is right now to
+//! another file, which can be loaded like any other scene. That includes what was spawned
+//! from prefabs. For other entities, call
+//! [`Engine::add_to_scene`](crate::Engine::add_to_scene). Whatever is not a component goes
+//! into the `state` of the file, which the engine does not look at.
+//!
 //! # Reloading
 //!
 //! In debug builds, a scene follows its file: save a change in an editor and it shows
@@ -90,12 +100,15 @@
 //! component, so everything else stays as the game has left it. Entities with a
 //! `name` are always recognized. Others are matched by how similar they are.
 //!
+//! There also is an [editor](crate::editor) that changes such files while showing the scene.
+//!
 //! If there is a mistake in the file, the scene stays as it is until that is fixed; see
 //! [`Engine::reload_errors`](crate::Engine::reload_errors).
 
 mod built_in;
 mod component;
-mod format;
+pub(crate) mod format;
+pub(crate) mod remote;
 #[cfg(test)]
 mod tests;
 
@@ -108,19 +121,21 @@ use std::{
 use l2_assets::{LoadError, LoadErrorKind};
 use l2_ecs::{Bundle, Component, Entity, World};
 use l2_render::{Material, MaterialHandle, Renderer};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub use built_in::MeshShape;
+pub(crate) use built_in::{TransformData, number_text, to_degrees, vector_text};
 pub use component::{LoadContext, SaveContext, SceneComponent};
+pub use remote::Local;
 
 use crate::{
     Transform,
     hierarchy::{Parent, forget_movement, world_transform},
     library::{Library, absolute, read_file},
+    loading,
     settings::write_file,
 };
-use built_in::TransformData;
-use component::{ComponentType, Insert, relative_path};
+use component::{ComponentType, Insert};
 use format::{EntityText, Fields, Problem, SceneText};
 
 /// Refers to a scene loaded with [`Engine::load_scene`](crate::Engine::load_scene).
@@ -140,6 +155,21 @@ impl Component for Name {}
 pub struct SaveError {
     pub path: PathBuf,
     pub error: std::io::Error,
+}
+
+/// Reads what was given to [`Engine::save_game`](crate::Engine::save_game) without loading the
+/// scene, for example to list all saved games. `None` if the file is not a saved game.
+pub fn saved_state<T: DeserializeOwned>(path: impl AsRef<Path>) -> Result<Option<T>, LoadError> {
+    let path = path.as_ref();
+    let file = read_file(path, String::from_utf8)?;
+    let state = format::parse(&file).and_then(|scene| {
+        let state = scene.state.map(|state| format::parse_part(&file, state));
+        state.transpose()
+    });
+    state.map_err(|problem| LoadError {
+        path: path.to_owned(),
+        kind: LoadErrorKind::Invalid(problem.to_string()),
+    })
 }
 
 /// Marks the entities that belong to a scene.
@@ -172,6 +202,8 @@ struct LoadedScene {
     entities: Vec<Tree>,
     /// The latest version of the file could not be used.
     outdated: bool,
+    /// It follows the [editor](crate::editor) instead of the file.
+    edited: bool,
 }
 
 /// What is in a file.
@@ -183,6 +215,8 @@ struct Contents {
     /// Each one only uses those before it.
     prefabs: Vec<(String, EntityData)>,
     entities: Vec<EntityData>,
+    /// What the game has added, as text.
+    state: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -255,6 +289,7 @@ impl Scenes {
             contents,
             entities,
             outdated: false,
+            edited: false,
         };
         self.loaded.insert(id, scene);
         Ok(id)
@@ -274,6 +309,7 @@ impl Scenes {
         scenes
             // Those that could not be loaded may have been waiting for another file.
             .filter(|(_, scene)| scene.outdated || changed.contains(&scene.path))
+            .filter(|(_, scene)| !scene.edited)
             .map(|(id, scene)| (*id, scene.path.clone()))
             .collect()
     }
@@ -284,13 +320,32 @@ impl Scenes {
         &mut self,
         id: SceneId,
         world: &mut World,
+        resources: Resources,
+    ) -> Result<(), LoadError> {
+        let Some(scene) = self.loaded.get(&id) else {
+            return Ok(());
+        };
+        let result = read_file(&scene.path, String::from_utf8);
+        let result = result.and_then(|file| self.update(id, &file, world, resources));
+        if let Some(scene) = self.loaded.get_mut(&id) {
+            scene.outdated = result.is_err();
+        }
+        result
+    }
+
+    /// Applies the differences to another version of the scene's file. In case of an error,
+    /// nothing changes.
+    pub fn update(
+        &mut self,
+        id: SceneId,
+        file: &str,
+        world: &mut World,
         mut resources: Resources,
     ) -> Result<(), LoadError> {
         let Some(mut scene) = self.loaded.remove(&id) else {
             return Ok(());
         };
-        let result = self.read(&scene.path, &scene.contents, &mut resources);
-        scene.outdated = result.is_err();
+        let result = self.read_text(&scene.path, file, &scene.contents, &mut resources);
         let result = result.map(|(contents, updates)| {
             apply_materials(updates, resources.renderer);
             let trees = std::mem::take(&mut scene.entities);
@@ -300,6 +355,51 @@ impl Scenes {
         });
         self.loaded.insert(id, scene);
         result
+    }
+
+    /// Whether a scene follows an editor instead of its file.
+    pub fn set_edited(&mut self, id: SceneId, edited: bool) {
+        if let Some(scene) = self.loaded.get_mut(&id) {
+            scene.edited = edited;
+        }
+    }
+
+    /// All entities from the scene's file, each after its parent, with their positions among
+    /// their siblings and those of their parents.
+    pub fn entities(&self, id: SceneId) -> Vec<(Vec<usize>, Entity)> {
+        fn collect(trees: &[Tree], place: &[usize], found: &mut Vec<(Vec<usize>, Entity)>) {
+            for (i, tree) in trees.iter().enumerate() {
+                let place = [place, &[i]].concat();
+                found.push((place.clone(), tree.entity));
+                collect(&tree.children, &place, found);
+            }
+        }
+        let mut found = Vec::new();
+        if let Some(scene) = self.loaded.get(&id) {
+            collect(&scene.entities, &[], &mut found);
+        }
+        found
+    }
+
+    /// The components that an entity has in the file, as uniform text in which nothing is
+    /// left out.
+    pub fn components(&self, id: SceneId, place: &[usize]) -> Vec<(String, String)> {
+        let find = || {
+            let (first, rest) = place.split_first()?;
+            let first = self.loaded.get(&id)?.contents.entities.get(*first)?;
+            rest.iter()
+                .try_fold(first, |data, index| data.children.get(*index))
+        };
+        let components = find().map(|data| &data.components);
+        let components = components.into_iter().flatten();
+        components
+            .map(|(name, value)| (name.clone(), value.text.clone()))
+            .collect()
+    }
+
+    /// The names of all types of components.
+    pub fn component_names(&self) -> impl Iterator<Item = &str> {
+        self.types.iter().map(|known| &*known.name)
     }
 
     /// Updates the entities of a scene, or the children of one entity.
@@ -425,12 +525,35 @@ impl Scenes {
         old: &Contents,
         resources: &mut Resources,
     ) -> Result<(Contents, MaterialUpdates), LoadError> {
+        let file = read_file(path, String::from_utf8)?;
+        self.read_text(path, &file, old, resources)
+    }
+
+    /// Like [`read`](Self::read), for text that may not be in the file yet.
+    fn read_text(
+        &self,
+        path: &Path,
+        file: &str,
+        old: &Contents,
+        resources: &mut Resources,
+    ) -> Result<(Contents, MaterialUpdates), LoadError> {
+        self.read_text_from(path, file, old, resources, false)
+    }
+
+    /// The text is `remote` if it comes from another computer.
+    fn read_text_from(
+        &self,
+        path: &Path,
+        file: &str,
+        old: &Contents,
+        resources: &mut Resources,
+        remote: bool,
+    ) -> Result<(Contents, MaterialUpdates), LoadError> {
         let error = |message: String| LoadError {
             path: path.to_owned(),
             kind: LoadErrorKind::Invalid(message),
         };
-        let file = read_file(path, String::from_utf8)?;
-        let parsed = format::parse(&file).map_err(|problem| error(problem.to_string()))?;
+        let parsed = format::parse(file).map_err(|problem| error(problem.to_string()))?;
         let directory = path.parent().unwrap_or(Path::new(""));
 
         let mut contents = Contents::default();
@@ -442,6 +565,7 @@ impl Scenes {
                     renderer: resources.renderer,
                     directory,
                     materials: &contents.handles,
+                    remote,
                 };
                 context.texture(&path, color_space)
             });
@@ -464,10 +588,11 @@ impl Scenes {
             renderer: resources.renderer,
             directory,
             materials: &contents.handles,
+            remote,
         };
         let mut reader = Reader {
             types: &self.types,
-            file: &file,
+            file,
             prefabs: Vec::new(),
             hint: "; prefabs can use those above them",
         };
@@ -483,14 +608,40 @@ impl Scenes {
             contents.entities.push(entity);
         }
         contents.prefabs = reader.prefabs;
+        contents.state = parsed.state.map(str::to_owned);
         Ok((contents, updates))
     }
 
-    /// Writes the current state of a scene's entities to a file.
+    pub fn add(&self, entity: Entity, scene: SceneId, world: &mut World) {
+        let origin = Origin {
+            scene,
+            prefab: None,
+            index: None,
+        };
+        // It may be despawned by now, or have been moved to another scene.
+        let _ = world.insert(entity, origin);
+    }
+
+    /// What the game has added to a file.
+    pub fn state<T: DeserializeOwned>(&self, id: SceneId) -> Result<Option<T>, LoadError> {
+        let Some(scene) = self.loaded.get(&id) else {
+            return Ok(None);
+        };
+        let state = scene.contents.state.as_deref();
+        let state = state.map(|state| format::parse_part(state, state));
+        state.transpose().map_err(|problem| LoadError {
+            path: scene.path.clone(),
+            kind: LoadErrorKind::Invalid(format!("state: {}", problem.message)),
+        })
+    }
+
+    /// Writes the current state of a scene's entities to a file. Without a new `state`, the
+    /// old one stays.
     pub fn save(
         &mut self,
         id: SceneId,
         path: &Path,
+        state: Option<String>,
         world: &World,
         mut resources: Resources,
     ) -> Result<(), SaveError> {
@@ -502,13 +653,15 @@ impl Scenes {
             let message = "the scene is not loaded";
             return Err(error(std::io::Error::other(message)));
         };
-        let mut save = || {
+        let save = || {
             let directory = path.parent().unwrap_or(Path::new(""));
             // An empty path means the current directory.
             let directory = std::path::absolute(directory.join("."))?;
             fs::create_dir_all(&directory)?;
             let directory = directory.canonicalize()?;
-            let (text, described) = self.describe(id, &scene, &directory, world, resources.library);
+            let library = &*resources.library;
+            let (mut text, described) = self.describe(id, &scene, &directory, world, library);
+            text.state = state.or_else(|| scene.contents.state.clone());
             write_file(path, &text.to_string())?;
 
             if absolute(path) == scene.path {
@@ -534,43 +687,22 @@ impl Scenes {
         world: &World,
         library: &Library,
     ) -> (SceneText, Vec<Described>) {
-        let Contents {
-            materials,
-            handles,
-            prefabs,
-            ..
-        } = &scene.contents;
-        let mut text = SceneText::default();
-
-        let old_directory = scene.path.parent().unwrap_or(Path::new(""));
-        for (name, material) in materials {
-            let material = material.clone().map_textures(|path| {
-                relative_path(directory, &absolute(&old_directory.join(path)))
-            });
-            match format::to_text(&material) {
-                Ok(material) => text.materials.push((name.clone(), material)),
-                Err(error) => log::warn!("material `{name}` is not saved: {error}"),
-            }
-        }
-
+        let mut text = SceneText {
+            materials: self.describe_materials(scene, directory, library),
+            ..Default::default()
+        };
         let context = SaveContext {
             library,
             directory,
-            materials: handles,
+            materials: &scene.contents.handles,
         };
-        let mut described_prefabs = Vec::new();
-        for (name, prefab) in prefabs {
-            // Paths can be different in the new file.
-            let mut world = World::new();
-            let Tree { entity, .. } = spawn(id, prefab, None, &mut world);
-            let describer = Describer::new(&self.types, id, &world, &context);
-            let prefab = describer.describe(entity);
-            text.prefabs
-                .push((name.clone(), prefab.to_text(&described_prefabs)));
-            described_prefabs.push((name.clone(), prefab));
+        let described_prefabs = self.describe_prefabs(id, scene, &context);
+        for (i, (name, prefab)) in described_prefabs.iter().enumerate() {
+            let prefab = prefab.to_text(&described_prefabs[..i]);
+            text.prefabs.push((name.clone(), prefab));
         }
 
-        let describer = Describer::new(&self.types, id, world, &context);
+        let describer = Describer::new(&self.types, members(id, world), world, &context);
         // Keep the order of the file. Entities that the game added follow after it.
         let mut entities = describer.roots();
         let order: BTreeMap<_, _> = scene.entities.iter().map(|t| t.entity).zip(0..).collect();
@@ -582,6 +714,46 @@ impl Scenes {
         let texts = entities.iter().map(|e| e.to_text(&described_prefabs));
         text.entities = texts.collect();
         (text, entities)
+    }
+
+    fn describe_materials(
+        &self,
+        scene: &LoadedScene,
+        directory: &Path,
+        library: &Library,
+    ) -> Vec<(String, String)> {
+        let mut described = Vec::new();
+        let old_directory = scene.path.parent().unwrap_or(Path::new(""));
+        for (name, material) in &scene.contents.materials {
+            let material = material.clone().map_textures(|path| {
+                let path = loading::resolve(&path, old_directory, &library.assets);
+                loading::describe(&absolute(&path), directory, &library.assets)
+            });
+            match format::to_text(&material) {
+                Ok(material) => described.push((name.clone(), material)),
+                Err(error) => log::warn!("material `{name}` is not saved: {error}"),
+            }
+        }
+
+        described
+    }
+
+    /// What entities from the prefabs are like at first.
+    fn describe_prefabs(
+        &self,
+        id: SceneId,
+        scene: &LoadedScene,
+        context: &SaveContext,
+    ) -> Vec<(String, Described)> {
+        let mut described = Vec::new();
+        for (name, prefab) in &scene.contents.prefabs {
+            // Paths can be different in the new file.
+            let mut world = World::new();
+            let Tree { entity, .. } = spawn(id, prefab, None, &mut world);
+            let describer = Describer::new(&self.types, members(id, &world), &world, context);
+            described.push((name.clone(), describer.describe(entity)));
+        }
+        described
     }
 }
 
@@ -689,11 +861,10 @@ struct Described {
 impl<'a> Describer<'a> {
     fn new(
         types: &'a [ComponentType],
-        id: SceneId,
+        members: Vec<Entity>,
         world: &'a World,
         context: &'a SaveContext<'a>,
     ) -> Self {
-        let members = members(id, world);
         let mut children: BTreeMap<_, _> = members.iter().map(|e| (*e, Vec::new())).collect();
         for entity in members {
             if let Some(parent) = world.get::<Parent>(entity)
@@ -745,9 +916,15 @@ impl<'a> Describer<'a> {
         let parent = self.world.get::<Parent>(entity);
         let alone = parent.is_some_and(|parent| !self.children.contains_key(&parent.0));
         let mut components = Vec::new();
+        let mut made = Vec::new();
+        for component in self.types {
+            if !component.makes.is_empty() && (component.has)(self.world, entity) {
+                made.extend(component.makes);
+            }
+        }
         for component in self.types {
             let name = &component.name;
-            if alone && name == "bone" {
+            if alone && name == "bone" || made.contains(&&**name) {
                 continue;
             }
             let text = (component.save)(self.world, entity, self.context);

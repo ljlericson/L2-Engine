@@ -21,7 +21,7 @@ use crate::{
     post::{PostProcessing, PostTargets, Source},
     scene::SkinInstance,
     shadows::{CASCADES, Cascades, ShadowMaps, bounding_sphere},
-    simplify::simplify,
+    simplify::MeshVersions,
     skinning::{GpuSkin, Skinning},
     solids::Solids,
     texture::{GpuTexture, TextureUploader},
@@ -454,7 +454,16 @@ impl Renderer {
     ///
     /// If the mesh has a skin whose length does not match the number of vertices.
     pub fn add_mesh(&mut self, mesh: &MeshData) -> MeshHandle {
-        self.meshes.push(self.upload_mesh(mesh));
+        self.add_mesh_versions(mesh, &MeshVersions::new(mesh))
+    }
+
+    /// Like [`add_mesh`](Self::add_mesh), with simpler versions that were made before.
+    ///
+    /// # Panics
+    ///
+    /// Like [`add_mesh`](Self::add_mesh).
+    pub fn add_mesh_versions(&mut self, mesh: &MeshData, versions: &MeshVersions) -> MeshHandle {
+        self.meshes.push(self.upload_mesh(mesh, versions));
         MeshHandle(self.meshes.len() as u32 - 1)
     }
 
@@ -464,11 +473,31 @@ impl Renderer {
     ///
     /// Like [`add_mesh`](Self::add_mesh).
     pub fn replace_mesh(&mut self, handle: MeshHandle, mesh: &MeshData) {
-        self.meshes[handle.0 as usize] = self.upload_mesh(mesh);
+        self.replace_mesh_versions(handle, mesh, &MeshVersions::new(mesh));
+    }
+
+    /// The box around a mesh, without the bones that it may follow. `None` if it is empty.
+    pub fn mesh_bounds(&self, handle: MeshHandle) -> Option<Bounds> {
+        self.meshes.get(handle.0 as usize)?.bounds
+    }
+
+    /// Like [`replace_mesh`](Self::replace_mesh), with simpler versions that were made
+    /// before.
+    ///
+    /// # Panics
+    ///
+    /// Like [`add_mesh`](Self::add_mesh).
+    pub fn replace_mesh_versions(
+        &mut self,
+        handle: MeshHandle,
+        mesh: &MeshData,
+        versions: &MeshVersions,
+    ) {
+        self.meshes[handle.0 as usize] = self.upload_mesh(mesh, versions);
         self.generation += 1;
     }
 
-    fn upload_mesh(&self, mesh: &MeshData) -> GpuMesh {
+    fn upload_mesh(&self, mesh: &MeshData, simpler: &MeshVersions) -> GpuMesh {
         let buffer = |label, contents, usage| {
             self.device
                 .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -494,9 +523,9 @@ impl Renderer {
             indices: 0..indices.len() as u32,
             error: 0.0,
         }];
-        for simpler in simplify(mesh) {
+        for simpler in &simpler.0 {
             let start = indices.len() as u32;
-            indices.extend(simpler.indices);
+            indices.extend(&simpler.indices);
             versions.push(MeshVersion {
                 indices: start..indices.len() as u32,
                 error: simpler.error,

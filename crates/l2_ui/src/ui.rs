@@ -1,12 +1,16 @@
 use std::{
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
+    ops::Range,
 };
 
 use glam::{Vec2, Vec4};
 use l2_render::{Rect, TextureHandle};
 
-use crate::{Anchor, Length, Style, TextStyle, Theme};
+use crate::{
+    Anchor, Length, Style, TextStyle, Theme,
+    edit::{Editor, Event, Outcome},
+};
 
 /// Recognizes an element from one frame to the next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -18,6 +22,11 @@ impl Id {
         parent.hash(&mut hasher);
         key.hash(&mut hasher);
         Self(hasher.finish())
+    }
+
+    #[cfg(test)]
+    pub fn for_tests() -> Self {
+        Self::new(None, "test")
     }
 }
 
@@ -55,6 +64,43 @@ pub(crate) struct Interaction {
     pub pressed: Vec<Id>,
     pub clicked: Vec<Id>,
     pub steps: i32,
+    /// The text field that the keyboard is for.
+    pub editing: Option<Id>,
+    /// That field, and others that were left since the previous frame.
+    pub editors: Vec<Editor>,
+    /// Text for the clipboard.
+    pub copied: Option<String>,
+}
+
+impl Interaction {
+    pub fn editor(&mut self) -> Option<&mut Editor> {
+        let id = self.editing?;
+        self.editors.iter_mut().find(|editor| editor.id == id)
+    }
+
+    /// Places a cursor in a text field.
+    pub fn edit(&mut self, id: Id) {
+        if self.editing != Some(id) {
+            self.stop_editing();
+            self.editing = Some(id);
+            if self.editor().is_none() {
+                self.editors.push(Editor::new(id));
+            }
+        }
+    }
+
+    pub fn stop_editing(&mut self) {
+        if let Some(editor) = self.editor() {
+            editor.composed.clear();
+        }
+        self.editing = None;
+    }
+
+    pub fn push(&mut self, event: Event) {
+        if let Some(editor) = self.editor() {
+            editor.events.push(event);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -64,12 +110,32 @@ pub(crate) enum Behavior {
     Interactive,
     /// Interactive, and uses left and right itself.
     Adjustable,
+    /// Interactive, and players can write into it.
+    Editable,
 }
 
 pub(crate) enum Content {
     Empty,
     Text(String, TextStyle),
     Image(TextureHandle, Vec4),
+    Line(Line),
+}
+
+/// The inside of a text field.
+pub(crate) struct Line {
+    /// The field.
+    pub id: Id,
+    /// Includes what is not finished yet.
+    pub text: String,
+    pub style: TextStyle,
+    /// Shown instead of an empty text.
+    pub placeholder: Option<(String, TextStyle)>,
+    pub selection: Range<usize>,
+    pub selection_color: Vec4,
+    /// A part with a line below.
+    pub composed: Range<usize>,
+    /// `None` unless this is being edited.
+    pub cursor: Option<usize>,
 }
 
 pub(crate) struct Element {
@@ -95,7 +161,7 @@ pub struct Ui {
     parent: usize,
     scope: Option<Id>,
     used: HashSet<Id>,
-    interaction: Interaction,
+    pub(crate) interaction: Interaction,
     size: Vec2,
 }
 
@@ -227,7 +293,46 @@ impl Ui {
         self.behaving(id, Behavior::Adjustable, style, contents)
     }
 
-    fn behaving<R>(
+    /// Whether the player is writing into this [text field](Self::text_field).
+    pub fn is_editing(&self, id: Id) -> bool {
+        self.interaction.editing == Some(id)
+    }
+
+    /// Lets the player write into a [text field](Self::text_field).
+    pub fn edit(&mut self, id: Id) {
+        self.interaction.edit(id);
+    }
+
+    /// Whether the element was there in the previous frame.
+    pub(crate) fn is_known(&self, id: Id) -> bool {
+        self.interaction.rects.contains_key(&id)
+    }
+
+    /// Does what the player did to a text.
+    pub(crate) fn apply_edits(
+        &mut self,
+        id: Id,
+        text: &mut String,
+        max_length: usize,
+    ) -> (Outcome, Option<Editor>) {
+        let interaction = &mut self.interaction;
+        let editor = interaction.editors.iter_mut().find(|e| e.id == id);
+        let Some(editor) = editor else {
+            return Default::default();
+        };
+        let mut outcome = editor.apply(text, max_length);
+        if let Some(copied) = outcome.copied.take() {
+            interaction.copied = Some(copied);
+        }
+        let editing = interaction.editing == Some(id);
+        (outcome, editing.then(|| editor.clone()))
+    }
+
+    pub(crate) fn line(&mut self, style: Style, line: Line) {
+        self.element(style, Content::Line(line));
+    }
+
+    pub(crate) fn behaving<R>(
         &mut self,
         id: Id,
         behavior: Behavior,

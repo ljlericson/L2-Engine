@@ -376,3 +376,178 @@ fn only_fonts_can_be_added() {
     // The family is already there.
     assert_eq!(interface.add_font(bold.to_vec()), Some(Font::default()));
 }
+
+/// Shows a text field at the top left, 200 pixels wide, and a button below.
+fn field(harness: &mut Harness, text: &mut String) -> crate::FieldResponse {
+    harness.frame(|ui| {
+        ui.modal(Style::default(), |ui| {
+            let options = crate::TextField {
+                width: 200.0.into(),
+                ..Default::default()
+            };
+            let response = ui.text_field_with("field", text, options);
+            ui.button("Button");
+            response
+        })
+    })
+}
+
+fn insert(text: &str) -> Edit {
+    Edit::Insert(text.into())
+}
+
+#[test]
+fn a_click_starts_writing_and_a_click_elsewhere_ends_it() {
+    let mut harness = Harness::new();
+    let mut text = "ab".to_owned();
+    assert!(!field(&mut harness, &mut text).editing);
+    harness.interface.edit(insert("nobody is writing"));
+
+    harness.interface.pointer_moved(Vec2::new(150.0, 15.0));
+    assert!(harness.interface.points_at_text());
+    // Behind the last letter.
+    harness.click(150.0, 15.0);
+    assert!(harness.interface.is_editing());
+    harness.interface.edit(insert("c"));
+    let response = field(&mut harness, &mut text);
+    assert!(response.editing && response.changed);
+    assert_eq!(text, "abc");
+    assert!(harness.interface.text_cursor().is_some());
+    assert!(!field(&mut harness, &mut text).changed);
+
+    // Before the first one.
+    harness.click(3.0, 15.0);
+    harness.interface.edit(insert("d"));
+    // This was still written into the field.
+    harness.click(300.0, 200.0);
+    let response = field(&mut harness, &mut text);
+    assert!(response.changed && !response.editing);
+    assert_eq!(text, "dabc");
+    assert!(!harness.interface.is_editing());
+    assert_eq!(harness.interface.text_cursor(), None);
+}
+
+#[test]
+fn dragging_and_double_clicks_select_text() {
+    let mut harness = Harness::new();
+    let mut text = "one two".to_owned();
+    field(&mut harness, &mut text);
+    harness.interface.pointer_moved(Vec2::new(150.0, 15.0));
+    harness.interface.pointer_pressed();
+    harness.interface.pointer_moved(Vec2::new(-50.0, 15.0));
+    harness.interface.pointer_released();
+    harness.interface.edit(Edit::Copy);
+    field(&mut harness, &mut text);
+    let copied = harness.interface.take_copied();
+    assert_eq!(copied.as_deref(), Some("one two"));
+    assert_eq!(harness.interface.take_copied(), None);
+
+    let mut cut = |clicks| {
+        // Not a part of the clicks before.
+        harness.click(300.0, 200.0);
+        let mut text = text.clone();
+        for _ in 0..clicks {
+            harness.click(20.0, 15.0);
+        }
+        harness.interface.edit(Edit::Cut);
+        field(&mut harness, &mut text);
+        text
+    };
+    assert_eq!(cut(1), "one two");
+    assert_eq!(cut(2), " two");
+    assert_eq!(cut(3), "");
+}
+
+#[test]
+fn the_keyboard_reaches_text_fields_and_leaves_them() {
+    let mut harness = Harness::new();
+    let mut text = "ab".to_owned();
+    field(&mut harness, &mut text);
+    harness.interface.navigate(Navigation::Next);
+    assert!(harness.interface.is_editing());
+    // Everything was selected.
+    harness.interface.edit(insert("c"));
+    harness.interface.edit(Edit::Submit);
+    assert!(!harness.interface.is_editing());
+    let response = field(&mut harness, &mut text);
+    assert!(response.changed && response.submitted && !response.editing);
+    assert_eq!(text, "c");
+    assert!(!field(&mut harness, &mut text).submitted);
+
+    harness.interface.navigate(Navigation::Confirm);
+    assert!(harness.interface.is_editing());
+    harness.interface.edit(Edit::Cancel);
+    assert!(field(&mut harness, &mut text).cancelled);
+
+    harness.interface.navigate(Navigation::Confirm);
+    harness.interface.navigate(Navigation::Down);
+    assert!(!harness.interface.is_editing());
+    assert_eq!(text, "c");
+}
+
+#[test]
+fn a_field_can_be_ready_at_once_and_is_forgotten_with_its_cursor() {
+    let mut harness = Harness::new();
+    let options = crate::TextField {
+        autofocus: true,
+        ..Default::default()
+    };
+    let mut text = String::new();
+    let mut show = |harness: &mut Harness| {
+        harness.frame(|ui| ui.text_field_with("chat", &mut text, options).editing)
+    };
+    assert!(show(&mut harness));
+    harness.interface.stop_editing();
+    assert!(!show(&mut harness));
+    harness.frame(|_| ());
+    assert!(show(&mut harness));
+    harness.frame(|_| ());
+    assert!(!harness.interface.is_editing());
+}
+
+#[test]
+fn long_text_scrolls_with_the_cursor() {
+    let mut harness = Harness::new();
+    let mut text = "many words ".repeat(10);
+    field(&mut harness, &mut text);
+    harness.interface.navigate(Navigation::Next);
+    let mut at = |edit| {
+        harness.interface.edit(edit);
+        field(&mut harness, &mut text);
+        let cursor = harness.interface.text_cursor().unwrap();
+        let line = harness.interface.lines.values().next().unwrap();
+        assert!(cursor.min.x >= line.rect.min.x - 1.0, "{cursor:?}");
+        assert!(cursor.max.x <= line.rect.max.x + 1.0, "{cursor:?}");
+        (cursor.min.x, line.scroll)
+    };
+    use crate::Motion::*;
+    let (end, scroll) = at(Edit::Move(End, false));
+    assert!(end > 180.0 && scroll > 200.0);
+    // The text only moves when the cursor would get out of sight.
+    let (x, same) = at(Edit::Move(WordLeft, false));
+    assert!(x < end && same == scroll);
+    assert_eq!(at(Edit::Move(Start, false)).1, 0.0);
+    at(Edit::Move(End, false));
+    assert_eq!(at(Edit::SelectAll).1, scroll);
+    assert_eq!(at(insert("short")).1, 0.0);
+}
+
+#[test]
+fn unfinished_text_is_shown_but_does_not_count() {
+    let mut harness = Harness::new();
+    let mut text = "ab".to_owned();
+    field(&mut harness, &mut text);
+    harness.click(150.0, 15.0);
+    field(&mut harness, &mut text);
+    let before = harness.interface.text_cursor().unwrap().min.x;
+    harness
+        .interface
+        .edit(Edit::Compose("にほ".into(), Some((6, 6))));
+    assert!(!field(&mut harness, &mut text).changed);
+    assert_eq!(text, "ab");
+    assert!(harness.interface.text_cursor().unwrap().min.x > before);
+    harness.interface.edit(Edit::Compose(String::new(), None));
+    harness.interface.edit(insert("日本"));
+    assert!(field(&mut harness, &mut text).changed);
+    assert_eq!(text, "ab日本");
+}

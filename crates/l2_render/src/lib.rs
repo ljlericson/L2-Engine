@@ -53,6 +53,7 @@ pub use scene::{
     Atmosphere, Clouds, LightInstance, MeshInstance, PointLight, Scene, SkinInstance, Sky, Sun,
     ToneMapping,
 };
+pub use simplify::MeshVersions;
 pub use solids::{Solid, SolidShape};
 pub use surface::{Acquired, WindowSurface};
 pub use texture::{ColorSpace, Sampling, TextureData, Wrap};

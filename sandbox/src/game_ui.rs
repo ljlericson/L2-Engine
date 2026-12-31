@@ -40,14 +40,25 @@ pub enum MenuPage {
         /// What the next key or button will be for.
         changing: Option<PlayerAction>,
     },
+    /// Saved games.
+    Saves,
+    /// Playing with others.
+    Online,
+    /// The game crashed the last time.
+    Crash,
 }
 
 impl Sandbox {
     /// Without a page, the menu is closed.
     pub fn set_menu(&mut self, engine: &mut Engine, page: Option<MenuPage>) {
+        if self.menu == Some(MenuPage::Crash) && page != self.menu {
+            self.close_crash();
+        }
         self.menu = page;
         let open = page.is_some();
-        engine.time.set_paused(open);
+        // The others do not stand still.
+        let is_online = engine.multiplayer.is_online() && !engine.multiplayer.is_joining();
+        engine.time.set_paused(open && !is_online);
         engine.set_cursor_captured(!open && !self.settings.panel_open);
     }
 
@@ -87,7 +98,8 @@ impl Sandbox {
     pub fn show_hud(&self, engine: &Engine, ui: &mut Ui) {
         self.show_clock(ui);
         if self.player.dead {
-            show_defeat(ui, &self.key(engine, PlayerAction::Fire));
+            let is_online = engine.multiplayer.is_online();
+            show_defeat(ui, &self.key(engine, PlayerAction::Fire), is_online);
             return;
         }
         if !self.player.flying {
@@ -137,6 +149,9 @@ impl Sandbox {
                 ui.container(dot, |_| {});
             };
             hint(ui, key, "throw ball");
+            if engine.multiplayer.is_online() {
+                hint(ui, |ui| ui.text("Enter", key_style(ui)), "talk");
+            }
             let menu = match engine.input.device() {
                 InputDevice::KeyboardAndMouse => Binding::Key(KeyCode::Escape),
                 InputDevice::Gamepad => Binding::Gamepad(GamepadButton::Start),
@@ -211,7 +226,9 @@ impl Sandbox {
         let health = self.player.entity;
         let health = health.and_then(|entity| engine.world.get::<Health>(entity));
         let amount = health.map_or(1.0, |health| health.amount());
-        if amount >= 1.0 && !is_fight(&engine.world) {
+        // Guests do not know what the enemies think.
+        let is_fight = engine.multiplayer.is_online() || is_fight(&engine.world);
+        if amount >= 1.0 && !is_fight {
             return;
         }
         let panel = Style {
@@ -269,7 +286,8 @@ impl Sandbox {
         };
         ui.modal(shade, |ui| {
             ui.container(panel, |ui| {
-                ui.text("Paused", title);
+                let is_online = engine.multiplayer.is_online();
+                ui.text(if is_online { "Menu" } else { "Paused" }, title);
                 let settings = &mut self.settings;
                 let mut clicked = false;
                 let row = Style::row(24.0);
@@ -315,18 +333,29 @@ impl Sandbox {
                     });
                 });
                 ui.container(Style::row(8.0), |ui| {
-                    if wide_button(ui, "Resume", 3) {
+                    if wide_button(ui, "Resume", 4) {
                         clicked = true;
                         self.set_menu(engine, None);
                     }
-                    if wide_button(ui, "Controls", 3) {
+                    if wide_button(ui, "Save and load", 4) {
+                        clicked = true;
+                        self.look_at_slots(engine);
+                        self.menu = Some(MenuPage::Saves);
+                    }
+                    if wide_button(ui, "Play with others", 4) {
+                        clicked = true;
+                        self.menu = Some(MenuPage::Online);
+                    }
+                    if wide_button(ui, "Controls", 4) {
                         clicked = true;
                         self.menu = Some(MenuPage::Controls {
                             device: engine.input.device(),
                             changing: None,
                         });
                     }
-                    if wide_button(ui, "Quit", 3) {
+                });
+                ui.container(Style::row(8.0), |ui| {
+                    if wide_button(ui, "Quit", 1) {
                         self.save_preferences(engine);
                         engine.exit();
                     }
@@ -367,7 +396,7 @@ pub fn menu_styles(ui: &Ui, width: f32) -> (Style, Style) {
     (shade, panel)
 }
 
-fn show_defeat(ui: &mut Ui, key: &str) {
+fn show_defeat(ui: &mut Ui, key: &str, is_online: bool) {
     let panel = Style {
         anchor: Some(Anchor::CENTER),
         align: Align::Center,
@@ -384,7 +413,8 @@ fn show_defeat(ui: &mut Ui, key: &str) {
     };
     ui.container(panel, |ui| {
         ui.text("You were shot", title);
-        ui.text(format!("{key} to start again"), muted(ui));
+        let what = if is_online { "continue" } else { "start again" };
+        ui.text(format!("{key} to {what}"), muted(ui));
     });
 }
 

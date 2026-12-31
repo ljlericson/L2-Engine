@@ -2,6 +2,10 @@
 
 A 3D game engine written in Rust on top of [wgpu](https://wgpu.rs).
 
+The [documentation](docs/README.md) explains how to make a game with it, and how the engine
+works inside. This page covers the sandbox, which is the example game, and the layout of the
+repository.
+
 ## Running
 
 On Linux, building needs the development files of ALSA for sound and of libudev for

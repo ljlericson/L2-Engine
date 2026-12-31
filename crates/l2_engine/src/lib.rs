@@ -1,4 +1,5 @@
-//! L2-Engine's main loop: window, input, timing, [`physics`], [parents and
+//! L2-Engine's main loop: window, input with [`controls`] that players can change, timing,
+//! [`settings`] that last, [`physics`], [parents and
 //! children](hierarchy), [characters that walk](character), are [animated](animation) and
 //! can [fall](ragdoll), their [way through the world](navigation) and their [senses],
 //! how the surroundings change [what the player hears](Acoustics), [smoke, sparks and liquids](effects), [scene files](scene), a
@@ -7,9 +8,12 @@
 mod acoustics;
 pub mod animation;
 mod app;
+mod binding;
 pub mod character;
 mod components;
+pub mod controls;
 pub mod effects;
+mod gamepad;
 mod gui;
 pub mod hierarchy;
 mod input;
@@ -22,6 +26,7 @@ pub mod ragdoll;
 mod resolution;
 pub mod scene;
 pub mod senses;
+pub mod settings;
 mod shared;
 mod sound;
 #[cfg(test)]
@@ -32,8 +37,12 @@ mod watcher;
 
 pub use acoustics::Acoustics;
 pub use app::{BoxError, Engine, EngineError, Game, WindowConfig, run};
+pub use binding::{
+    Binding, Direction, GamepadButton, GamepadStyle, InputDevice, Stick, UnknownBinding,
+};
 pub use components::{Light, MeshRenderer, ModelRenderer, PreviousTransform, Transform, ViewModel};
 pub use egui;
+pub use gamepad::Gamepads;
 pub use glam as math;
 pub use input::{Input, KeyCode, MouseButton};
 pub use l2_assets as assets;

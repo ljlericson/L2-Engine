@@ -3,17 +3,22 @@
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use l2_engine::{
-    Engine, KeyCode, PreviousTransform, Transform,
+    Engine, Input, InputDevice, PreviousTransform, Transform,
     audio::{Playback, Sound},
     character::CharacterController,
+    controls::Controls,
     ecs::Entity,
     math::{EulerRot, Quat, Vec2, Vec3},
     render::Camera,
     senses::Noise,
 };
 
+use crate::{actions::PlayerAction, preferences::ViewPreferences};
+
 /// Radians per unit of mouse motion.
 const LOOK_SPEED: f32 = 0.0022;
+/// Radians per second to the side and up, with a stick that is pushed all the way.
+const STICK_SPEED: Vec2 = Vec2::new(3.4, 2.2);
 /// Vertical, in radians.
 const FIELD_OF_VIEW: f32 = 1.08;
 
@@ -37,8 +42,11 @@ pub struct Player {
     pub aim: f32,
     /// From standing still (0) to running (1).
     pub running: f32,
-    /// How far the mouse has moved in this frame, in radians.
+    /// How far the view has turned in this frame, in radians to the right and down.
     pub look: Vec2,
+    /// With a gamepad, pressing the button once is enough to keep crouching or running.
+    crouching: bool,
+    keeps_running: bool,
     kick: Kick,
     /// How many steps were taken, which the head follows.
     strides: f32,
@@ -72,6 +80,8 @@ impl Player {
             aim: 0.0,
             running: 0.0,
             look: Vec2::ZERO,
+            crouching: false,
+            keeps_running: false,
             kick: Kick::default(),
             strides: 0.0,
             bob: 0.0,
@@ -155,25 +165,28 @@ impl Player {
     }
 
     /// Reads the input and moves the camera. Runs once per frame.
-    pub fn update(&mut self, engine: &mut Engine, aiming: bool) {
+    pub fn update(
+        &mut self,
+        engine: &mut Engine,
+        controls: &Controls<PlayerAction>,
+        view: &ViewPreferences,
+        aiming: bool,
+    ) {
         let dt = engine.time.delta().min(0.1);
-        let zoom = self.camera.fov_y / FIELD_OF_VIEW;
-        self.look = match engine.input.mouse_motion() {
-            motion if engine.cursor_captured() => motion * LOOK_SPEED * zoom,
-            _ => Vec2::ZERO,
-        };
+        self.look = look(engine, controls, view, dt);
+        self.look *= self.camera.fov_y / FIELD_OF_VIEW;
         self.yaw = (self.yaw - self.look.x).rem_euclid(TAU);
         // Stop just short of straight up and down.
         let limit = FRAC_PI_2 - 0.01;
         self.pitch = (self.pitch - self.look.y).clamp(-limit, limit);
 
-        if engine.input.key_just_pressed(KeyCode::KeyV) && !self.dead {
+        if controls.just_pressed(&engine.input, PlayerAction::Fly) && !self.dead {
             self.toggle_flying(engine);
         }
         if self.flying {
-            self.fly(engine, dt);
+            self.fly(engine, controls, dt);
         } else {
-            self.walk(engine, aiming);
+            self.walk(engine, controls, aiming);
         }
 
         if self.dead {
@@ -214,7 +227,7 @@ impl Player {
         }
     }
 
-    fn walk(&mut self, engine: &mut Engine, aiming: bool) {
+    fn walk(&mut self, engine: &mut Engine, controls: &Controls<PlayerAction>, aiming: bool) {
         let Some(entity) = self.entity else {
             return;
         };
@@ -236,23 +249,32 @@ impl Player {
         let Some(mut character) = engine.world.get_mut::<CharacterController>(entity) else {
             return;
         };
-        let keys = Vec3::new(
-            input.axis(KeyCode::KeyA, KeyCode::KeyD),
-            0.0,
-            input.axis(KeyCode::KeyW, KeyCode::KeyS),
-        );
-        let keys = if self.dead { Vec3::ZERO } else { keys };
-        character.crouch = input.key_down(KeyCode::ControlLeft) || input.key_down(KeyCode::KeyC);
-        let forward = keys.z < 0.0;
+        let way = match self.dead {
+            true => Vec3::ZERO,
+            false => direction(input, controls),
+        };
+        let forward = -way.z > 0.9 * way.x.abs();
+        let runs = controls.just_pressed(input, PlayerAction::Run);
+        let jumps = controls.just_pressed(input, PlayerAction::Jump) && !self.dead;
+        let crouches = controls.just_pressed(input, PlayerAction::Crouch);
+        if input.device() == InputDevice::Gamepad {
+            self.crouching = (self.crouching ^ crouches) && !runs && !jumps;
+            self.keeps_running = (self.keeps_running || runs) && !crouches;
+            self.keeps_running &= forward && way.length() > 0.5;
+        } else {
+            self.crouching = controls.down(input, PlayerAction::Crouch);
+            self.keeps_running = controls.down(input, PlayerAction::Run);
+        }
+        character.crouch = self.crouching;
         let speed = if character.is_crouched() {
             CROUCH_SPEED
-        } else if input.key_down(KeyCode::ShiftLeft) && forward && !aiming {
+        } else if self.keeps_running && forward && !aiming {
             RUN_SPEED
         } else {
             WALK_SPEED * if aiming { 0.6 } else { 1.0 }
         };
-        character.movement = Quat::from_rotation_y(self.yaw) * keys.normalize_or_zero() * speed;
-        if input.key_just_pressed(KeyCode::Space) && !self.dead {
+        character.movement = Quat::from_rotation_y(self.yaw) * way * speed;
+        if jumps {
             character.jump();
         }
         self.eyes = place.translation + Vec3::Y * character.eye_height(alpha);
@@ -263,20 +285,15 @@ impl Player {
         }
     }
 
-    fn fly(&mut self, engine: &Engine, dt: f32) {
+    fn fly(&mut self, engine: &Engine, controls: &Controls<PlayerAction>, dt: f32) {
         let input = &engine.input;
-        let direction = self.rotation()
-            * Vec3::new(
-                input.axis(KeyCode::KeyA, KeyCode::KeyD),
-                0.0,
-                input.axis(KeyCode::KeyW, KeyCode::KeyS),
-            )
-            + Vec3::Y * input.axis(KeyCode::KeyC, KeyCode::Space);
-        let speed = match input.key_down(KeyCode::ShiftLeft) {
+        let up = controls.axis(input, PlayerAction::Crouch, PlayerAction::Jump);
+        let way = self.rotation() * direction(input, controls) + Vec3::Y * up;
+        let speed = match controls.down(input, PlayerAction::Run) {
             true => FAST_FLY_SPEED,
             false => FLY_SPEED,
         };
-        self.eyes += direction.normalize_or_zero() * speed * dt;
+        self.eyes += way.clamp_length_max(1.0) * speed * dt;
         self.bob = 0.0;
         self.running = 0.0;
     }
@@ -335,6 +352,43 @@ impl Player {
         let limit = FRAC_PI_2 - 0.005;
         let pitch = (self.pitch + self.kick.angle.y).clamp(-limit, limit);
         Quat::from_euler(EulerRot::YXZ, self.yaw + self.kick.angle.x, pitch, 0.0)
+    }
+}
+
+/// Where the player wants to go, relative to the view. Slower than usual if it is shorter
+/// than 1.
+fn direction(input: &Input, controls: &Controls<PlayerAction>) -> Vec3 {
+    let way = Vec3::new(
+        controls.axis(input, PlayerAction::Left, PlayerAction::Right),
+        0.0,
+        controls.axis(input, PlayerAction::Forward, PlayerAction::Back),
+    );
+    way.clamp_length_max(1.0)
+}
+
+/// How far the mouse and the gamepad turn the view, in radians to the right and down.
+fn look(
+    engine: &Engine,
+    controls: &Controls<PlayerAction>,
+    view: &ViewPreferences,
+    dt: f32,
+) -> Vec2 {
+    let input = &engine.input;
+    let mouse = match engine.cursor_captured() {
+        true => input.mouse_motion() * LOOK_SPEED * view.mouse_speed,
+        false => Vec2::ZERO,
+    };
+    let stick = Vec2::new(
+        controls.axis(input, PlayerAction::LookLeft, PlayerAction::LookRight),
+        controls.axis(input, PlayerAction::LookUp, PlayerAction::LookDown),
+    );
+    let stick = stick.clamp_length_max(1.0);
+    // Pushing it only a little allows for aiming precisely.
+    let stick = stick * stick.length() * STICK_SPEED * view.stick_speed * dt;
+    let look = mouse + stick;
+    match view.inverted {
+        true => look * Vec2::new(1.0, -1.0),
+        false => look,
     }
 }
 

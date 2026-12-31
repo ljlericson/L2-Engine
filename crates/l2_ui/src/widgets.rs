@@ -18,7 +18,12 @@ impl Ui {
     /// Returns whether it was clicked. The label is also its key; see
     /// [`id`](Self::id).
     pub fn button(&mut self, label: &str) -> bool {
-        let id = self.id(label);
+        self.button_with_key(label, label)
+    }
+
+    /// A button whose label can change while it is selected.
+    pub fn button_with_key(&mut self, key: impl Hash, label: &str) -> bool {
+        let id = self.id(key);
         let response = self.response(id);
         let style = Style {
             padding: Edges::symmetric(18.0, 8.0),

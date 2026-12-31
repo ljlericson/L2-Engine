@@ -151,6 +151,16 @@ impl Interface {
         true
     }
 
+    /// Selects the first element of a modal if there is one and nothing is selected yet. Call
+    /// this in every frame while the player uses a gamepad.
+    pub fn select_any(&mut self) {
+        let mut ids = self.targets.iter().filter_map(|target| target.id);
+        let focused = self.interaction.focused;
+        if self.modal && !ids.clone().any(|id| Some(id) == focused) {
+            self.interaction.focused = ids.next();
+        }
+    }
+
     /// Begins a new frame for a screen of `size` pixels. A `scale` of 2 makes
     /// everything twice as large.
     pub fn start(&mut self, size: Vec2, scale: f32) -> Ui {
@@ -348,22 +358,35 @@ impl Interface {
 /// one farthest behind.
 fn neighbor(targets: &[&Target], current: Option<usize>, direction: Vec2) -> Option<usize> {
     let start = targets[current?].rect;
-    let center = |rect: Rect| (rect.min + rect.max) / 2.0;
+    // How far it is from one edge to the other, and how far aside. The latter is negative if
+    // they overlap when seen from here.
     let distance = |i: &usize| {
         let rect = targets[*i].rect;
-        let ahead = (center(rect) - center(start)).dot(direction);
-        // Prefer elements straight ahead, which overlap when seen from here.
         let gap = (rect.min - start.max).max(start.min - rect.max);
-        let aside = gap.max(Vec2::ZERO).dot(direction.perp().abs());
-        (ahead, ahead.abs() + 2.0 * aside)
+        let beyond = match direction.max_element() > 0.0 {
+            true => (rect.min - start.max).dot(direction),
+            false => (start.min - rect.max).dot(direction.abs()),
+        };
+        let aside = gap.dot(direction.perp().abs());
+        (beyond, aside)
     };
+    // They may touch each other.
     let others = (0..targets.len()).filter(|i| Some(*i) != current);
-    let ahead = others.clone().filter(|i| distance(i).0 > 1.0);
+    let ahead = others.clone().filter(|i| distance(i).0 > -1.0);
+    // Prefer elements straight ahead.
+    let cost = |i: &usize| match distance(i) {
+        (beyond, aside) if aside < 0.0 => beyond,
+        (beyond, aside) => beyond + 2.0 * aside + 10.0,
+    };
     ahead
-        .min_by(|a, b| distance(a).1.total_cmp(&distance(b).1))
+        .min_by(|a, b| cost(a).total_cmp(&cost(b)))
         .or_else(|| {
-            let behind = others.filter(|i| distance(i).0 < -1.0);
-            behind.min_by(|a, b| distance(a).0.total_cmp(&distance(b).0))
+            // Start again on the other side.
+            let size = |i: &usize| targets[*i].rect.size().dot(direction.abs());
+            let length = start.size().dot(direction.abs());
+            let behind = |i: &usize| -distance(i).0 - size(i) - length;
+            let row = others.filter(|i| behind(i) > -1.0 && distance(i).1 < 0.0);
+            row.min_by(|a, b| behind(b).total_cmp(&behind(a)))
         })
         .or(current)
 }

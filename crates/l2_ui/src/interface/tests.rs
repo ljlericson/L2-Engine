@@ -300,6 +300,50 @@ fn the_keyboard_works_in_modals_only() {
 }
 
 #[test]
+fn directions_lead_to_what_is_there() {
+    use Navigation::*;
+    let mut harness = Harness::new();
+    // Narrow buttons above wide ones, so that the centers are not above each other.
+    let frame = |harness: &mut Harness| -> Option<usize> {
+        harness.frame(|ui| {
+            let mut focused = None;
+            ui.modal(Style::default(), |ui| {
+                for (row, count, width) in [(0, 3, 30.0), (3, 2, 90.0)] {
+                    ui.container(Style::row(5.0), |ui| {
+                        for i in row..row + count {
+                            let id = ui.id(i);
+                            ui.interactive(id, sized(width, 20.0), |_| {});
+                            if ui.response(id).focused {
+                                focused = Some(i);
+                            }
+                        }
+                    });
+                }
+            });
+            focused
+        })
+    };
+    frame(&mut harness);
+    harness.interface.select_any();
+    assert_eq!(frame(&mut harness), Some(0));
+    for (direction, expected) in [
+        (Down, 3),
+        (Right, 4),
+        (Right, 3),
+        (Left, 4),
+        (Up, 2),
+        (Right, 0),
+        (Up, 3),
+    ] {
+        harness.interface.navigate(direction);
+        assert_eq!(frame(&mut harness), Some(expected), "{direction:?}");
+    }
+    // This keeps what is selected.
+    harness.interface.select_any();
+    assert_eq!(frame(&mut harness), Some(3));
+}
+
+#[test]
 fn elements_that_disappear_are_let_go() {
     let mut harness = Harness::new();
     let response = |harness: &mut Harness, shown: bool| -> Response {

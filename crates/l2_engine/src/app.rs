@@ -26,7 +26,7 @@ use winit::{
 };
 
 use crate::{
-    Acoustics, AutoResolution, Input, KeyCode, Model, Time,
+    Acoustics, AutoResolution, Gamepads, Input, InputDevice, KeyCode, Model, Time,
     animation::Animations,
     components::{self, Drawn},
     effects::Effects,
@@ -39,7 +39,7 @@ use crate::{
     scene::{Resources, SaveError, SceneComponent, SceneId, Scenes},
     senses::Noises,
     sound::SoundSources,
-    ui_input,
+    ui_input::{self, GamepadNavigation},
 };
 
 /// Any error, for games to report why they could not start.
@@ -121,6 +121,7 @@ pub struct Engine {
     pub navigation: Navigation,
     pub noises: Noises,
     pub input: Input,
+    pub gamepads: Gamepads,
     pub time: Time,
     /// Its [quality](Renderer::quality) starts with what [fits the GPU](Quality::for_gpu).
     pub renderer: Renderer,
@@ -359,7 +360,31 @@ impl Engine {
         if let Err(error) = result {
             log::warn!("could not change cursor capture: {error}");
         }
-        self.window.set_cursor_visible(!captured);
+        self.show_cursor();
+    }
+
+    /// The cursor is only in the way while playing with a gamepad.
+    fn show_cursor(&self) {
+        let mouse = self.input.device() == InputDevice::KeyboardAndMouse;
+        self.window
+            .set_cursor_visible(mouse && !self.cursor_captured);
+    }
+
+    fn update_gamepads(&mut self, navigation: &mut GamepadNavigation, delta: Duration) {
+        let Self {
+            gamepads,
+            input,
+            interface,
+            ..
+        } = self;
+        navigation.update(interface, delta.as_secs_f32());
+        gamepads.update(input, |binding, state| {
+            navigation.button(interface, binding, state)
+        });
+        if input.device() == InputDevice::Gamepad {
+            interface.pointer_left();
+            interface.select_any();
+        }
     }
 }
 
@@ -387,6 +412,9 @@ struct Running<G> {
     game: G,
     engine: Engine,
     gui: Gui,
+    gamepad_navigation: GamepadNavigation,
+    /// For which the cursor was shown or hidden.
+    device: InputDevice,
     animations: Animations,
     sound_sources: SoundSources,
     scene: Scene,
@@ -419,6 +447,8 @@ impl<G: Game> ApplicationHandler for App<G> {
             return;
         };
         let engine = &mut running.engine;
+        // Whatever is pressed now is meant for `Input::listen`.
+        let listening = engine.input.is_listening();
         let consumed = running
             .gui
             .window_event(&engine.window, &event, engine.cursor_captured);
@@ -426,9 +456,12 @@ impl<G: Game> ApplicationHandler for App<G> {
         let shift = shift.iter().any(|key| engine.input.key_down(*key));
         let free = !engine.cursor_captured;
         let interface = &mut engine.interface;
-        let consumed = ui_input::window_event(interface, &event, shift, free, consumed) || consumed;
-        engine.input.window_event(&event, consumed);
+        let consumed = listening
+            || ui_input::window_event(interface, &event, shift, free, consumed)
+            || consumed;
+        engine.input.window_event(&event, consumed && !listening);
         match event {
+            WindowEvent::Focused(false) => running.gamepad_navigation.stop(),
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
                 if let Some(surface) = &mut running.surface {
@@ -483,6 +516,7 @@ impl<G: Game> Running<G> {
             navigation: Navigation::default(),
             noises: Noises::default(),
             input: Input::default(),
+            gamepads: Gamepads::new(),
             time: Time::new(),
             renderer,
             auto_resolution: AutoResolution::default(),
@@ -509,6 +543,8 @@ impl<G: Game> Running<G> {
             game,
             engine,
             gui,
+            gamepad_navigation: GamepadNavigation::default(),
+            device: InputDevice::default(),
             animations: Animations::default(),
             sound_sources: SoundSources::default(),
             scene: Scene::default(),
@@ -536,6 +572,13 @@ impl<G: Game> Running<G> {
         }
         renderer.resolution_scale = auto_resolution.scale();
         profiler.start_frame(delta);
+        self.engine
+            .update_gamepads(&mut self.gamepad_navigation, delta);
+        let device = self.engine.input.device();
+        if device != self.device {
+            self.device = device;
+            self.engine.show_cursor();
+        }
         let result = self.run_frame(steps);
         self.engine.profiler.end_frame();
         self.engine.window.request_redraw();

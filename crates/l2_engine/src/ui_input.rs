@@ -7,6 +7,8 @@ use winit::{
     keyboard::{KeyCode, PhysicalKey},
 };
 
+use crate::{Binding, Direction, GamepadButton, Stick};
+
 /// Returns whether the event was meant for the interface, not for the game.
 ///
 /// The pointer is not `free` while the cursor is captured. Presses that something
@@ -59,6 +61,66 @@ pub(crate) fn window_event(
         _ => {}
     }
     false
+}
+
+/// Moves through a menu with a gamepad.
+#[derive(Default)]
+pub(crate) struct GamepadNavigation {
+    /// What is held down, and the seconds until it moves on.
+    held: Option<(Binding, Navigation, f32)>,
+}
+
+impl GamepadNavigation {
+    /// Returns whether a button was meant for the interface, not for the game.
+    pub fn button(
+        &mut self,
+        interface: &mut Interface,
+        binding: Binding,
+        state: ElementState,
+    ) -> bool {
+        /// In seconds.
+        const PAUSE: f32 = 0.4;
+        let direction = match binding {
+            Binding::Gamepad(GamepadButton::South) => Navigation::Confirm,
+            Binding::Gamepad(GamepadButton::Up) | Binding::Stick(Stick::Left, Direction::Up) => {
+                Navigation::Up
+            }
+            Binding::Gamepad(GamepadButton::Down)
+            | Binding::Stick(Stick::Left, Direction::Down) => Navigation::Down,
+            Binding::Gamepad(GamepadButton::Left)
+            | Binding::Stick(Stick::Left, Direction::Left) => Navigation::Left,
+            Binding::Gamepad(GamepadButton::Right)
+            | Binding::Stick(Stick::Left, Direction::Right) => Navigation::Right,
+            _ => return false,
+        };
+        if state == ElementState::Released {
+            self.held.take_if(|(held, ..)| *held == binding);
+            return false;
+        }
+        let used = interface.navigate(direction);
+        if used && direction != Navigation::Confirm {
+            self.held = Some((binding, direction, PAUSE));
+        }
+        used
+    }
+
+    /// Moves on if a direction is held for long enough.
+    pub fn update(&mut self, interface: &mut Interface, dt: f32) {
+        const INTERVAL: f32 = 0.11;
+        if let Some((_, direction, remaining)) = &mut self.held {
+            *remaining -= dt;
+            if *remaining <= 0.0 {
+                *remaining = INTERVAL;
+                if !interface.navigate(*direction) {
+                    self.held = None;
+                }
+            }
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.held = None;
+    }
 }
 
 fn navigation(key: KeyCode, shift: bool) -> Option<Navigation> {
@@ -177,5 +239,50 @@ mod tests {
         }
         assert!(!harness.button());
         assert!(!harness.interface.wants_pointer());
+    }
+
+    /// Shows three buttons in a menu, and returns the number of the one that was clicked.
+    fn menu(harness: &mut Harness) -> Option<usize> {
+        let mut ui = harness.interface.start(Vec2::splat(200.0), 1.0);
+        let mut clicked = None;
+        ui.modal(l2_ui::Style::default(), |ui| {
+            for i in 0..3 {
+                if ui.button_with_key(i, "Button") {
+                    clicked = Some(i);
+                }
+            }
+        });
+        harness.interface.finish(ui, &mut harness.renderer);
+        clicked
+    }
+
+    #[test]
+    fn a_gamepad_moves_through_menus_and_nowhere_else() {
+        let mut harness = Harness::new();
+        let mut pad = GamepadNavigation::default();
+        let down = Binding::Stick(Stick::Left, Direction::Down);
+        let south = Binding::Gamepad(GamepadButton::South);
+        assert!(!pad.button(&mut harness.interface, south, Pressed));
+        harness.interface.select_any();
+        assert!(!harness.button());
+
+        menu(&mut harness);
+        harness.interface.select_any();
+        harness.interface.select_any();
+        assert!(pad.button(&mut harness.interface, south, Pressed));
+        assert_eq!(menu(&mut harness), Some(0));
+        assert!(pad.button(&mut harness.interface, down, Pressed));
+        // Holding it moves on after a while.
+        for _ in 0..30 {
+            pad.update(&mut harness.interface, 1.0 / 60.0);
+        }
+        assert!(!pad.button(&mut harness.interface, down, Released));
+        for _ in 0..60 {
+            pad.update(&mut harness.interface, 1.0 / 60.0);
+        }
+        pad.button(&mut harness.interface, south, Pressed);
+        assert_eq!(menu(&mut harness), Some(2));
+        let start = Binding::Gamepad(GamepadButton::Start);
+        assert!(!pad.button(&mut harness.interface, start, Pressed));
     }
 }

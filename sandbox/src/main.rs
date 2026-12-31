@@ -1,6 +1,8 @@
 //! A small scene for trying out engine features.
 
+mod actions;
 mod bullets;
+mod controls_menu;
 mod debug_panel;
 mod enemies;
 mod game_ui;
@@ -8,6 +10,7 @@ mod glass;
 mod health;
 mod pistol;
 mod player;
+mod preferences;
 mod random;
 mod systems;
 
@@ -15,19 +18,23 @@ use std::{
     f32::consts::PI,
     path::{Path, PathBuf},
     process::ExitCode,
+    time::Duration,
 };
 
+use actions::PlayerAction;
 use bullets::Bullets;
 use debug_panel::{LampSettings, PeopleSettings, Settings};
 use enemies::{Enemies, Enemy, Target};
+use game_ui::MenuPage;
 use health::Health;
 use l2_engine::{
-    BoxError, Engine, Game, KeyCode, Light, MeshRenderer, Model, ModelRenderer, MouseButton,
-    SoundSource, Transform, WindowConfig,
+    Binding, BoxError, Engine, Game, GamepadButton, InputDevice, KeyCode, Light, MeshRenderer,
+    Model, ModelRenderer, MouseButton, SoundSource, Transform, WindowConfig,
     animation::Animator,
     assets::{LoadError, ModelData, load_model},
-    audio::{Group, Place, Playback, Sound},
+    audio::{Place, Playback, Sound},
     character::CharacterController,
+    controls::{Action, Controls},
     ecs::{Commands, Entity},
     egui,
     math::{Mat4, Vec2, Vec2Swizzles, Vec3, Vec4},
@@ -35,13 +42,15 @@ use l2_engine::{
     profiler,
     ragdoll::Ragdoll,
     render::{
-        Atmosphere, Camera, Canvas, Liquid, LiquidBurst, Material, PointLight, Rect, Scene, Sky,
+        Atmosphere, Camera, Canvas, Liquid, LiquidBurst, Material, PointLight, Quality, Rect,
+        Scene, Sky,
     },
     scene::SceneId,
     ui::Ui,
 };
 use pistol::Pistol;
 use player::Player;
+use preferences::{Preferences, ViewPreferences};
 use systems::Lamp;
 
 /// Meters per second.
@@ -101,8 +110,16 @@ struct Sandbox {
     /// An index into [`BALLS`].
     next_ball: usize,
     settings: Settings,
+    controls: Controls<PlayerAction>,
+    view: ViewPreferences,
+    /// What suits the GPU.
+    usual_quality: Quality,
+    /// What the file contains.
+    saved: Preferences,
+    /// Seconds until looking for something to save.
+    save_in: f32,
     /// The game stands still while the menu is open.
-    menu_open: bool,
+    menu: Option<MenuPage>,
     notice: Option<Notice>,
 }
 
@@ -130,7 +147,6 @@ impl Game for Sandbox {
         let scene = engine.load_scene(level.path())?;
 
         let music = engine.load_music(format!("{ASSETS}/sounds/music.ogg"))?;
-        engine.audio.set_group_volume(Group::Music, 0.36);
         engine.audio.play_music(&music, 3.0);
 
         let mut step = |i| engine.load_sound(format!("{ASSETS}/sounds/step_{i}.wav"));
@@ -149,9 +165,15 @@ impl Game for Sandbox {
             defeat: None,
             next_ball: 0,
             settings: Settings::default(),
-            menu_open: false,
+            controls: Controls::default(),
+            view: ViewPreferences::default(),
+            usual_quality: engine.renderer.quality(),
+            saved: Preferences::default(),
+            save_in: 0.0,
+            menu: None,
             notice: None,
         };
+        sandbox.load_preferences(engine);
         sandbox.prepare_scene(engine);
         Ok(sandbox)
     }
@@ -179,12 +201,14 @@ impl Game for Sandbox {
     }
 
     fn update(&mut self, engine: &mut Engine) {
-        if engine.input.key_just_pressed(KeyCode::Escape) {
-            self.set_menu_open(engine, !self.menu_open);
+        self.update_preferences(engine);
+        if self.update_menu(engine) {
+            // What was pressed for this does nothing else.
+            return;
         }
         if engine.input.key_just_pressed(KeyCode::F1) {
             self.settings.panel_open = !self.settings.panel_open;
-            if !self.menu_open {
+            if self.menu.is_none() {
                 engine.set_cursor_captured(!self.settings.panel_open);
             }
         }
@@ -196,35 +220,40 @@ impl Game for Sandbox {
         if engine.input.key_just_pressed(KeyCode::F9) {
             self.open(engine, Level::Saved);
         }
-        if self.menu_open {
+        if self.menu.is_some() {
             return;
         }
 
-        let captured = engine.cursor_captured();
-        let aiming = engine.input.mouse_down(MouseButton::Right);
-        let aiming = aiming && captured && !self.pistol.is_reloading();
-        self.player.update(engine, aiming);
-        self.pistol
-            .update(engine, self.scene, &mut self.player, &mut self.bullets);
+        let playing = is_playing(engine);
+        let aiming = self.controls.down(&engine.input, PlayerAction::Aim);
+        let aiming = aiming && playing && !self.pistol.is_reloading();
+        self.player
+            .update(engine, &self.controls, &self.view, aiming);
+        self.pistol.update(
+            engine,
+            self.scene,
+            &mut self.player,
+            &self.controls,
+            &mut self.bullets,
+        );
         self.update_defeat(engine);
         if self.player.dead {
             return;
         }
         // This click does not fire the pistol yet.
-        if !captured && engine.input.mouse_just_pressed(MouseButton::Left) {
+        if !playing && engine.input.mouse_just_pressed(MouseButton::Left) {
             engine.set_cursor_captured(true);
         }
-        if engine.input.key_just_pressed(KeyCode::KeyT) {
-            self.throw_crate(engine);
-        }
-        if engine.input.key_just_pressed(KeyCode::KeyF) {
-            self.throw_ball(engine);
-        }
-        if engine.input.key_just_pressed(KeyCode::KeyE) {
-            self.shove(engine);
-        }
-        if engine.input.key_just_pressed(KeyCode::KeyG) {
-            self.blast(engine);
+        let started = PlayerAction::ALL.iter().copied();
+        let started = started.filter(|action| self.controls.just_pressed(&engine.input, *action));
+        for action in started.collect::<Vec<_>>() {
+            match action {
+                PlayerAction::ThrowCrate => self.throw_crate(engine),
+                PlayerAction::ThrowBall => self.throw_ball(engine),
+                PlayerAction::Shove => self.shove(engine),
+                PlayerAction::Blast => self.blast(engine),
+                _ => {}
+            }
         }
         self.splash(engine);
 
@@ -237,10 +266,10 @@ impl Game for Sandbox {
     }
 
     fn ui(&mut self, engine: &mut Engine, ui: &mut Ui) {
-        if self.menu_open {
-            self.show_menu(engine, ui);
-        } else {
-            self.show_hud(engine, ui);
+        match self.menu {
+            Some(MenuPage::Main) => self.show_menu(engine, ui),
+            Some(MenuPage::Controls { .. }) => self.show_controls(engine, ui),
+            None => self.show_hud(engine, ui),
         }
         self.show_messages(engine, ui);
     }
@@ -279,10 +308,15 @@ impl Game for Sandbox {
         if let Some(health) = health.filter(|_| !self.player.flying) {
             health.draw(self.player.yaw(), engine.window_size(), &mut scene.canvas);
         }
-        if !self.menu_open && !self.player.dead {
+        if self.menu.is_none() && !self.player.dead {
             draw_crosshair(engine, 1.0 - self.player.aim, &mut scene.canvas);
         }
     }
+}
+
+/// Whether the player controls the character, rather than the cursor.
+fn is_playing(engine: &Engine) -> bool {
+    engine.cursor_captured() || engine.input.device() == InputDevice::Gamepad
 }
 
 /// Four lines around the center, so that it stays visible. They disappear while aiming.
@@ -431,12 +465,36 @@ impl Sandbox {
         })
     }
 
+    /// Opens and closes the menu. Returns whether that was so.
+    fn update_menu(&mut self, engine: &mut Engine) -> bool {
+        let input = &engine.input;
+        let start = input.just_pressed(Binding::Gamepad(GamepadButton::Start));
+        let escape = input.key_just_pressed(KeyCode::Escape);
+        let back = escape || input.just_pressed(Binding::Gamepad(GamepadButton::East));
+        let page = match self.menu {
+            None if engine.gamepads.was_unplugged() => {
+                self.notify("The gamepad was unplugged".into());
+                Some(MenuPage::Main)
+            }
+            None if start || escape => Some(MenuPage::Main),
+            Some(_) if start => None,
+            Some(MenuPage::Main) if back => None,
+            Some(MenuPage::Controls { .. }) if back => Some(MenuPage::Main),
+            _ => return false,
+        };
+        self.set_menu(engine, page);
+        true
+    }
+
     fn update_health(&mut self, engine: &mut Engine, dt: f32) {
         let health = self.player.entity;
         let health = health.and_then(|entity| engine.world.get_mut::<Health>(entity));
         let Some(mut health) = health else {
             return;
         };
+        if health.was_just_hurt() {
+            engine.gamepads.rumble(1.0, 0.4, Duration::from_millis(220));
+        }
         health.update(dt);
         if health.is_dead() && !self.player.dead && !self.player.flying {
             self.player.dead = true;
@@ -451,8 +509,9 @@ impl Sandbox {
         };
         *seconds += engine.time.delta();
         let input = &engine.input;
-        let wants =
-            input.mouse_just_pressed(MouseButton::Left) || input.key_just_pressed(KeyCode::Enter);
+        let wants = [PlayerAction::Fire, PlayerAction::Jump];
+        let wants = wants.map(|action| self.controls.just_pressed(input, action));
+        let wants = wants.contains(&true) || input.key_just_pressed(KeyCode::Enter);
         // Not with the last shot.
         if *seconds > 1.0 && wants {
             self.open(engine, self.level);
@@ -542,7 +601,7 @@ impl Sandbox {
     fn splash(&self, engine: &mut Engine) {
         /// In liters per second.
         const FLOW: f32 = 2.5;
-        if !engine.input.key_down(KeyCode::KeyH) {
+        if !self.controls.down(&engine.input, PlayerAction::Water) {
             return;
         }
         let Camera {
@@ -556,7 +615,10 @@ impl Sandbox {
             velocity: rotation * Vec3::new(0.12, 0.7, -4.6),
             spread: 0.08,
         });
-        if engine.input.key_just_pressed(KeyCode::KeyH) {
+        if self
+            .controls
+            .just_pressed(&engine.input, PlayerAction::Water)
+        {
             let playback = Playback {
                 volume: 0.5,
                 ..Default::default()

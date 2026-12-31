@@ -1,10 +1,13 @@
+use serde::{Deserialize, Serialize};
+
 use crate::GpuContext;
 
 /// How much work the renderer puts into a picture.
 ///
 /// Start with one of the presets, from [`LOW`](Self::LOW) for processors with built-in
 /// graphics to [`HIGH`](Self::HIGH).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Quality {
     /// The share of the screen's width and height in which the scene is drawn, from 0.25 to
     /// 1. It is then enlarged to fill the screen. This has the largest effect of all. The

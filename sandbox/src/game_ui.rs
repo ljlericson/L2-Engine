@@ -1,7 +1,7 @@
 //! The menu and the information on top of the scene.
 
 use l2_engine::{
-    Engine,
+    Binding, Engine, GamepadButton, InputDevice, KeyCode, Stick,
     audio::{Audio, Group, Playback},
     math::Vec4,
     ui::{Align, Anchor, Edges, Justify, Length, Style, TextStyle, Ui, srgb},
@@ -9,44 +9,92 @@ use l2_engine::{
 
 use crate::{
     BALLS, Sandbox,
+    actions::PlayerAction,
     debug_panel::{PRESETS, clock},
     enemies::is_fight,
     health::Health,
+    is_playing,
     pistol::MAGAZINE,
 };
 
-const HINTS: [(&str, &str); 11] = [
-    ("WASD", "walk"),
-    ("Shift", "run"),
-    ("Space", "jump"),
-    ("C", "crouch"),
-    ("Mouse", "aim, fire"),
-    ("R", "reload"),
-    ("E", "shove"),
-    ("G", "blast"),
-    ("H", "water"),
-    ("T", "throw crate"),
-    ("V", "fly"),
+const HINTS: [(PlayerAction, &str); 11] = [
+    (PlayerAction::Run, "run"),
+    (PlayerAction::Jump, "jump"),
+    (PlayerAction::Crouch, "crouch"),
+    (PlayerAction::Fire, "fire"),
+    (PlayerAction::Aim, "aim"),
+    (PlayerAction::Reload, "reload"),
+    (PlayerAction::Shove, "shove"),
+    (PlayerAction::Blast, "blast"),
+    (PlayerAction::Water, "water"),
+    (PlayerAction::ThrowCrate, "throw crate"),
+    (PlayerAction::Fly, "fly"),
 ];
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum MenuPage {
+    Main,
+    /// The keys and buttons.
+    Controls {
+        device: InputDevice,
+        /// What the next key or button will be for.
+        changing: Option<PlayerAction>,
+    },
+}
+
 impl Sandbox {
-    pub fn set_menu_open(&mut self, engine: &mut Engine, open: bool) {
-        self.menu_open = open;
+    /// Without a page, the menu is closed.
+    pub fn set_menu(&mut self, engine: &mut Engine, page: Option<MenuPage>) {
+        self.menu = page;
+        let open = page.is_some();
         engine.time.set_paused(open);
         engine.set_cursor_captured(!open && !self.settings.panel_open);
+    }
+
+    /// The first key or button for an action, on the device that is in use.
+    fn key(&self, engine: &Engine, action: PlayerAction) -> String {
+        let device = engine.input.device();
+        let mut bindings = self.controls.bindings(action).iter();
+        let binding = bindings.find(|binding| binding.device() == device);
+        binding.map_or("–".into(), |b| b.label(engine.gamepads.style()))
+    }
+
+    /// The keys for walking, or the stick.
+    fn walking_keys(&self, engine: &Engine) -> String {
+        let actions = [
+            PlayerAction::Forward,
+            PlayerAction::Left,
+            PlayerAction::Back,
+            PlayerAction::Right,
+        ];
+        let sticks = [Stick::Left, Stick::Right].into_iter().find(|stick| {
+            let on_stick = |b: &Binding| matches!(b, Binding::Stick(other, _) if other == stick);
+            let bound = |action| self.controls.bindings(action).iter().any(on_stick);
+            actions.into_iter().all(bound)
+        });
+        match sticks {
+            Some(stick) if engine.input.device() == InputDevice::Gamepad => {
+                format!("{stick:?} stick")
+            }
+            _ => {
+                let keys = actions.map(|action| self.key(engine, action));
+                let short = keys.iter().all(|key| key.chars().count() == 1);
+                keys.join(if short { "" } else { " " })
+            }
+        }
     }
 
     pub fn show_hud(&self, engine: &Engine, ui: &mut Ui) {
         self.show_clock(ui);
         if self.player.dead {
-            show_defeat(ui);
+            show_defeat(ui, &self.key(engine, PlayerAction::Fire));
             return;
         }
         if !self.player.flying {
-            self.show_ammunition(ui);
+            self.show_ammunition(engine, ui);
             self.show_health(engine, ui);
         }
-        if !engine.cursor_captured() {
+        if !is_playing(engine) {
             let note = Style {
                 anchor: Some(Anchor::CENTER),
                 margin: Edges {
@@ -70,8 +118,11 @@ impl Sandbox {
             ..Style::row(18.0)
         };
         ui.container(bar, |ui| {
-            for (key, action) in HINTS {
-                hint(ui, |ui| ui.text(key, key_style(ui)), action);
+            let walking = self.walking_keys(engine);
+            hint(ui, |ui| ui.text(walking, key_style(ui)), "walk");
+            for (action, text) in HINTS {
+                let key = self.key(engine, action);
+                hint(ui, |ui| ui.text(key, key_style(ui)), text);
             }
             let (_, color) = BALLS[self.next_ball];
             let dot = Style {
@@ -82,11 +133,16 @@ impl Sandbox {
                 ..Default::default()
             };
             let key = |ui: &mut Ui| {
-                ui.text("F", key_style(ui));
+                ui.text(self.key(engine, PlayerAction::ThrowBall), key_style(ui));
                 ui.container(dot, |_| {});
             };
             hint(ui, key, "throw ball");
-            hint(ui, |ui| ui.text("Esc", key_style(ui)), "menu");
+            let menu = match engine.input.device() {
+                InputDevice::KeyboardAndMouse => Binding::Key(KeyCode::Escape),
+                InputDevice::Gamepad => Binding::Gamepad(GamepadButton::Start),
+            };
+            let menu = menu.label(engine.gamepads.style());
+            hint(ui, |ui| ui.text(menu, key_style(ui)), "menu");
         });
     }
 
@@ -120,7 +176,7 @@ impl Sandbox {
         });
     }
 
-    fn show_ammunition(&self, ui: &mut Ui) {
+    fn show_ammunition(&self, engine: &Engine, ui: &mut Ui) {
         let rounds = self.pistol.rounds();
         let panel = Style {
             anchor: Some(Anchor::BOTTOM_RIGHT),
@@ -143,7 +199,7 @@ impl Sandbox {
             ui.text(rounds.to_string(), count);
             let note = match rounds {
                 _ if self.pistol.is_reloading() => "reloading".to_owned(),
-                0 => "R to reload".to_owned(),
+                0 => format!("{} to reload", self.key(engine, PlayerAction::Reload)),
                 _ => format!("of {MAGAZINE}"),
             };
             ui.text(note, muted(ui));
@@ -204,21 +260,7 @@ impl Sandbox {
     }
 
     pub fn show_menu(&mut self, engine: &mut Engine, ui: &mut Ui) {
-        let shade = Style {
-            align: Align::Center,
-            justify: Justify::Center,
-            background: Vec4::new(0.0, 0.0, 0.0, 0.5),
-            ..Default::default()
-        };
-        let panel = Style {
-            width: 620.0.into(),
-            max_width: Length::Fraction(0.9),
-            padding: Edges::all(24.0),
-            align: Align::Stretch,
-            border_color: srgb(0x3b4658),
-            border_width: 1.0,
-            ..ui.theme.panel
-        };
+        let (shade, panel) = menu_styles(ui, 620.0);
         let title = TextStyle {
             size: 28.0,
             weight: 600,
@@ -258,27 +300,59 @@ impl Sandbox {
                 clicked |= ui.checkbox(&label, &mut auto.enabled);
                 clicked |= ui.checkbox("Debug window (F1)", &mut settings.panel_open);
                 ui.container(Style::row(8.0), |ui| {
-                    if wide_button(ui, "Resume") {
+                    if wide_button(ui, "Resume", 3) {
                         clicked = true;
-                        self.set_menu_open(engine, false);
+                        self.set_menu(engine, None);
                     }
-                    if wide_button(ui, "Quit") {
+                    if wide_button(ui, "Controls", 3) {
+                        clicked = true;
+                        self.menu = Some(MenuPage::Controls {
+                            device: engine.input.device(),
+                            changing: None,
+                        });
+                    }
+                    if wide_button(ui, "Quit", 3) {
+                        self.save_preferences(engine);
                         engine.exit();
                     }
                 });
                 if clicked {
-                    let playback = Playback {
-                        group: Group::Interface,
-                        ..Default::default()
-                    };
-                    engine.audio.play_with(&self.click_sound, playback);
+                    self.play_click(engine);
                 }
             });
         });
     }
+
+    pub fn play_click(&self, engine: &mut Engine) {
+        let playback = Playback {
+            group: Group::Interface,
+            ..Default::default()
+        };
+        engine.audio.play_with(&self.click_sound, playback);
+    }
 }
 
-fn show_defeat(ui: &mut Ui) {
+/// The looks of what is behind a menu, and of the menu.
+pub fn menu_styles(ui: &Ui, width: f32) -> (Style, Style) {
+    let shade = Style {
+        align: Align::Center,
+        justify: Justify::Center,
+        background: Vec4::new(0.0, 0.0, 0.0, 0.5),
+        ..Default::default()
+    };
+    let panel = Style {
+        width: width.into(),
+        max_width: Length::Fraction(0.9),
+        padding: Edges::all(24.0),
+        align: Align::Stretch,
+        border_color: srgb(0x3b4658),
+        border_width: 1.0,
+        ..ui.theme.panel
+    };
+    (shade, panel)
+}
+
+fn show_defeat(ui: &mut Ui, key: &str) {
     let panel = Style {
         anchor: Some(Anchor::CENTER),
         align: Align::Center,
@@ -295,13 +369,13 @@ fn show_defeat(ui: &mut Ui) {
     };
     ui.container(panel, |ui| {
         ui.text("You were shot", title);
-        ui.text("Click to start again", muted(ui));
+        ui.text(format!("{key} to start again"), muted(ui));
     });
 }
 
 /// The name of a setting on the left and its value on the right, above its control. It
 /// shares its row evenly with another one.
-fn setting(ui: &mut Ui, name: &str, value: String, control: impl FnOnce(&mut Ui)) {
+pub fn setting(ui: &mut Ui, name: &str, value: String, control: impl FnOnce(&mut Ui)) {
     let group = Style {
         width: Length::Fraction(0.5),
         align: Align::Stretch,
@@ -336,15 +410,16 @@ fn volume_sliders(ui: &mut Ui, audio: &mut Audio) {
     });
 }
 
-fn percent(value: f32) -> String {
+pub fn percent(value: f32) -> String {
     format!("{:.0} %", value * 100.0)
 }
 
-/// A button that shares its row evenly with others. Returns whether it was clicked.
-fn wide_button(ui: &mut Ui, label: &str) -> bool {
+/// A button that shares its row evenly with others, so that there are `count`. Returns
+/// whether it was clicked.
+pub fn wide_button(ui: &mut Ui, label: &str, count: u8) -> bool {
     let mut clicked = false;
     let cell = Style {
-        width: Length::Fraction(0.5),
+        width: Length::Fraction(1.0 / f32::from(count)),
         align: Align::Stretch,
         ..Default::default()
     };
@@ -395,7 +470,7 @@ fn key_style(ui: &Ui) -> TextStyle {
     }
 }
 
-fn muted(ui: &Ui) -> TextStyle {
+pub fn muted(ui: &Ui) -> TextStyle {
     TextStyle {
         size: 14.0,
         color: srgb(0xaab4c3),

@@ -53,6 +53,11 @@ impl Health {
         self.amount
     }
 
+    /// Whether there was a hit since the last [`update`](Self::update).
+    pub fn was_just_hurt(&self) -> bool {
+        self.hits.iter().any(|hit| hit.age == 0.0)
+    }
+
     pub fn is_dead(&self) -> bool {
         self.amount <= 0.0
     }
@@ -158,7 +163,9 @@ mod tests {
     fn the_player_recovers_after_a_while_but_not_from_death() {
         let mut health = Health::default();
         health.hurt(0.5, Vec3::X);
+        assert!(health.was_just_hurt());
         health.update(4.0);
+        assert!(!health.was_just_hurt());
         assert_eq!(health.amount(), 0.5);
         for _ in 0..600 {
             health.update(1.0 / 60.0);

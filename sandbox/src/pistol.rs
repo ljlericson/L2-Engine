@@ -1,10 +1,13 @@
 //! The pistol, and the hands that hold it.
 
+use std::time::Duration;
+
 use l2_engine::{
-    BoxError, Engine, KeyCode, Light, Model, ModelRenderer, MouseButton, Transform, ViewModel,
+    BoxError, Engine, Light, Model, ModelRenderer, Transform, ViewModel,
     animation::{Animator, bone_transform},
     audio::{Playback, Sound},
     character::CharacterController,
+    controls::Controls,
     ecs::Entity,
     math::{EulerRot, Quat, Vec2, Vec3, Vec4},
     physics::Velocity,
@@ -13,7 +16,10 @@ use l2_engine::{
     senses::Noise,
 };
 
-use crate::{ASSETS, bullets::Bullets, player::Player, random::Random, systems::Lifetime};
+use crate::{
+    ASSETS, actions::PlayerAction, bullets::Bullets, is_playing, player::Player, random::Random,
+    systems::Lifetime,
+};
 
 pub const MAGAZINE: u32 = 17;
 /// How far away a shot can be heard, in meters. In reality, it would be a lot farther.
@@ -126,6 +132,7 @@ impl Pistol {
         engine: &mut Engine,
         scene: SceneId,
         player: &mut Player,
+        controls: &Controls<PlayerAction>,
         bullets: &mut Bullets,
     ) {
         let dt = engine.time.delta().min(0.1);
@@ -147,9 +154,9 @@ impl Pistol {
         }
 
         let input = &engine.input;
-        let usable = engine.cursor_captured() && player.has_hands();
-        let clicked = usable && input.mouse_just_pressed(MouseButton::Left);
-        let reload = usable && input.key_just_pressed(KeyCode::KeyR);
+        let usable = is_playing(engine) && player.has_hands();
+        let clicked = usable && controls.just_pressed(input, PlayerAction::Fire);
+        let reload = usable && controls.just_pressed(input, PlayerAction::Reload);
         let running = player.running > 0.6;
         self.wants_shot |= clicked;
         let ready = match self.action {
@@ -293,6 +300,9 @@ impl Pistol {
             source: player.entity,
         });
         self.eject(engine, scene, player, port.translation);
+        engine
+            .gamepads
+            .rumble(0.45, 0.9, Duration::from_millis(100));
         let side = self.random.between(-0.006, 0.009);
         player.kick(Vec2::new(side, self.random.between(0.024, 0.032)) * (1.0 - 0.3 * player.aim));
     }

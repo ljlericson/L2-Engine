@@ -87,6 +87,7 @@ use crate::{
     Transform,
     hierarchy::{Parent, forget_movement, world_transform},
     library::{Library, absolute, read_file},
+    settings::write_file,
 };
 use built_in::TransformData;
 use component::{ComponentType, Insert, relative_path};
@@ -103,7 +104,7 @@ pub struct Name(pub String);
 
 impl Component for Name {}
 
-/// A scene could not be written to a file.
+/// A scene or [settings](crate::settings) could not be written to a file.
 #[derive(Debug, thiserror::Error)]
 #[error("could not save {}: {error}", path.display())]
 pub struct SaveError {
@@ -478,11 +479,7 @@ impl Scenes {
             fs::create_dir_all(&directory)?;
             let directory = directory.canonicalize()?;
             let (text, described) = self.describe(id, &scene, &directory, world, resources.library);
-            // Write another file first, so that a crash cannot leave half of one.
-            let mut temporary = path.as_os_str().to_owned();
-            temporary.push(".new");
-            fs::write(&temporary, text.to_string())?;
-            fs::rename(&temporary, path)?;
+            write_file(path, &text.to_string())?;
 
             if absolute(path) == scene.path {
                 // From now on, look for differences to this version.

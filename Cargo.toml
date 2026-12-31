@@ -31,6 +31,7 @@ cosmic-text = { version = "0.19", default-features = false, features = [
     "std",
     "swash",
 ] }
+gilrs = "0.11"
 glam = { version = "0.34", features = ["bytemuck", "serde"] }
 gltf = { version = "1.4", default-features = false, features = [
     "guess_mime_type",
@@ -65,7 +66,7 @@ taffy = { version = "0.17", default-features = false, features = [
 ] }
 thiserror = "2.0"
 wgpu = "31.0"
-winit = "0.30"
+winit = { version = "0.30", features = ["serde"] }
 
 # A little optimization makes our own code several times faster, and it is still quick to
 # build and easy to debug.

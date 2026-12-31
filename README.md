@@ -4,8 +4,9 @@ A 3D game engine written in Rust on top of [wgpu](https://wgpu.rs).
 
 ## Running
 
-On Linux, building needs the development files of ALSA: `alsa-lib-devel` on Fedora,
-or `libasound2-dev` on Debian and Ubuntu.
+On Linux, building needs the development files of ALSA for sound and of libudev for
+gamepads: `alsa-lib-devel` and `systemd-devel` on Fedora, or `libasound2-dev` and
+`libudev-dev` on Debian and Ubuntu.
 
 ```sh
 cargo run --release       # open the sandbox scene
@@ -21,6 +22,16 @@ frames per second, the scene is drawn with fewer pixels until it can.
 Sandbox controls: click to look around with the mouse, and Escape to get the cursor
 back with the menu. WASD to walk, Shift to run, Space to jump, C to crouch, and V to
 fly instead. Left click fires the pistol, right click aims, and R reloads.
+
+A gamepad works as well, and can be plugged in at any time. The left stick walks and the
+right one looks around, the right trigger fires and the left one aims, and Start opens the
+menu. Press the left stick to run and the B button to crouch, once each. The bar at the
+bottom shows the other buttons, or keys, for whatever you used last.
+
+The menu has a page where you can choose other keys and buttons. These and the other
+choices in the menu are kept in `sandbox/saves/settings.ron`; delete that file to start
+with the defaults again. The arrow keys, F1, F5 and F9 are for development and stay the
+same.
 
 E shoves what is in the center of the view, G lets it explode, T throws a crate, F a
 glowing ball, and H pours water. The left/right arrows change the time of day, up/down
@@ -67,6 +78,6 @@ change log levels.
 | `crates/l2_ecs` | Entity component system: worlds, components, queries and commands. |
 | `crates/l2_navigation` | Finds ways for people through a world with several floors. Independent of physics. |
 | `crates/l2_render` | Physically based renderer: materials, glass that tints, bends and blurs what is behind it, sun and point lights with soft shadows, sky, volumetric clouds, ambient occlusion, bloom, tone mapping and a 2D canvas on top. On the GPU, it also moves the surfaces of characters, particles such as smoke, sparks and fire, and liquids that flow, form pools and leave stains. Leaves out what cannot be seen, shows simpler versions of distant meshes, has settings from low to high quality, and measures how long the GPU takes. Independent of windowing. |
-| `crates/l2_ui` | User interface for games: layout (using [taffy](https://github.com/DioxusLabs/taffy)), text (using [cosmic-text](https://github.com/pop-os/cosmic-text)), buttons, sliders and menus. Includes the font Open Sans under the [Apache License](crates/l2_ui/fonts/LICENSE-OpenSans.txt). |
-| `crates/l2_engine` | Main loop, window, input, timing, parent and child entities, animated characters and their physical bodies (ragdolls that keep their balance), a character controller, characters that find their way, see and hear, acoustics that follow from the surroundings, emitters for particles and liquids, scene files (using [RON](https://github.com/ron-rs/ron)) and live reloading, a profiler, a resolution that adapts to the speed of the GPU, physics (using [rapier](https://rapier.rs)), debug windows (using [egui](https://www.egui.rs)), the `Game` trait and built-in components. |
+| `crates/l2_ui` | User interface for games: layout (using [taffy](https://github.com/DioxusLabs/taffy)), text (using [cosmic-text](https://github.com/pop-os/cosmic-text)), buttons, sliders and menus that work with a mouse, a keyboard or a gamepad. Includes the font Open Sans under the [Apache License](crates/l2_ui/fonts/LICENSE-OpenSans.txt). |
+| `crates/l2_engine` | Main loop, window, keyboard, mouse and gamepads (using [gilrs](https://gitlab.com/gilrs-project/gilrs)), controls that players can change, settings that are kept in a file, timing, parent and child entities, animated characters and their physical bodies (ragdolls that keep their balance), a character controller, characters that find their way, see and hear, acoustics that follow from the surroundings, emitters for particles and liquids, scene files (using [RON](https://github.com/ron-rs/ron)) and live reloading, a profiler, a resolution that adapts to the speed of the GPU, physics (using [rapier](https://rapier.rs)), debug windows (using [egui](https://www.egui.rs)), the `Game` trait and built-in components. |
 | `sandbox` | Small scene for trying out engine features. |

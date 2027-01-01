@@ -189,7 +189,7 @@ Before you give it to others:
 - On Windows, add `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` at the top of
   `main.rs`. Otherwise, a terminal opens with the game.
 
-In release builds, live reloading is off. The sandbox does not offer the editor once it is packaged; do
+In release builds, live reloading is off, for files and for [code](live-reloading.md). The sandbox does not offer the editor once it is packaged; do
 the same with `engine.files.is_installed()`.
 
 ## Environment variables

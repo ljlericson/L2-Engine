@@ -7,7 +7,8 @@ place to look for working code. How to play it is in the [main README](../README
 
 | File in [`sandbox/src`](../sandbox/src) | What it shows |
 |------|---------------|
-| [`main.rs`](../sandbox/src/main.rs) | The `Game` trait, a loading screen, the time of day, a crosshair on the canvas, logging |
+| [`main.rs`](../sandbox/src/main.rs) | Only starts the library, so that the [code can change while playing](live-reloading.md) |
+| [`lib.rs`](../sandbox/src/lib.rs) | The `Game` trait, a loading screen, the time of day, a crosshair on the canvas, logging |
 | [`systems.rs`](../sandbox/src/systems.rs) | Registering components, small systems, impact sounds and footsteps |
 | [`player.rs`](../sandbox/src/player.rs) | A first-person camera with a `CharacterController`, and flying |
 | [`pistol.rs`](../sandbox/src/pistol.rs) | A view model with hands, recoil, aiming and reloading |
@@ -19,7 +20,7 @@ place to look for working code. How to play it is in the [main README](../README
 | [`actions.rs`](../sandbox/src/actions.rs), [`controls_menu.rs`](../sandbox/src/controls_menu.rs) | Rebindable controls |
 | [`game_ui.rs`](../sandbox/src/game_ui.rs) | The menu and the information on the screen |
 | [`preferences.rs`](../sandbox/src/preferences.rs) | Settings that last |
-| [`saves.rs`](../sandbox/src/saves.rs) | Levels, saved games with names, loading in the background |
+| [`saves.rs`](../sandbox/src/saves.rs) | Levels, saved games with names, loading in the background, going on after a restart with new code |
 | [`online.rs`](../sandbox/src/online.rs), [`online_menu.rs`](../sandbox/src/online_menu.rs) | Multiplayer messages, the list of games, names and chat |
 | [`editing.rs`](../sandbox/src/editing.rs) | Opening the [editor](editor.md) and going back to the game |
 | [`crash_menu.rs`](../sandbox/src/crash_menu.rs) | Showing [crash reports](shipping.md#crash-reports) |

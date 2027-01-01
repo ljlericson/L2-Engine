@@ -3,7 +3,8 @@
 ## Building and testing
 
 ```sh
-cargo run                        # the sandbox, with live reload
+cargo run                        # the sandbox, reloads changed files
+cargo run -p live                # the sandbox, also replaces its code when that changes
 cargo test --workspace           # all tests
 cargo test -p l2_ecs             # one crate
 cargo clippy --workspace --all-targets
@@ -30,6 +31,7 @@ with heavy inner loops may need an entry there.
 | `l2_net` | `endpoint.rs`, then `connection.rs` |
 | `l2_navigation` | `grid.rs`, then `search.rs` |
 | `l2_animation`, `l2_assets` | `lib.rs` |
+| `tools/live` | `main.rs`, then `live.rs` in `l2_engine` for the side of the game |
 
 [Architecture](architecture.md) has the dependencies between them and the order of a frame.
 

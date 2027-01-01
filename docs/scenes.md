@@ -132,7 +132,7 @@ fn find(world: &World, name: &str) -> Option<Entity> {
 ## Your own components
 
 A component that implements `Clone`, `Serialize` and `Deserialize` can be used in scenes once it is
-registered. Register all components in `Game::new`, before loading a scene. Add
+registered. Register all components in `Game::register`, which runs before `Game::new`. Add
 `serde.workspace = true` to the dependencies of your game for this.
 
 ```rust
@@ -248,6 +248,8 @@ warning in the log. To list saved games without loading them, read their data wi
 `scene::saved_state::<T>(path)`.
 
 ## Live reloading
+
+This is about files. [Rust code](live-reloading.md) can also change while the game runs.
 
 In debug builds, scenes, models, textures and sounds are loaded again when their files change.
 Switch this with `Engine::set_live_reload`. Music and fonts are not reloaded.

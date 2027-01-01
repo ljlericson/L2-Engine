@@ -17,7 +17,8 @@ The sandbox is the example game in this repository, and the workspace's default 
 
 ```sh
 cargo run --release       # best performance
-cargo run                 # quicker to build, slower to play, live reload is on
+cargo run                 # quicker to build, slower to play, reloads changed files
+cargo run -p live         # also replaces the game's code when it changes
 cargo run -- model.glb    # show your own glTF model in the scene
 ```
 
@@ -26,7 +27,8 @@ The controls are in the [main README](../README.md#running).
 
 While a debug build is running, change something in
 [`sandbox/assets/main.scene.ron`](../sandbox/assets/main.scene.ron) and save it. The running game
-shows the change.
+shows the change. With `cargo run -p live`, the same goes for the
+[Rust code](live-reloading.md).
 
 ## Write a game
 
@@ -241,6 +243,44 @@ Click to capture the mouse, click again to throw. Now edit `level.ron` while the
 - `game_files!` found `assets` in the crate's directory. In a packaged game, it finds them next
   to the program.
 
+### 5. Change the code while it runs
+
+The level already changes while you play. For the code to do the same, the game has to be a library.
+
+Add this to `my_game/Cargo.toml`, with `l2_live` below the other dependencies:
+
+```toml
+l2_live = { workspace = true, optional = true }
+
+[features]
+live = ["dep:l2_live"]
+```
+
+Rename `src/main.rs` to `src/lib.rs`. In it, write `pub fn main` instead of `fn main`, and add this line
+below the imports:
+
+```rust
+l2_engine::live!(MyGame, main);
+```
+
+The new `src/main.rs` only starts the game:
+
+```rust
+fn main() -> Result<(), l2_engine::EngineError> {
+    my_game::main()
+}
+```
+
+Now start it like this. The first time takes several minutes:
+
+```sh
+RUST_LOG=info cargo run -p live -- my_game
+```
+
+In `throw_crate`, change `12.0` to `30.0`, save, and throw another crate.
+[Changing code while playing](live-reloading.md) explains what else can change, and how to keep the state
+of the game when it has to start again.
+
 ## Where to go next
 
 - Add behavior to entities with [your own components](scenes.md#your-own-components).
@@ -256,5 +296,6 @@ Click to capture the mouse, click again to throw. Now edit `level.ron` while the
 | The build cannot find `alsa` or `libudev` | Install the packages listed under [Requirements](#requirements). |
 | Low frame rate | Use `--release`. Then lower the [quality](rendering.md#quality), and look at the [profiler](contributing.md#profiling). |
 | No sound | The game runs without a sound device and logs why. Set `RUST_LOG=warn` or higher. |
+| New code does not show up | The terminal has the errors. Some code [runs only once](live-reloading.md#what-to-know). |
 | A scene does not load | The error names the line and column. See [common mistakes](scenes.md#common-mistakes). |
 | Something exists but is invisible | It needs a `transform`, and all of its parents have to exist. |

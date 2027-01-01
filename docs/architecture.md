@@ -20,6 +20,9 @@ Only `l2_engine` knows all the others. The libraries below it can be used and te
 the renderer draws into any texture, navigation asks an abstract `Space` where floors are, and the
 network code gets the time from its caller.
 
+`l2_live` is all of `l2_engine` as one shared library. Only the tool for
+[changing code while playing](live-reloading.md) uses it.
+
 Three external libraries do heavy lifting that is hidden behind the engine's own types:
 [rapier](https://rapier.rs) simulates rigid bodies, [wgpu](https://wgpu.rs) talks to the GPU
 (re-exported as `l2_engine::render::wgpu`), and [winit](https://github.com/rust-windowing/winit)
@@ -31,12 +34,14 @@ A game is a type that implements `Game`. Only `new` and `render` are required.
 
 | Method | When it runs | What belongs there |
 |--------|--------------|--------------------|
-| `new(&mut Engine)` | Once, after the window is open | Register components, load files, create the initial state. |
+| `register(&mut Engine)` | Before `new`, and again for [new code](live-reloading.md) | Register components. |
+| `new(&mut Engine)` | Once, after the window is open | Load files, create the initial state. |
 | `fixed_update(&mut Engine)` | 0 or more times per frame, 60 times per second on average | Game rules, forces, everything that must not depend on the frame rate. |
 | `update(&mut Engine)` | Once per frame | Read input, move the camera, open menus. |
 | `ui(&mut Engine, &mut Ui)` | Once per frame, after `update` | Menus and on-screen information. |
 | `debug_ui(&mut Engine, &mut egui::Ui)` | Usually once per frame; egui may repeat it | Development windows. |
 | `render(&Engine, &mut Scene)` | Once per drawn frame | Camera, sun, sky, exposure, and anything else to draw. |
+| `keep(&mut Engine)` | Before the game starts again with new code | [Save](live-reloading.md#going-on-after-a-restart) what is going on. |
 
 `run::<G>(WindowConfig)` runs the game until `Engine::exit` or `Engine::fail` is called, or the
 window is closed.
@@ -68,6 +73,7 @@ Because these are separate fields, Rust lets you borrow several at once:
 ```
 measure time, read gamepads
 finish loading files (up to 5 ms), reload changed files
+replace the code of the game, if there is a new version
 receive multiplayer messages
 ┌─ repeated for each 1/60 s that has passed ─────────────────────┐
 │  remember transforms (PreviousTransform)                       │

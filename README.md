@@ -130,7 +130,7 @@ first time takes a few minutes, because the engine is built in another way for t
   them in full.
 
 Code that only runs at the start, such as the one that loads sounds, does not run again. Close
-the window to stop. [live.rs](crates/l2_engine/src/live.rs) describes what a game of your own
+the window to stop. [The guide](docs/live-reloading.md) describes what a game of your own
 needs for this, and what else to know. So far, this was only tried on Linux.
 
 ## Giving it to others

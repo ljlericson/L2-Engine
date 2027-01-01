@@ -16,7 +16,7 @@ the `Game` trait, and describes its levels in text files.
 | Page | What it covers |
 |------|----------------|
 | [Entities and components](ecs.md) | Worlds, queries, commands, borrowing rules, parents and children. |
-| [Scenes](scenes.md) | The scene file format, prefabs, your own components, saved games, live reloading. |
+| [Scenes](scenes.md) | The scene file format, prefabs, your own components, saved games, reloading changed files. |
 | [Scene component reference](scene-components.md) | Every built-in component, with all fields and defaults. |
 | [The editor](editor.md) | Changing scene files visually, and adding the editor to your game. |
 | [Rendering](rendering.md) | Camera, sun, sky, materials, lights, meshes, effects, quality settings, the canvas. |
@@ -24,6 +24,7 @@ the `Game` trait, and describes its levels in text files.
 | [Characters](characters.md) | Walking, animation, foot placement, ragdolls, navigation, sight and hearing. |
 | [Audio](audio.md) | Sounds, music, volume groups, acoustics. |
 | [Input and user interface](input-and-ui.md) | Keyboard, mouse, gamepads, rebindable controls, menus, debug windows. |
+| [Changing code while playing](live-reloading.md) | Replacing the Rust code of a running game, and preparing your own game for it. |
 | [Multiplayer](multiplayer.md) | Hosting, joining, messages, what is synchronized, security. |
 | [Files, settings and shipping](shipping.md) | Asset loading, where files live, settings, crash reports, packaging. |
 

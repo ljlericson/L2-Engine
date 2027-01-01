@@ -3,6 +3,8 @@
 The sandbox is a small first-person game that uses nearly every feature of the engine. It is the best
 place to look for working code. How to play it is in the [main README](../README.md#running).
 
+![The yard with its guards, seen by the player](images/guards.jpg)
+
 ## Where to look
 
 | File in [`sandbox/src`](../sandbox/src) | What it shows |

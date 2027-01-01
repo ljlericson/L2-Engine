@@ -1,6 +1,28 @@
-# L2-Engine
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/l2_engine_dark.svg">
+    <img src="docs/images/l2_engine_light.svg" alt="L2-Engine" width="460">
+  </picture>
+</h1>
 
-A 3D game engine written in Rust on top of [wgpu](https://wgpu.rs).
+<p align="center">A 3D game engine written in Rust on top of <a href="https://wgpu.rs">wgpu</a>, by</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/linus_ericson_studios.png">
+    <img src="docs/images/linus_ericson_studios_panel.png" alt="Linus Ericson Studios" width="240">
+  </picture>
+</p>
+
+![The sandbox in the evening: stained glass, a fire, lamps and a pyramid of crates below the clouds](docs/images/sandbox.jpg)
+
+| | |
+|---|---|
+| ![Three guards behind walls and crates shoot at the player](docs/images/guards.jpg) Guards who see, hear and take cover | ![Crates fly apart in all directions](docs/images/explosion.jpg) Physics for everything that moves |
+| ![People are thrown into the air](docs/images/ragdolls.jpg) People who stagger, fall and get up | ![Another player with a name above them, and a chat](docs/images/multiplayer.jpg) Playing with others |
+| ![A table is selected in the editor, with arrows to move it](docs/images/editor.jpg) An editor for the levels | ![Glass, red and golden balls that reflect their surroundings](docs/images/materials.jpg) Physically based materials |
+
+All pictures were taken in the sandbox.
 
 The [documentation](docs/README.md) explains how to make a game with it, and how the engine
 works inside. This page covers the sandbox, which is the example game, and the layout of the

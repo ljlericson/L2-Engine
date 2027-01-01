@@ -3,6 +3,8 @@
 One player is the *host*. Their computer decides about everything that happens. The others are
 *guests*, and see what the host tells them. By default, up to eight can play together.
 
+![A guest called Robin in front of the host, with the chat on the left](images/multiplayer.jpg)
+
 The engine keeps these in sync:
 
 - The scene, as it is when a guest joins, and everything that appears or disappears later.

@@ -230,6 +230,8 @@ fn main() -> Result<(), EngineError> {
 RUST_LOG=info cargo run -p my_game
 ```
 
+![The finished game: crates on a green plain, one of them falling](images/tutorial.jpg)
+
 Click to capture the mouse, click again to throw. Now edit `level.ron` while the game runs.
 
 ### What happened

@@ -123,6 +123,8 @@ same bone, and there must be at least one bone between the pelvis and the chest.
 
 ## Ragdolls
 
+![An explosion lifts three people off their feet](images/ragdolls.jpg)
+
 A `Ragdoll` follows the animation exactly until something hits it, or until it is pushed. Then the
 physics take over: muscles pull the body toward the animation, the person takes steps to keep their
 balance, leans on walls, falls, and gets up again.
@@ -158,6 +160,10 @@ Raycasts report the `BodyPart` they hit, and `Physics::bone(entity, part)` names
 example to attach a wound.
 
 ## Navigation
+
+![Points show where characters can walk, and labels what the guards are doing](images/navigation.jpg)
+
+The settings window of the sandbox (F1) can show this.
 
 A `Navigator` needs a `CharacterController`. Tell it where to go:
 

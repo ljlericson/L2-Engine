@@ -91,6 +91,8 @@ the behavior that they check: `lights_shine_from_where_their_entity_is_drawn`.
 Set `engine.profiler.enabled = true`, and call `engine.show_profiler(ui)` in `debug_ui`. In the sandbox,
 that is F1. It shows the time of each part of the frame on the processor and the GPU.
 
+![The settings window of the sandbox, with the profiler at the top](images/profiler.jpg)
+
 To see parts of your own code, wrap them in a scope:
 
 ```rust

@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/l2_engine_dark.svg">
+    <img src="images/l2_engine_light.svg" alt="L2-Engine" width="400">
+  </picture>
+</p>
+
 # L2-Engine documentation
 
 L2-Engine is a 3D game engine in Rust: a renderer, physics, audio, animation, UI, networking and
@@ -55,3 +62,12 @@ cargo doc --workspace --no-deps --open
 | `l2_engine::ui` | `l2_ui` |
 | `l2_engine::math` | `glam` |
 | `l2_engine::egui` | `egui` |
+
+---
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/linus_ericson_studios.png">
+    <img src="images/linus_ericson_studios_panel.png" alt="Linus Ericson Studios" width="220">
+  </picture>
+</p>

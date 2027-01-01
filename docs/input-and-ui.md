@@ -23,6 +23,8 @@
 
 ## Rebindable controls
 
+![The page of the menu where players choose other keys](images/menu.jpg)
+
 List what players can do, and ask for actions instead of keys:
 
 ```rust

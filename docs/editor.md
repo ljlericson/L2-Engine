@@ -3,6 +3,8 @@
 The editor shows a scene the way it is in its file, with nothing moving, and changes that file. In
 the sandbox, F2 opens and closes it. It is not available in packaged games or in multiplayer.
 
+![The list of entities on the left, the level with a selected table, and its components on the right](images/editor.jpg)
+
 ## Controls
 
 | Input | Effect |

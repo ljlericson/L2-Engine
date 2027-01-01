@@ -3,6 +3,8 @@
 Give an entity a `Collider`, and other things bump into it. Add a `RigidBody`, and it moves. Add a
 `Velocity` to throw it, or to read its speed.
 
+![An explosion throws a pyramid of crates apart](images/explosion.jpg)
+
 ```rust
 use l2_engine::{Engine, Transform, math::Vec3};
 use l2_engine::physics::{Collider, RigidBody, Velocity};
@@ -123,6 +125,8 @@ one to the place where it is. It can also name an entity. This is a door that fa
 - With a `strength`, the joint breaks. `Physics::broken()` lists what broke in the latest step.
 
 ## Ropes
+
+![A swing, a crate and a loose rope hang from a wooden frame](images/ropes.jpg)
 
 A `Rope` begins at its entity, and ends at a fixed point, at another body, or nowhere.
 

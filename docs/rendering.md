@@ -4,6 +4,8 @@ The renderer is physically based: describe surfaces and lights by their real pro
 picture follows. Every frame, the engine collects all entities that can be drawn into a `Scene`, and
 `Game::render` completes it.
 
+![Sunset in the sandbox, with a fire, lamps and stained glass](images/sunset.jpg)
+
 ```rust
 use l2_engine::{Engine, math::Vec3};
 use l2_engine::render::{Atmosphere, Camera, Clouds, Scene, Sky};
@@ -67,6 +69,8 @@ fn spawn_floor(engine: &mut Engine) -> Result<(), BoxError> {
   while; [preloading](shipping.md#loading-in-the-background) does it on other threads.
 
 ## Materials
+
+![Balls of clear and frosted glass, plastic and gold](images/materials.jpg)
 
 This is the metallic-roughness model of glTF. In scene files, textures are paths.
 

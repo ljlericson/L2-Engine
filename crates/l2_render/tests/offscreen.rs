@@ -3,7 +3,7 @@
 
 use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use l2_render::{
-    Atmosphere, Camera, Canvas, CanvasVertex, Clouds, ColorSpace, Decal, GpuContext, Liquid,
+    Atmosphere, Camera, Canvas, CanvasVertex, Clouds, ColorSpace, Decal, Fog, GpuContext, Liquid,
     LiquidBurst, Material, MaterialHandle, MeshData, Paint, ParticleBurst, ParticleLook,
     PointLight, Quality, Rect, Renderer, Sampling, Scene, Sky, Solid, SolidShape, Sun, TextureData,
     TextureHandle, ToneMapping, VertexSkin, wgpu,
@@ -19,7 +19,20 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
-        let gpu = GpuContext::headless().expect("these tests need a graphics adapter");
+        Self::without(wgpu::Features::empty())
+    }
+
+    /// As if the GPU could not do some things.
+    fn without(missing: wgpu::Features) -> Self {
+        let mut gpu = GpuContext::headless().expect("these tests need a graphics adapter");
+        if !missing.is_empty() {
+            let request = gpu.adapter.request_device(&wgpu::DeviceDescriptor {
+                required_features: gpu.device.features() - missing,
+                required_limits: gpu.device.limits(),
+                ..Default::default()
+            });
+            (gpu.device, gpu.queue) = pollster::block_on(request).unwrap();
+        }
         let renderer = Renderer::new(&gpu, FORMAT);
         Self { gpu, renderer }
     }
@@ -1920,4 +1933,293 @@ fn edges_of_bright_things_are_smooth() {
         let difference = rough(x, y)[0].abs_diff(smooth(x, y)[0]);
         assert!(difference <= 2, "{x} {y}: {difference}");
     }
+}
+
+/// Like `crowded_scene`, with everything that materials can do. Some of the meshes, textures
+/// and materials have been replaced since they were added.
+fn varied_scene(harness: &mut Harness, angle: f32) -> Scene {
+    let mut scene = crowded_scene(harness, angle);
+    let renderer = &mut harness.renderer;
+    let images = [
+        [RED, GREEN, BLUE, [255; 4]],
+        [CLEAR, GREEN, RED, CLEAR],
+        [[128, 128, 255, 255], [200, 128, 220, 255], BLUE, RED],
+    ]
+    .map(|pixels| renderer.add_texture(&texture(2, &pixels)));
+    renderer.replace_texture(images[0], &texture(1, &[BLUE, GREEN, RED, [255; 4]]));
+    let cube = renderer.add_mesh(&MeshData::sphere(0.3));
+    renderer.replace_mesh(cube, &MeshData::cube(1.3));
+    let plane = renderer.add_mesh(&MeshData::plane(Vec2::splat(2.0)));
+
+    for i in 0..60 {
+        let image = |n: usize| Some(images[(i + n) % 3]);
+        let material = Material {
+            base_color_texture: image(0),
+            normal_texture: if i % 2 == 0 { image(1) } else { None },
+            metallic_roughness_texture: if i % 5 == 0 { image(2) } else { None },
+            emissive_texture: image(2),
+            emissive: Vec3::splat(0.02 * (i % 4) as f32),
+            alpha_cutoff: if i % 3 == 1 { Some(0.5) } else { None },
+            blend: i % 7 == 3,
+            double_sided: i % 4 == 1,
+            roughness: 0.2 + 0.1 * (i % 8) as f32,
+            ..Default::default()
+        };
+        let handle = renderer.add_material(&Material::default());
+        renderer.update_material(handle, &material);
+        let (sin, cos) = (i as f32 * 2.1).sin_cos();
+        let position = Vec3::new(cos, 0.1, sin) * (4.0 + i as f32 * 0.2);
+        // Every other one is mirrored.
+        let side = if i % 2 == 0 { 1.0 } else { -1.0 };
+        let place = Mat4::from_scale_rotation_translation(
+            Vec3::new(side, 1.0, 1.0),
+            Quat::from_rotation_y(i as f32) * Quat::from_rotation_x(0.9),
+            position,
+        );
+        scene.draw(if i % 3 == 0 { plane } else { cube }, handle, place);
+    }
+    let decal = Decal {
+        texture: Some(images[0]),
+        ..Default::default()
+    };
+    for i in 0..6 {
+        let (sin, cos) = (i as f32).sin_cos();
+        let place = Mat4::from_translation(Vec3::new(cos * 5.0, 0.0, sin * 5.0));
+        scene.add_decal(decal, place * Mat4::from_scale(Vec3::new(3.0, 0.5, 3.0)));
+    }
+    scene
+}
+
+#[test]
+fn gpus_that_can_do_less_draw_the_same_picture() {
+    let arrays = wgpu::Features::TEXTURE_BINDING_ARRAY
+        | wgpu::Features::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING;
+    let gaps = wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY;
+    let count = wgpu::Features::MULTI_DRAW_INDIRECT_COUNT;
+    let lists = count | wgpu::Features::INDIRECT_FIRST_INSTANCE;
+    let pictures = |missing| {
+        let mut harness = Harness::without(missing);
+        [0.0, 2.5].map(|angle| {
+            let scene = varied_scene(&mut harness, angle);
+            let pixel = harness.render(&scene);
+            let all = (0..SIZE).flat_map(|y| (0..SIZE).map(move |x| (x, y)));
+            let pixels: Vec<_> = all.map(|(x, y)| pixel(x, y)).collect();
+            let stats = harness.renderer.stats();
+            (pixels, stats.triangles, stats.in_view)
+        })
+    };
+    let best = pictures(wgpu::Features::empty());
+    assert!(best[0].0 != best[1].0);
+    for missing in [gaps, count, lists, arrays | gaps, arrays | gaps | lists] {
+        for (i, (a, b)) in pictures(missing).iter().zip(&best).enumerate() {
+            let different = a.0.iter().zip(&b.0).filter(|(a, b)| a != b).count();
+            assert_eq!(different, 0, "pixels in picture {i} without {missing:?}");
+            assert_eq!((a.1, a.2), (b.1, b.2), "without {missing:?}");
+        }
+    }
+}
+
+/// Starts at the origin of the other tests, which is five meters away.
+fn blue_fog() -> Fog {
+    Fog {
+        color: Vec3::new(0.0, 0.0, 0.8),
+        start: 5.0,
+        end: 15.0,
+        density: 0.5,
+        falloff: 0.1,
+    }
+}
+
+#[test]
+fn fog_hides_things_according_to_their_distance() {
+    let mut harness = Harness::new();
+    let cube = harness.renderer.add_mesh(&MeshData::cube(1.0));
+    let red = harness.color(Vec3::X * 0.6);
+    // The distance of the front, and how much fog there should be.
+    for (distance, amount) in [
+        (3.0, 0.0),
+        (5.0, 0.0),
+        (10.0, 0.25),
+        (15.0, 0.5),
+        (60.0, 0.5),
+    ] {
+        let mut scene = scene();
+        scene.fog = Some(blue_fog());
+        let place = Mat4::from_translation(Vec3::Z * (4.5 - distance));
+        scene.draw(
+            cube,
+            red,
+            place * Mat4::from_scale(Vec3::new(9.0, 9.0, 1.0)),
+        );
+        let expected = [0.6 * (1.0 - amount), 0.0, 0.8 * amount];
+        assert_close(harness.render(&scene)(CENTER, CENTER), expected, 0.01);
+    }
+}
+
+#[test]
+fn fog_blends_land_and_sky_at_the_horizon_and_leaves_the_sky_above_clear() {
+    let mut harness = Harness::new();
+    let mut scene = scene();
+    let plane = harness
+        .renderer
+        .add_mesh(&MeshData::plane(Vec2::splat(1e5)));
+    let brown = harness.color(Vec3::new(0.3, 0.1, 0.0));
+    scene.draw(plane, brown, Mat4::from_translation(Vec3::NEG_Y));
+    scene.sky = Sky::Uniform(Vec3::new(0.0, 0.9, 0.0));
+    let fog = Fog {
+        density: 1.0,
+        ..blue_fog()
+    };
+    let row = |harness: &mut Harness, scene: &Scene| {
+        let pixel = harness.render(scene);
+        (0..SIZE).map(|y| pixel(CENTER, y)).collect::<Vec<_>>()
+    };
+    let clear = row(&mut harness, &scene);
+    scene.fog = Some(fog);
+    let foggy = row(&mut harness, &scene);
+    // The land is completely hidden, and so is the sky right above it.
+    for y in [CENTER - 1, CENTER, CENTER + 1] {
+        assert_close(foggy[y as usize], [0.0, 0.0, 0.8], 0.04);
+    }
+    assert_ne!(clear[CENTER as usize - 1], clear[CENTER as usize + 1]);
+    // It changes little by little, never back.
+    for y in 1..CENTER as usize {
+        let [above, below] = [foggy[y - 1], foggy[y]].map(|color| linear(color[1]));
+        assert!(
+            (-0.002..0.05).contains(&(above - below)),
+            "at {y}: {foggy:?}"
+        );
+    }
+
+    scene.camera.rotation = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+    scene.fog = Some(Fog {
+        falloff: 2.0,
+        ..fog
+    });
+    assert_close(
+        row(&mut harness, &scene)[CENTER as usize],
+        [0.0, 0.9, 0.0],
+        0.01,
+    );
+    scene.fog = Some(Fog {
+        falloff: 0.0,
+        ..fog
+    });
+    assert_close(
+        row(&mut harness, &scene)[CENTER as usize],
+        [0.0, 0.0, 0.8],
+        0.01,
+    );
+}
+
+#[test]
+fn glass_in_the_fog_neither_tints_nor_doubles_the_fog_in_front_of_it() {
+    let mut harness = Harness::new();
+    let cube = harness.renderer.add_mesh(&MeshData::cube(1.0));
+    let fog = blue_fog();
+    // The pane is 10 meters away and the wall much farther.
+    let (near, far) = (0.25, 0.5);
+    let wall = 0.5 * (1.0 - far);
+    for (tint, thickness) in [(1.0, 0.0), (0.2, 0.0), (1.0, 1.0), (0.2, 1.0)] {
+        let glass = harness.renderer.add_material(&Material {
+            thickness,
+            ..Material::glass(Vec3::splat(tint))
+        });
+        let mut scene = bright_wall_scene(&mut harness);
+        scene.instances[0].transform =
+            Mat4::from_translation(Vec3::Z * -40.0) * Mat4::from_scale(Vec3::new(20.0, 20.0, 1.0));
+        scene.fog = Some(fog);
+        let size = Mat4::from_scale(Vec3::new(4.0, 4.0, 1.0));
+        scene.draw(cube, glass, pane(Vec3::Z * -5.0) * size);
+        // What the fog between the glass and the wall adds is tinted, but not the rest.
+        let through = tint * 0.96;
+        let blue = 0.8 * near + through * (wall + 0.8 * (far - near));
+        let pixel = harness.render(&scene);
+        let expected = [through * wall, through * wall, blue];
+        assert_close(pixel(CENTER, CENTER), expected, 0.015);
+        assert_close(pixel(2, CENTER), [wall, wall, wall + 0.8 * far], 0.01);
+    }
+
+    // Something that covers half.
+    let black = harness.renderer.add_material(&Material {
+        refractive_index: 1.0,
+        blend: true,
+        base_color: Vec4::new(0.0, 0.0, 0.0, 0.5),
+        ..Default::default()
+    });
+    let mut scene = scene();
+    scene.fog = Some(fog);
+    let size = Mat4::from_scale(Vec3::new(4.0, 4.0, 1.0));
+    scene.draw(cube, black, pane(Vec3::Z * -5.0) * size);
+    let blue = 0.8 * (far + near) / 2.0;
+    assert_close(
+        harness.render(&scene)(CENTER, CENTER),
+        [0.0, 0.0, blue],
+        0.01,
+    );
+}
+
+#[test]
+fn fog_weakens_what_glows_and_covers_smoke() {
+    let mut harness = Harness::new();
+    let fog = Fog {
+        density: 1.0,
+        falloff: 0.0,
+        ..blue_fog()
+    };
+    let mut look = |fog, kind, glow: f32| {
+        let mut scene = scene();
+        // Behind the end of the fog.
+        scene.camera.position = Vec3::Z * 20.0;
+        scene.fog = fog;
+        scene.particles.push(ParticleBurst {
+            glow: Vec3::splat(glow),
+            size: (2.0, 2.0),
+            ..still(kind, 40)
+        });
+        harness.render(&scene)(CENTER, CENTER)
+    };
+    assert!(look(None, ParticleLook::Flame, 4.0)[0] > 100);
+    assert!(look(None, ParticleLook::Puff, 4.0)[0] > 100);
+    // All that is left is fog, and not more than that.
+    assert_close(
+        look(Some(fog), ParticleLook::Flame, 4.0),
+        [0.0, 0.0, 0.8],
+        0.01,
+    );
+    assert_close(
+        look(Some(fog), ParticleLook::Puff, 4.0),
+        [0.0, 0.0, 0.8],
+        0.01,
+    );
+}
+
+#[test]
+fn liquids_lie_in_the_fog_like_what_is_around_them() {
+    let mut harness = Harness::new();
+    let mut scene = liquid_scene(&mut harness);
+    scene.liquids.push(LiquidBurst {
+        liquid: Liquid::blood(),
+        amount: 0.15,
+        position: Vec3::Y * 0.1,
+        ..Default::default()
+    });
+    assert!(is_red(pass_time(&mut harness, &mut scene, 1.0)(
+        CENTER, CENTER
+    )));
+    let fog = Fog {
+        start: 0.0,
+        end: 0.1,
+        density: 1.0,
+        ..blue_fog()
+    };
+    scene.fog = Some(fog);
+    let pixel = harness.render(&scene);
+    assert_close(pixel(CENTER, CENTER), [0.0, 0.0, 0.8], 0.01);
+    scene.fog = Some(Fog {
+        density: 0.5,
+        ..fog
+    });
+    let [red, _, blue] = harness.render(&scene)(CENTER, CENTER).map(linear);
+    assert!(red > 0.003 && (0.39..0.45).contains(&blue), "{red} {blue}");
 }

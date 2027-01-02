@@ -29,6 +29,8 @@ pub(crate) struct FrameRaw {
     cloud_slope: [f32; 4],
     post: [f32; 4],
     screen: [f32; 4],
+    fog_color: [f32; 4],
+    fog_shape: [f32; 4],
 }
 
 pub(crate) struct FrameInputs<'a> {
@@ -111,6 +113,17 @@ impl FrameRaw {
                 shadow.bottom,
             ];
             raw.cloud_slope = [shadow.slope.x, shadow.slope.y, 0.0, 0.0];
+        }
+        if let Some(fog) = scene.fog {
+            raw.fog_color = with(fog.color, fog.density.clamp(0.0, 1.0));
+            let start = fog.start.max(0.0);
+            raw.fog_shape = [
+                start,
+                // It always takes some distance, so that nothing is divided by zero.
+                (fog.end - start).max(1e-3),
+                fog.falloff.max(0.0),
+                0.0,
+            ];
         }
         raw
     }

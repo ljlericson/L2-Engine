@@ -25,7 +25,7 @@
 All pictures were taken in the sandbox.
 
 The [documentation](docs/README.md) explains how to make a game with it, and how the engine
-works inside. This page covers the sandbox, which is the example game, and the layout of the
+works inside. The [changelog](CHANGELOG.md) lists what is new in each version. This page covers the sandbox, which is the example game, and the layout of the
 repository.
 
 ## Running
@@ -162,7 +162,7 @@ cargo run -p package -- sandbox
 ```
 
 This puts the program, its files and the licenses of all libraries into
-`dist/sandbox-0.1.0-linux-x86_64`, and into an archive next to it. It runs from any
+`dist/sandbox-1.0.0-linux-x86_64`, and into an archive next to it. It runs from any
 directory, without the source code and without the editor, and keeps saved games and settings
 where the system wants them, on Linux in `~/.local/share/l2-sandbox`. A package is for the
 kind of system that it was made on, so make one for Windows on Windows. On Linux, others

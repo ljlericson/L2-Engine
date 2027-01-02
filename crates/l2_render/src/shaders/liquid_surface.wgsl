@@ -71,7 +71,8 @@ fn fs_surface(in: FullscreenOutput) -> @location(0) vec4f {
     let shift = bend * 0.25 * min(thickness, 0.1) / center.w * size / vec2f(frame.camera_right.w, frame.camera_up.w) * 0.5;
     let seen = clamp(pixel - vec2i(shift), vec2i(0), vec2i(size) - 1);
     let behind = textureLoad(behind_texture, seen, 0).rgb;
-    let through = behind * passed * (1.0 - fresnel);
+    let through = passed * (1.0 - fresnel);
+    let foggy = in_fog_with_hole(light, through, behind, fog_at(position));
     let here = textureLoad(behind_texture, pixel, 0).rgb;
-    return vec4f(min(mix(here, through + light, presence), vec3f(1000.0)), 1.0);
+    return vec4f(min(mix(here, foggy, presence), vec3f(1000.0)), 1.0);
 }

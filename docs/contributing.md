@@ -86,6 +86,19 @@ the behavior that they check: `lights_shine_from_where_their_entity_is_drawn`.
   `endpoint.rs`.
 - If the engine's own messages change, change the number in `Multiplayer::protocol`.
 
+### Make a release
+
+All crates share the version in the root [`Cargo.toml`](../Cargo.toml). With `1.2.3` as an example:
+
+- The last number goes up for fixes, the middle one for additions, and the first one if games have to
+  change their code or files.
+- The sandbox uses this version, too. Only players with the same version can play together.
+
+1. Describe the changes in the [changelog](../CHANGELOG.md), with the version and the date.
+2. Change `version` in `Cargo.toml`, and run `cargo check --workspace` to update `Cargo.lock`.
+3. Run the tests, clippy and `cargo fmt --all --check`.
+4. Commit, and mark the commit with `git tag -a v1.2.3 -m "L2-Engine 1.2.3"`.
+
 ## Profiling
 
 Set `engine.profiler.enabled = true`, and call `engine.show_profiler(ui)` in `debug_ui`. In the sandbox,
@@ -106,6 +119,10 @@ fn think() {
 
 Scopes can be nested. Only the thread that runs the game is measured, and some GPUs cannot measure their
 time.
+
+To see what a change to the renderer costs, run its
+[benchmark](rendering.md#many-different-objects) before and after. With `-- --save some/directory`, it
+writes pictures instead, which should stay the same.
 
 Measure release builds. If the GPU is the limit, start with
 [`Quality::resolution`](rendering.md#quality).

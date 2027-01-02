@@ -6,6 +6,7 @@ use glam::Mat3;
 use crate::{
     Vertex,
     gpu_util::{HDR_FORMAT, layout, shader, uniform_binding},
+    materials::TextureAccess,
     shadows,
 };
 
@@ -14,24 +15,39 @@ pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth3
 /// Samples per pixel, which smooth the edges of objects.
 pub(crate) const SAMPLES: u32 = 4;
 
-const MATERIAL_TEXTURES: u32 = 5;
-
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct InstanceRaw {
     // Not a `Mat4`, whose 16-byte alignment would leave a gap at the end.
     pub model: [[f32; 4]; 4],
     pub normal: Mat3,
+    pub material: u32,
 }
 
 impl InstanceRaw {
-    const ATTRIBUTES: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
+    const ATTRIBUTES: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
         3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4,
         7 => Float32x3, 8 => Float32x3, 9 => Float32x3,
+        10 => Uint32,
     ];
 }
 
+/// The files of a shader that draws the surfaces of meshes.
+pub(crate) fn surface_shader(access: TextureAccess) -> Vec<&'static str> {
+    let [start, textures] = access.shader();
+    vec![
+        start,
+        include_str!("shaders/common.wgsl"),
+        include_str!("shaders/mesh.wgsl"),
+        textures,
+        include_str!("shaders/shadows.wgsl"),
+        include_str!("shaders/lighting.wgsl"),
+        include_str!("shaders/forward.wgsl"),
+    ]
+}
+
 pub(crate) struct Pipelines {
+    pub texture_access: TextureAccess,
     pub frame_layout: wgpu::BindGroupLayout,
     pub material_layout: wgpu::BindGroupLayout,
     pub lighting_layout: wgpu::BindGroupLayout,
@@ -50,20 +66,11 @@ pub(crate) struct Pipelines {
 impl Pipelines {
     pub fn new(device: &wgpu::Device) -> Self {
         let frame_layout = create_frame_layout(device);
-        let material_layout = create_material_layout(device);
+        let texture_access = TextureAccess::of(device);
+        let material_layout = texture_access.create_layout(device);
         let lighting_layout = create_lighting_layout(device);
         let common = include_str!("shaders/common.wgsl");
-        let mesh = shader(
-            device,
-            "mesh",
-            &[
-                common,
-                include_str!("shaders/mesh.wgsl"),
-                include_str!("shaders/shadows.wgsl"),
-                include_str!("shaders/lighting.wgsl"),
-                include_str!("shaders/forward.wgsl"),
-            ],
-        );
+        let mesh = shader(device, "mesh", &surface_shader(texture_access));
         let sky = shader(device, "sky", &[common, include_str!("shaders/sky.wgsl")]);
 
         let pipeline_layout = |label, layouts: &[Option<&wgpu::BindGroupLayout>]| {
@@ -73,6 +80,9 @@ impl Pipelines {
                 ..Default::default()
             })
         };
+        // What has no holes does not need its material for this, which allows to draw more of
+        // it at once.
+        let shape_only = pipeline_layout("shape", &[Some(&frame_layout)]);
         let depth_only = pipeline_layout("depth", &[Some(&frame_layout), Some(&material_layout)]);
         let color = pipeline_layout(
             "color",
@@ -87,7 +97,7 @@ impl Pipelines {
         let shadow = |fragment: Option<&str>| {
             create(MeshPipeline {
                 label: "shadow",
-                layout: &depth_only,
+                layout: fragment.map_or(&shape_only, |_| &depth_only),
                 vertex: "vs_main",
                 fragment: fragment.map(|entry_point| (entry_point, &[][..])),
                 // Both sides of a surface cast shadows.
@@ -112,7 +122,7 @@ impl Pipelines {
                     [false, true].map(|double_sided| {
                         create(MeshPipeline {
                             label: "depth",
-                            layout: &depth_only,
+                            layout: if cutout { &depth_only } else { &shape_only },
                             vertex: "vs_main",
                             fragment: cutout.then_some(("fs_cutout", &[])),
                             faces: faces(mirrored, double_sided),
@@ -149,6 +159,7 @@ impl Pipelines {
                 })
             }),
             sky: create_sky_pipeline(device, &sky),
+            texture_access,
             frame_layout,
             material_layout,
             lighting_layout,
@@ -295,20 +306,6 @@ fn create_frame_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         "frame",
         wgpu::ShaderStages::VERTEX_FRAGMENT,
         [uniform_binding(false), uniform_binding(true)],
-    )
-}
-
-fn create_material_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    let texture = [
-        texture_binding(FILTERABLE, wgpu::TextureViewDimension::D2),
-        wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-    ];
-    let textures = (0..MATERIAL_TEXTURES).flat_map(|_| texture);
-    layout(
-        device,
-        "material",
-        wgpu::ShaderStages::FRAGMENT,
-        std::iter::once(uniform_binding(false)).chain(textures),
     )
 }
 

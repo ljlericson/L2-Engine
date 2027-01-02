@@ -1,4 +1,4 @@
-//! Measures how long the GPU takes for the parts of a frame.
+//! Measures how long the processor and the GPU take for the parts of a frame.
 
 use std::{
     collections::VecDeque,
@@ -6,7 +6,7 @@ use std::{
         Arc,
         atomic::{AtomicU8, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// The most that a frame can be divided into.
@@ -21,6 +21,38 @@ const FAILED: u8 = 2;
 
 /// What each part of a frame is called, and how long it took.
 pub(crate) type Times = Vec<(&'static str, Duration)>;
+
+/// Measures the processor. This takes so little time that it is always on.
+#[derive(Default)]
+pub(crate) struct CpuTimer {
+    /// When the current part began.
+    start: Option<Instant>,
+    times: Times,
+}
+
+impl CpuTimer {
+    /// Starts to measure the first part of a frame.
+    pub fn start(&mut self) {
+        self.times.clear();
+        self.start = Some(Instant::now());
+    }
+
+    /// Ends a part, which began where the previous one ended. Parts with the same name are
+    /// added up.
+    pub fn end_part(&mut self, name: &'static str) {
+        let now = Instant::now();
+        let start = self.start.replace(now).unwrap_or(now);
+        let time = now - start;
+        match self.times.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, sum)) => *sum += time,
+            None => self.times.push((name, time)),
+        }
+    }
+
+    pub fn times(&self) -> &[(&'static str, Duration)] {
+        &self.times
+    }
+}
 
 pub(crate) struct GpuTimer {
     queries: wgpu::QuerySet,
@@ -167,5 +199,20 @@ mod tests {
         let nanoseconds = [("a", 100), ("b", 0), ("c", 2000)];
         let expected = nanoseconds.map(|(name, time)| (name, Duration::from_nanos(time)));
         assert_eq!(times, expected);
+    }
+
+    #[test]
+    fn parts_with_the_same_name_are_added_up() {
+        let mut timer = CpuTimer::default();
+        for _ in 0..2 {
+            timer.start();
+            for name in ["a", "b", "a"] {
+                std::thread::sleep(Duration::from_millis(2));
+                timer.end_part(name);
+            }
+        }
+        let names: Vec<_> = timer.times().iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert!(timer.times()[0].1 >= Duration::from_millis(4));
     }
 }

@@ -92,6 +92,7 @@ pub(crate) struct GpuTexture {
     color_space: ColorSpace,
     pub view: wgpu::TextureView,
     pub sampler: wgpu::Sampler,
+    pub sampling: Sampling,
 }
 
 /// Uploads textures and generates their mipmaps.
@@ -150,6 +151,7 @@ impl TextureUploader {
         let gpu_texture = GpuTexture {
             view: texture.create_view(&Default::default()),
             sampler: create_sampler(device, data.sampling),
+            sampling: data.sampling,
             color_space: data.color_space,
             texture,
         };
@@ -227,7 +229,7 @@ impl TextureUploader {
     }
 }
 
-fn create_sampler(device: &wgpu::Device, sampling: Sampling) -> wgpu::Sampler {
+pub(crate) fn create_sampler(device: &wgpu::Device, sampling: Sampling) -> wgpu::Sampler {
     let filter = if sampling.pixelated {
         wgpu::FilterMode::Nearest
     } else {

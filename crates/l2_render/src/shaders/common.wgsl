@@ -33,6 +33,11 @@ struct Frame {
     // xy: the size of the scene in pixels, z: how often shadow maps are looked at, w: 1 if
     // edges next to bright lights are smooth.
     screen: vec4f,
+    // w: how much the fog hides at most, or 0 if there is none.
+    fog_color: vec4f,
+    // x: where it starts, y: how much farther away it stops getting denser, both in meters.
+    // z: which part of it is lost per meter above the camera.
+    fog_shape: vec4f,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -64,6 +69,40 @@ fn view_direction(uv: vec2f) -> vec3f {
     return normalize(
         frame.camera_forward.xyz + ndc.x * frame.camera_right.xyz + ndc.y * frame.camera_up.xyz
     );
+}
+
+// How much the fog hides of what is this far away, from 0 to 1. `up` is how much higher the
+// view gets per meter.
+//
+// This is the average of exp(-falloff * height) along the view from the start of the fog to
+// its end, where only the part in front of the object counts. So everything beyond the end
+// is as foggy as the sky behind it, and the two blend at the horizon.
+fn fog_amount(distance: f32, up: f32) -> f32 {
+    if frame.fog_color.w == 0.0 {
+        return 0.0;
+    }
+    let length = clamp(distance - frame.fog_shape.x, 0.0, frame.fog_shape.y);
+    let loss = frame.fog_shape.z * max(up, 0.0);
+    let x = loss * length;
+    // Close to 0, the exact formula is not precise.
+    let average = select(1.0 - 0.5 * x, (1.0 - exp(-x)) / max(x, 1e-3), x > 1e-3);
+    return frame.fog_color.w * exp(-loss * frame.fog_shape.x) * average * length / frame.fog_shape.y;
+}
+
+fn fog_at(position: vec3f) -> f32 {
+    let view = position - frame.camera_position.xyz;
+    let distance = length(view);
+    return fog_amount(distance, view.y / max(distance, 1e-6));
+}
+
+fn in_fog(light: vec3f, fog: f32) -> vec3f {
+    return light * (1.0 - fog) + frame.fog_color.rgb * fog;
+}
+
+// The same for something with a hole, through which this can be seen. It already contains
+// the fog in front of the hole, which must not be tinted.
+fn in_fog_with_hole(light: vec3f, through: vec3f, behind: vec3f, fog: f32) -> vec3f {
+    return in_fog(light, fog) + through * max(behind - frame.fog_color.rgb * fog, vec3f(0.0));
 }
 
 // Interleaved gradient noise (Jimenez 2014): looks random, but neighboring

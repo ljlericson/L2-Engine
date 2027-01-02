@@ -100,6 +100,38 @@ impl Default for Clouds {
     }
 }
 
+/// Hides what is far away behind a color, such as that of the sky at the horizon.
+///
+/// Only what the camera sees changes. Light, shadows and mirror images stay as they are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fog {
+    /// What it looks like where nothing shines through. Linear, like the light of the sun
+    /// and sky, so [`Scene::exposure`] changes it, too.
+    pub color: Vec3,
+    /// Everything closer to the camera than this many meters is clear.
+    pub start: f32,
+    /// From this distance in meters on, it gets no denser.
+    pub end: f32,
+    /// How much it hides at most, from 0 to 1. With 1, nothing can be seen behind it.
+    pub density: f32,
+    /// How quickly it thins out above the camera: each meter, this fraction of it is lost.
+    /// It keeps the sky and clouds higher up clear. With 0, the whole sky is hidden. At the
+    /// height of the camera and below, the fog is the same everywhere.
+    pub falloff: f32,
+}
+
+impl Default for Fog {
+    fn default() -> Self {
+        Self {
+            color: Vec3::new(0.6, 0.7, 0.8),
+            start: 50.0,
+            end: 500.0,
+            density: 1.0,
+            falloff: 0.02,
+        }
+    }
+}
+
 /// A light that shines in all directions from one place, such as a lamp.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -173,6 +205,7 @@ pub struct Scene {
     pub sun: Sun,
     pub sky: Sky,
     pub clouds: Option<Clouds>,
+    pub fog: Option<Fog>,
     /// How far from the camera shadows are drawn, in meters. Shorter distances
     /// give sharper shadows.
     pub shadow_distance: f32,
@@ -211,6 +244,7 @@ impl Default for Scene {
             sun: Sun::default(),
             sky: Sky::Atmosphere(Atmosphere::default()),
             clouds: None,
+            fog: None,
             shadow_distance: 100.0,
             exposure: 1.0,
             tone_mapping: ToneMapping::default(),
@@ -270,8 +304,8 @@ impl Scene {
         });
     }
 
-    /// Removes everything that is drawn, but keeps the camera and the light of the sun
-    /// and sky.
+    /// Removes everything that is drawn, but keeps the camera, the light of the sun and
+    /// sky, and the fog.
     pub fn clear(&mut self) {
         self.instances.clear();
         self.bones.clear();

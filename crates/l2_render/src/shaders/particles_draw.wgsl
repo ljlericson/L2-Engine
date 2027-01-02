@@ -25,6 +25,7 @@ struct ParticleOutput {
     @location(8) @interpolate(flat) up: vec3f,
     // How much longer than wide it is.
     @location(9) @interpolate(flat) stretch: f32,
+    @location(10) fog: f32,
 }
 
 @vertex
@@ -80,6 +81,7 @@ fn vs_particle(
     out.right = right;
     out.up = up;
     out.stretch = stretch;
+    out.fog = fog_at(position);
 
     if particle.look == PUFF || particle.look == CHUNK {
         let above = textureSampleLevel(sky_diffuse, linear_sampler, vec3f(0.0, 1.0, 0.0), 0.0).rgb;
@@ -131,6 +133,13 @@ fn clouds(p: vec2f) -> f32 {
 
 @fragment
 fn fs_particle(in: ParticleOutput) -> @location(0) vec4f {
+    let color = particle_color(in);
+    // What only glows hides nothing, so it gets weaker without becoming foggy.
+    return vec4f(color.rgb * (1.0 - in.fog) + frame.fog_color.rgb * in.fog * color.a, color.a);
+}
+
+// Already multiplied by alpha, which is how much it covers.
+fn particle_color(in: ParticleOutput) -> vec4f {
     let seed = in.state.x;
     let life = in.state.y;
     let distance = in.state.z;

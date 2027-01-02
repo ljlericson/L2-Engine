@@ -148,4 +148,4 @@ of fast-forwarding.
 ## Threads
 
 The game runs on the main thread. Others exist for preloading files, watching files for changes,
-decoding music, and the sound device's mixer. None of them call into your code.
+decoding music, the sound device's mixer, and translating a part of each frame's commands for the GPU. None of them call into your code.

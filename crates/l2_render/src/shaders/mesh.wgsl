@@ -17,22 +17,22 @@ struct Material {
     // 1 if alpha is how much of the surface is there.
     blend: f32,
     double_sided: f32,
+    // Where the textures are. See `textures_in_arrays.wgsl`.
+    base_color_texture: u32,
+    metallic_roughness_texture: u32,
+    normal_texture: u32,
+    occlusion_texture: u32,
+    emissive_texture: u32,
 }
 
 // The camera, or a cascade of the shadow map.
 @group(0) @binding(1) var<uniform> view_projection: mat4x4f;
 
-@group(1) @binding(0) var<uniform> material: Material;
-@group(1) @binding(1) var base_color_texture: texture_2d<f32>;
-@group(1) @binding(2) var base_color_sampler: sampler;
-@group(1) @binding(3) var metallic_roughness_texture: texture_2d<f32>;
-@group(1) @binding(4) var metallic_roughness_sampler: sampler;
-@group(1) @binding(5) var normal_texture: texture_2d<f32>;
-@group(1) @binding(6) var normal_sampler: sampler;
-@group(1) @binding(7) var occlusion_texture: texture_2d<f32>;
-@group(1) @binding(8) var occlusion_sampler: sampler;
-@group(1) @binding(9) var emissive_texture: texture_2d<f32>;
-@group(1) @binding(10) var emissive_sampler: sampler;
+@group(1) @binding(0) var<storage, read> materials: array<Material>;
+
+// That of the surface. Each fragment shader starts by choosing it. `sample_base_color` and the
+// like look at its textures.
+var<private> material: Material;
 
 struct VertexInput {
     @location(0) position: vec3f,
@@ -46,6 +46,7 @@ struct VertexInput {
     @location(7) normal_0: vec3f,
     @location(8) normal_1: vec3f,
     @location(9) normal_2: vec3f,
+    @location(10) material: u32,
 }
 
 struct VertexOutput {
@@ -54,6 +55,7 @@ struct VertexOutput {
     @location(0) world_position: vec3f,
     @location(1) normal: vec3f,
     @location(2) uv: vec2f,
+    @location(3) @interpolate(flat) material: u32,
 }
 
 fn transform_vertex(in: VertexInput) -> VertexOutput {
@@ -66,6 +68,7 @@ fn transform_vertex(in: VertexInput) -> VertexOutput {
     out.world_position = world_position.xyz;
     out.normal = normal_matrix * in.normal;
     out.uv = in.uv;
+    out.material = in.material;
     return out;
 }
 
@@ -75,12 +78,13 @@ fn vs_main(in: VertexInput) -> VertexOutput {
 }
 
 fn base_color(uv: vec2f) -> vec4f {
-    return material.base_color * textureSample(base_color_texture, base_color_sampler, uv);
+    return material.base_color * sample_base_color(uv);
 }
 
 // For passes that only write depth. Opaque materials need no fragment shader.
 @fragment
 fn fs_cutout(in: VertexOutput) {
+    material = materials[in.material];
     if base_color(in.uv).a < material.alpha_cutoff {
         discard;
     }
@@ -96,6 +100,7 @@ fn light_through(color: vec4f, cosine: f32) -> vec3f {
 // For the shadows of lamps, which are either there or not.
 @fragment
 fn fs_dark(in: VertexOutput) {
+    material = materials[in.material];
     let color = base_color(in.uv);
     let through = dot(light_through(color, 1.0), vec3f(0.2126, 0.7152, 0.0722));
     if color.a < material.alpha_cutoff || through > 0.5 {

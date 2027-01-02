@@ -32,12 +32,45 @@ cleared in every frame.
 | `sun` | color 6 | Direction, color above the atmosphere, and size |
 | `sky` | `Atmosphere` | A realistic sky that follows from the sun, or one `Uniform` color |
 | `clouds` | none | Volumetric clouds, which also cast shadows. The camera should stay below them. |
+| `fog` | none | Hides what is far away. See [Fog](#fog). |
 | `shadow_distance` | 100 m | Shorter distances give sharper shadows of the sun |
 | `exposure` | 1 | Brightness of the picture |
 | `tone_mapping` | `Filmic` | `None` shows values from 0 to 1 unchanged |
 | `bloom` | 0.04 | How strongly bright areas glow |
 
 For a time of day, only turn the sun: the colors of the sky and the light follow.
+
+### Fog
+
+Fog hides distant land, and blends it with the sky at the horizon:
+
+```rust
+use l2_engine::{math::Vec3, render::{Fog, Scene}};
+
+fn add_fog(scene: &mut Scene) {
+    scene.fog = Some(Fog {
+        color: Vec3::new(0.6, 0.7, 0.8), // Close to that of the sky at the horizon.
+        start: 50.0,
+        end: 500.0,
+        density: 1.0,
+        falloff: 0.02,
+    });
+}
+```
+
+| Field of `Fog` | Default | Meaning |
+|----------------|---------|---------|
+| `color` | pale blue | Linear, and as bright as it should look before `exposure` |
+| `start` | 50 m | Everything closer is clear |
+| `end` | 500 m | From here on, it gets no denser |
+| `density` | 1 | How much it hides at most. 1 hides distant land completely. |
+| `falloff` | 0.02 | The fraction of it that is lost with each meter above the camera |
+
+- `falloff` keeps the sky and clouds higher up clear. With a larger value, the fog lies closer to the
+  horizon. With 0, it hides the whole sky.
+- The sky counts as farther away than `end`, so nothing stands out from the sky behind it.
+- Surfaces, glass, particles, liquids and the sky are in the fog. Light, shadows and mirror images are
+  not, and the color does not follow the sun by itself.
 
 ## Drawing things
 
@@ -231,7 +264,45 @@ These are the parts that the [profiler](contributing.md#profiling) shows, in ord
 10. Bloom and tone mapping
 11. Canvas
 
-`Renderer::stats` tells how many objects, draw calls and triangles there were.
+`Renderer::stats` tells how many objects, draw calls and triangles there were. `Renderer::cpu_times`
+tells how long each part of the last `render` took on the processor.
+
+## Many different objects
+
+Every command to the GPU costs time on the processor, so the renderer needs few of them, however many
+meshes and materials there are:
+
+- **Shared buffers.** All meshes that do not bend, with their simpler versions, are in a few large
+  buffers (`mesh_buffers.rs`). Removed meshes leave room for others, and full buffers grow. Vertices
+  that follow bones have a buffer for each mesh.
+- **A table of materials.** Each object has the number of its material, and shaders look up the rest.
+  Textures are in one array for all materials (`materials.rs`).
+- **Lists of draws.** What has the same pipeline is drawn with a single command (`draws.rs`). The same
+  mesh with different materials is a single draw. Glass is drawn one by one, from far to near.
+- **Two threads.** Most of the work is in checking and translating recorded commands. Another thread
+  does that for the shadows and everything before them (`encoding.rs`).
+
+GPUs that cannot do all of this draw the same picture with more commands:
+
+| Missing feature of `wgpu` | What happens instead |
+|---------------------------|----------------------|
+| `MULTI_DRAW_INDIRECT_COUNT` | Lists without a count, which `wgpu` checks draw by draw |
+| `INDIRECT_FIRST_INSTANCE` | One command for each draw |
+| `PARTIALLY_BOUND_BINDING_ARRAY` | Shorter arrays of textures, filled up with a white one |
+| `TEXTURE_BINDING_ARRAY` or non-uniform indexing | Textures are bound for each material |
+
+`FrameStats::draw_calls` counts the draws in the lists, not the commands. It is the number of different
+things to draw, in all passes.
+
+The [benchmark](../crates/l2_render/examples/benchmark.rs) draws 4000 objects made of 500 meshes and 200
+materials, and prints the time of each part:
+
+```sh
+cargo run --release -p l2_render --example benchmark
+```
+
+On a Ryzen 7 250 with an RTX 5060 Laptop, `render` takes 2.5 ms of the processor's time, of which 0.8 ms
+are for finishing commands. Before these measures, it was 9 ms and 5.5 ms.
 
 ## Using the renderer alone
 

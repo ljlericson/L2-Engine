@@ -13,6 +13,8 @@ mod camera;
 mod canvas;
 mod clouds;
 mod details;
+mod draws;
+mod encoding;
 mod environment;
 mod frame;
 mod gpu;
@@ -21,7 +23,9 @@ mod lights;
 mod liquid;
 mod liquid_surface;
 mod material;
+mod materials;
 mod mesh;
+mod mesh_buffers;
 mod particles;
 mod pipelines;
 mod post;
@@ -50,8 +54,8 @@ pub use particles::{ParticleBurst, ParticleLook};
 pub use quality::Quality;
 pub use renderer::{FrameStats, MaterialHandle, MeshHandle, Renderer, TextureHandle};
 pub use scene::{
-    Atmosphere, Clouds, LightInstance, MeshInstance, PointLight, Scene, SkinInstance, Sky, Sun,
-    ToneMapping,
+    Atmosphere, Clouds, Fog, LightInstance, MeshInstance, PointLight, Scene, SkinInstance, Sky,
+    Sun, ToneMapping,
 };
 pub use simplify::MeshVersions;
 pub use solids::{Solid, SolidShape};

@@ -8,7 +8,7 @@
 // Applies a normal map without precomputed tangents, by deriving the direction
 // of the texture's axes from how position and coordinates change on screen.
 fn mapped_normal(normal: vec3f, position: vec3f, uv: vec2f) -> vec3f {
-    let sample = textureSample(normal_texture, normal_sampler, uv).xyz * 2.0 - 1.0;
+    let sample = sample_normal(uv).xyz * 2.0 - 1.0;
     let dx = dpdx(position);
     let dy = dpdy(position);
     let uv_dx = dpdx(uv);
@@ -41,14 +41,12 @@ struct Look {
 fn look_at(in: VertexOutput, front_facing: bool) -> Look {
     var look: Look;
     look.color = base_color(in.uv);
-    let metallic_roughness =
-        textureSample(metallic_roughness_texture, metallic_roughness_sampler, in.uv);
+    let metallic_roughness = sample_metallic_roughness(in.uv);
     look.metallic = saturate(material.metallic * metallic_roughness.b);
     look.roughness = material.roughness * metallic_roughness.g;
-    let baked_occlusion = textureSample(occlusion_texture, occlusion_sampler, in.uv).r;
+    let baked_occlusion = sample_occlusion(in.uv).r;
     look.baked_occlusion = mix(1.0, baked_occlusion, material.occlusion_strength);
-    look.emissive =
-        material.emissive.rgb * textureSample(emissive_texture, emissive_sampler, in.uv).rgb;
+    look.emissive = material.emissive.rgb * sample_emissive(in.uv).rgb;
     // The back of a double-sided surface is lit from its own side.
     look.surface_normal = normalize(select(-in.normal, in.normal, front_facing));
     let normal = mapped_normal(look.surface_normal, in.world_position, in.uv);
@@ -120,6 +118,7 @@ fn shade(look: Look, position: vec3f, pixel: vec2f, occlusion: f32) -> Shaded {
 
 @fragment
 fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4f {
+    material = materials[in.material];
     var look = look_at(in, front_facing);
     if look.color.a < material.alpha_cutoff {
         discard;
@@ -133,5 +132,6 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) front_facing: bool) -> @loca
     look.metallic *= bare;
     look.roughness = look.roughness * (1.0 - detail.a) + finish.r;
     let occlusion = textureLoad(ambient_occlusion, pixel, 0).r * look.baked_occlusion;
-    return vec4f(shade(look, in.world_position, in.clip_position.xy, occlusion).light, 1.0);
+    let light = shade(look, in.world_position, in.clip_position.xy, occlusion).light;
+    return vec4f(in_fog(light, fog_at(in.world_position)), 1.0);
 }

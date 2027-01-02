@@ -19,7 +19,9 @@ use crate::{
         HDR_FORMAT, bind_group, extent, fullscreen_pipeline, layout, linear_sampler, render_target,
         shader, texture,
     },
-    pipelines::{DEPTH_FORMAT, MeshPipeline, Pipelines, SAMPLES, faces, multisample},
+    pipelines::{
+        DEPTH_FORMAT, MeshPipeline, Pipelines, SAMPLES, faces, multisample, surface_shader,
+    },
     shadows::CASCADES,
 };
 
@@ -304,18 +306,9 @@ fn render_target_array(device: &wgpu::Device, size: u32, layers: u32) -> wgpu::T
 impl TransparencyRenderer {
     pub fn new(device: &wgpu::Device, pipelines: &Pipelines) -> Self {
         let common = include_str!("shaders/common.wgsl");
-        let mesh = shader(
-            device,
-            "transparent",
-            &[
-                common,
-                include_str!("shaders/mesh.wgsl"),
-                include_str!("shaders/shadows.wgsl"),
-                include_str!("shaders/lighting.wgsl"),
-                include_str!("shaders/forward.wgsl"),
-                include_str!("shaders/transparent.wgsl"),
-            ],
-        );
+        let mut surface = surface_shader(pipelines.texture_access);
+        surface.push(include_str!("shaders/transparent.wgsl"));
+        let mesh = shader(device, "transparent", &surface);
         let behind = shader(
             device,
             "behind glass",

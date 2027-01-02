@@ -14,6 +14,7 @@ struct TransparentOutput {
     @location(2) uv: vec2f,
     // In meters.
     @location(3) @interpolate(flat) thickness: f32,
+    @location(4) @interpolate(flat) material: u32,
 }
 
 @vertex
@@ -25,17 +26,21 @@ fn vs_transparent(in: VertexInput) -> TransparentOutput {
     out.world_position = surface.world_position;
     out.normal = surface.normal;
     out.uv = surface.uv;
+    out.material = surface.material;
     // The way through a pane is as long as the pane is thin.
     out.thickness = min(scale.x, min(scale.y, scale.z));
     return out;
 }
 
+// This also chooses the material.
 fn look_through(in: TransparentOutput, front_facing: bool) -> Look {
+    material = materials[in.material];
     var surface: VertexOutput;
     surface.clip_position = in.clip_position;
     surface.world_position = in.world_position;
     surface.normal = in.normal;
     surface.uv = in.uv;
+    surface.material = in.material;
     return look_at(surface, front_facing);
 }
 
@@ -67,7 +72,15 @@ fn fs_blend(in: TransparentOutput, @builtin(front_facing) front_facing: bool) ->
     if is_hidden(look, in) {
         discard;
     }
-    return vec4f(shade_in_front(look, in).light, 1.0) * cover(look);
+    let light = shade_in_front(look, in).light;
+    return vec4f(in_fog(light, fog_at(in.world_position)), 1.0) * cover(look);
+}
+
+// How much of what is behind clear glass comes through.
+fn through_clear(look: Look, in: TransparentOutput) -> vec3f {
+    let to_camera = normalize(frame.camera_position.xyz - in.world_position);
+    let n_dot_v = clamp(dot(look.normal, to_camera), 1e-3, 1.0);
+    return light_through(vec4f(look.color.rgb, cover(look)), n_dot_v);
 }
 
 // Clear glass is drawn twice: it first multiplies what is behind it with this,
@@ -77,9 +90,7 @@ fn fs_through(in: TransparentOutput, @builtin(front_facing) front_facing: bool) 
     if is_hidden(look, in) {
         discard;
     }
-    let to_camera = normalize(frame.camera_position.xyz - in.world_position);
-    let n_dot_v = clamp(dot(look.normal, to_camera), 1e-3, 1.0);
-    return vec4f(light_through(vec4f(look.color.rgb, cover(look)), n_dot_v), 1.0);
+    return vec4f(through_clear(look, in), 1.0);
 }
 
 // and then adds this.
@@ -89,7 +100,11 @@ fn fs_added(in: TransparentOutput, @builtin(front_facing) front_facing: bool) ->
     if is_hidden(look, in) {
         discard;
     }
-    return vec4f(shade_in_front(look, in).light * cover(look), 0.0);
+    let light = shade_in_front(look, in).light * cover(look);
+    let fog = fog_at(in.world_position);
+    // The fog in front of the glass was multiplied as well, so this adds what it lost.
+    let lost = frame.fog_color.rgb * fog * (1.0 - through_clear(look, in));
+    return vec4f(light * (1.0 - fog) + lost, 0.0);
 }
 
 // Where a point is in the picture.
@@ -155,7 +170,8 @@ fn fs_refract(in: TransparentOutput, @builtin(front_facing) front_facing: bool) 
         discard;
     }
     let shaded = shade_in_front(look, in);
-    let light = shaded.light + shaded.through * seen_through(look, in);
+    let fog = fog_at(in.world_position);
+    let light = in_fog_with_hole(shaded.light, shaded.through, seen_through(look, in), fog);
     return vec4f(min(light, vec3f(1000.0)), 1.0) * cover(look);
 }
 
@@ -163,6 +179,7 @@ fn fs_refract(in: TransparentOutput, @builtin(front_facing) front_facing: bool) 
 // kept.
 @fragment
 fn fs_sun_tint(in: VertexOutput) -> @location(0) vec4f {
+    material = materials[in.material];
     let color = base_color(in.uv);
     let facing = dot(normalize(in.normal), frame.to_sun.xyz);
     // Light that enters a pane has to leave it again, but should only be counted once.

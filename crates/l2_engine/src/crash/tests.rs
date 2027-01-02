@@ -130,12 +130,10 @@ fn a_panic_leaves_a_report_with_everything_that_is_known() {
         "INFO  l2_engine::crash::tests: before the start\n",
         "WARN  l2_engine::crash::tests: could not find ~",
     ];
+    // Windows separates directories with another character.
+    let text = report.text.replace('\\', "/");
     for expected in expected {
-        assert!(
-            report.text.contains(expected),
-            "{expected} in {}",
-            report.text
-        );
+        assert!(text.contains(expected), "{expected} in {text}");
     }
     let home = env::home_dir().unwrap();
     assert!(!report.text.contains(&*home.to_string_lossy()));

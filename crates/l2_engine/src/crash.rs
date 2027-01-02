@@ -240,7 +240,8 @@ fn announce(report: Option<(PathBuf, String, bool)>, ends: bool) {
         return;
     };
     log::error!("wrote a report about this to {}", path.display());
-    if ends && installed {
+    // The tests crash on purpose, which nobody has to be told.
+    if ends && installed && !cfg!(test) {
         show_message(&format!(
             "{game} has stopped because of a problem. Sorry about that!\n\nThere is a report \
              about it that can help to solve the problem:\n{}\n\nIt was not sent to anyone.",

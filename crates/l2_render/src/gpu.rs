@@ -1,4 +1,4 @@
-use crate::WindowSurface;
+use crate::{WindowSurface, draws::Submission, materials::TextureAccess};
 
 #[derive(Debug, thiserror::Error)]
 pub enum GpuError {
@@ -56,9 +56,12 @@ impl GpuContext {
         log::info!("using {} ({:?})", info.name, info.backend);
 
         let supported = adapter.limits();
-        // To measure how long things take. Not every GPU can.
-        let optional =
-            wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        // To measure how long things take, and to draw many things at once. Not every GPU can.
+        let optional = wgpu::Features::TIMESTAMP_QUERY
+            | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS
+            | Submission::FEATURES
+            | TextureAccess::ARRAY_FEATURES
+            | wgpu::Features::PARTIALLY_BOUND_BINDING_ARRAY;
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("l2 device"),
@@ -69,7 +72,7 @@ impl GpuContext {
                     // The same for how many vertices can move in a frame.
                     max_buffer_size: supported.max_buffer_size,
                     max_storage_buffer_binding_size: supported.max_storage_buffer_binding_size,
-                    ..Default::default()
+                    ..TextureAccess::limits(&supported)
                 },
                 ..Default::default()
             }))?;

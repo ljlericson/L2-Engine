@@ -21,5 +21,7 @@ fn fs_sky(in: FullscreenOutput) -> @location(0) vec4f {
     }
 
     let clouds = textureSampleLevel(cloud_texture, linear_sampler, in.uv, 0.0);
-    return vec4f(color * clouds.a + clouds.rgb, 1.0);
+    // The sky is farther away than any fog.
+    let fog = fog_amount(1e9, direction.y);
+    return vec4f(in_fog(color * clouds.a + clouds.rgb, fog), 1.0);
 }

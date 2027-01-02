@@ -1507,7 +1507,7 @@ dependencies = [
 
 [[package]]
 name = "l2_animation"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "glam 0.34.4",
  "thiserror 2.0.27",
@@ -1515,7 +1515,7 @@ dependencies = [
 
 [[package]]
 name = "l2_assets"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "glam 0.34.4",
  "gltf",
@@ -1528,7 +1528,7 @@ dependencies = [
 
 [[package]]
 name = "l2_audio"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cpal",
  "glam 0.34.4",
@@ -1539,11 +1539,11 @@ dependencies = [
 
 [[package]]
 name = "l2_ecs"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "l2_engine"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "egui",
  "egui-winit",
@@ -1568,21 +1568,21 @@ dependencies = [
 
 [[package]]
 name = "l2_live"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "l2_engine",
 ]
 
 [[package]]
 name = "l2_navigation"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "glam 0.34.4",
 ]
 
 [[package]]
 name = "l2_net"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "log",
  "serde",
@@ -1591,7 +1591,7 @@ dependencies = [
 
 [[package]]
 name = "l2_render"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bytemuck",
  "glam 0.34.4",
@@ -1604,7 +1604,7 @@ dependencies = [
 
 [[package]]
 name = "l2_ui"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cosmic-text",
  "glam 0.34.4",
@@ -1690,7 +1690,7 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "live"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "libloading",
  "proc-macro2",
@@ -2436,7 +2436,7 @@ dependencies = [
 
 [[package]]
 name = "package"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2962,7 +2962,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "sandbox"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "env_logger",
  "l2_engine",

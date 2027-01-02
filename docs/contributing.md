@@ -15,6 +15,9 @@ cargo doc --workspace --no-deps --open
 Tests of the renderer, the user interface and the scenes need a GPU. A software Vulkan driver such as
 llvmpipe (part of Mesa) is enough. No test opens a window.
 
+GitHub builds the engine on Linux and Windows, and runs the tests on Linux with llvmpipe, for `main` and
+every pull request. The [workflows](../.github/workflows) describe how.
+
 The root [`Cargo.toml`](../Cargo.toml) sets the build profiles: in debug builds, dependencies and the
 crates for audio, animation and navigation are fully optimized, and everything else a little. A new crate
 with heavy inner loops may need an entry there.

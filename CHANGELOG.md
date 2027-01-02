@@ -9,6 +9,7 @@ The first release. The [documentation](docs/README.md) describes everything that
 
 New since the last commit before it:
 
+- The engine has a license: MIT or Apache 2.0, whichever you prefer.
 - `Scene::fog` hides distant land and blends it with the sky at the horizon.
 - Scenes with many different meshes and materials take much less time on the processor. Meshes share
   buffers, materials are in a table, and many draws need only one command. GPUs that cannot do this

@@ -1,0 +1,27 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # There is no graphics card, so llvmpipe from Mesa draws on the processor.
+      - name: Install libraries
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libvulkan1 mesa-vulkan-drivers
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked --no-fail-fast
+        env:
+          WGPU_BACKEND: vulkan

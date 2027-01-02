@@ -3,6 +3,8 @@ name = "package"
 description = "Puts a game into a directory that works on other computers."
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
 publish.workspace = true
 
 [dependencies]

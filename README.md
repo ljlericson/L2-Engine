@@ -14,6 +14,16 @@
   </picture>
 </p>
 
+<p align="center">
+  <a href="https://github.com/ljlericson/L2-Engine/actions/workflows/test.yml"><img src="https://github.com/ljlericson/L2-Engine/actions/workflows/test.yml/badge.svg?branch=main" alt="Tests"></a>
+  <a href="https://github.com/ljlericson/L2-Engine/actions/workflows/build.yml"><img src="https://github.com/ljlericson/L2-Engine/actions/workflows/build.yml/badge.svg?branch=main" alt="Build"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Fljlericson%2FL2-Engine%2Fmain%2FCargo.toml&amp;query=%24.workspace.package.version&amp;label=version&amp;color=blue" alt="Version"></a>
+  <a href="https://wgpu.rs"><img src="https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Fljlericson%2FL2-Engine%2Fmain%2FCargo.toml&amp;query=%24.workspace.dependencies.wgpu&amp;label=wgpu&amp;color=orange" alt="Version of wgpu"></a>
+  <a href="https://doc.rust-lang.org/edition-guide/"><img src="https://img.shields.io/badge/dynamic/toml?url=https%3A%2F%2Fraw.githubusercontent.com%2Fljlericson%2FL2-Engine%2Fmain%2FCargo.toml&amp;query=%24.workspace.package.edition&amp;label=Rust&amp;color=dea584&amp;logo=rust&amp;prefix=edition%20" alt="Rust edition"></a>
+  <a href="#running"><img src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-lightgrey" alt="Platforms: Linux and Windows"></a>
+  <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-green" alt="License: MIT or Apache 2.0"></a>
+</p>
+
 ![The sandbox in the evening: stained glass, a fire, lamps and a pyramid of crates below the clouds](docs/images/sandbox.jpg)
 
 | | |
@@ -195,3 +205,13 @@ change log levels.
 | `sandbox` | Small scene for trying out engine features. |
 | `tools/live` | Runs a game and replaces its code when that changes. |
 | `tools/package` | Packs a game with everything it needs, to give it to others. |
+
+## License
+
+Use it under the [MIT license](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), whichever you
+prefer. Games made with it can have any license, and can be sold.
+
+- The font Open Sans has [its own license](crates/l2_ui/fonts/LICENSE-OpenSans.txt).
+- The names and logos of L2-Engine and Linus Ericson Studios are not included.
+
+What you contribute is under the same two licenses, unless you say otherwise.
